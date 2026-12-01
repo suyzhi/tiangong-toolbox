@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using F = SolidEdgeFramework;
 using A = SolidEdgeAssembly;
+using P = SolidEdgePart;
 
 namespace TianGongCadSuite {
     // 属性卡填写：从当前文档收集文件、读写自定义属性。
@@ -154,7 +155,11 @@ namespace TianGongCadSuite {
             return true;
         }
 
-        static string FullName(object doc){ try { return Convert.ToString(((dynamic)doc).FullName); } catch { return ""; } }
+        static string FullName(object doc){
+            if (doc == null) return "";
+            try { return Convert.ToString(doc.GetType().InvokeMember("FullName", BindingFlags.GetProperty, null, doc, null)) ?? ""; }
+            catch { return ""; }
+        }
 
         // ---------- 读 ----------
 
@@ -219,7 +224,7 @@ namespace TianGongCadSuite {
         // （0.8.0 现场：打开加密零件点本命令就崩，.NET 拦不住这种异常）。按名字取不存在的属性也不碰，先列出已有的名字。
         // 返回 名字 → 下标（重名取第一个）
         static Dictionary<string, int> FileNames(object custom){
-            var at = new Dictionary<string, int>();
+            var at = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             int count = Convert.ToInt32(Late.Get(custom, "Count"));
             for (int i = 0; i < count; i++) {
                 try { Index(at, Convert.ToString(Late.Get(Late.Get(custom, "Item", i), "Name")), i); } catch { }
@@ -227,7 +232,7 @@ namespace TianGongCadSuite {
             return at;
         }
         static Dictionary<string, int> DocNames(F.Properties custom){
-            var at = new Dictionary<string, int>();
+            var at = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             int count = custom.Count;
             for (int i = 1; i <= count; i++) {
                 try { Index(at, custom.Item(i).Name, i); } catch { }
@@ -238,13 +243,26 @@ namespace TianGongCadSuite {
 
         // ---------- 写 ----------
 
-        // 返回空串 = 写好并已存盘；SaveHint = 写进了 CAD 内存里的文档（要用户自己保存）；其他 = 失败原因
+        // 返回空串 = 写好并已存盘；SaveHint = 写进了 CAD 内存里的文档（如打开的装配，要用户自己保存）；其他 = 失败原因
         public string Write(PropCardRow row, List<KeyValuePair<string, string>> writes){
             if (writes.Count == 0) return "";
             object doc = LoadedDocument(row.Path);
             if (doc != null) {
                 try {
-                    Attempt("写内存文档属性", () => { PutDoc(DocCustom(doc), writes, row.Edited); return true; });
+                    Attempt("写内存文档属性", () => {
+                        var sets = DocPropertySets(doc);
+                        var custom = sets.Item("Custom");
+                        PutDoc(custom, writes, row.Edited);
+                        // 必须显式调用 Properties.Save() 与 PropertySets.Save()，将改动冲刷进天工文档属性存储与属性卡缓存
+                        try { custom.Save(); } catch { }
+                        sets.Save();
+                        return true;
+                    });
+                    // 写后回读核验：确认所有改动字段已真正写入内存属性集合，防止静默丢值
+                    VerifyDocWritten(doc, writes, row.Edited);
+                    // 已打开的零件/钣金（含装配/工程图引用加载的子零件）直接静默 Save 落盘，彻底解决“提示回零件保存但保存后属性卡仍未写入”的问题；
+                    // 装配与工程图本体不自动 Save（保存装配会弹确认框，保存工程图存在日期域刷新问题），仍返回 SaveHint 提醒用户保存。
+                    if (TryAutoSaveOpenPart(doc, row.Path)) return "";
                     return SaveHint;
                 } catch (Exception e) {
                     // 文件已在 CAD 内存里加载：写内存失败时绝不穿透写磁盘，否则会触发天工「加载后已被其他用户修改」弹窗或造成磁盘与内存撕裂
@@ -252,17 +270,17 @@ namespace TianGongCadSuite {
                     return "文件已在天工中打开，写不进内存文档（未改写磁盘以免冲突）：" + Message(e);
                 }
             }
-            object sets = null;
+            object setsFile = null;
             try {
-                sets = NewFileProperties();
-                Late.Call(sets, "Open", row.Path, false);
-                PutFile(Late.Get(sets, "Item", "Custom"), writes, row.Edited);
-                Late.Call(sets, "Save");
+                setsFile = NewFileProperties();
+                Late.Call(setsFile, "Open", row.Path, false);
+                PutFile(Late.Get(setsFile, "Item", "Custom"), writes, row.Edited);
+                Late.Call(setsFile, "Save");
                 return "";
             } catch (Exception e) {
                 Log.Write("PropCardWrite " + row.Path, e);
                 return "写不进去：" + Message(e);
-            } finally { Close(sets); }
+            } finally { Close(setsFile); }
         }
 
         // 已有的属性按下标改值，没有的才 Add（不靠"取一下看报不报错"）
@@ -281,11 +299,95 @@ namespace TianGongCadSuite {
             var at = DocNames(custom);
             foreach (var pair in writes) {
                 int index;
-                if (!at.TryGetValue(pair.Key, out index)) { custom.Add(pair.Key, pair.Value); continue; }
+                if (!at.TryGetValue(pair.Key, out index)) {
+                    custom.Add(pair.Key, pair.Value);
+                    at = DocNames(custom);
+                    continue;
+                }
                 if (edited != null && !edited.ContainsKey(pair.Key)) continue;
                 object value = pair.Value;
-                try { custom.Item(index).set_Value(ref value); }
-                catch (Exception e) { throw new InvalidOperationException("「" + pair.Key + "」写不进去（原来不是文字属性？）：" + e.Message); }
+                bool written = false;
+                try {
+                    var prop = custom.Item(index);
+                    prop.set_Value(ref value);
+                    string back = Convert.ToString(prop.get_Value()) ?? "";
+                    written = string.Equals(back, pair.Value ?? "", StringComparison.Ordinal);
+                } catch {
+                    written = false;
+                }
+                if (!written) {
+                    // 原属性为数值/日期/空类型导致 set_Value 失败或未生效时，删旧重建为文本属性
+                    try {
+                        custom.Item(index).Delete();
+                        custom.Add(pair.Key, pair.Value);
+                        at = DocNames(custom);
+                    } catch (Exception e) {
+                        throw new InvalidOperationException("「" + pair.Key + "」写不进去（原来不是文字属性？）：" + Message(e));
+                    }
+                }
+            }
+        }
+
+        void VerifyDocWritten(object doc, List<KeyValuePair<string, string>> writes, IDictionary<string, string> edited){
+            var missingOrDiff = Attempt("回读核验内存文档属性", () => {
+                var bad = new List<string>();
+                var custom = DocCustom(doc);
+                var at = DocNames(custom);
+                foreach (var pair in writes) {
+                    if (edited != null && !edited.ContainsKey(pair.Key)) continue;
+                    int idx;
+                    if (!at.TryGetValue(pair.Key, out idx)) { bad.Add(pair.Key + "(缺失)"); continue; }
+                    string actual = "";
+                    try { actual = Convert.ToString(custom.Item(idx).get_Value()) ?? ""; } catch { }
+                    if (!string.Equals(actual, pair.Value ?? "", StringComparison.Ordinal)) {
+                        bad.Add(pair.Key + "(实际=" + actual + ", 期望=" + (pair.Value ?? "") + ")");
+                    }
+                }
+                return bad;
+            });
+            if (missingOrDiff != null && missingOrDiff.Count > 0) {
+                throw new InvalidOperationException("内存属性回读不一致：" + string.Join("；", missingOrDiff.ToArray()));
+            }
+        }
+
+        internal static bool IsAutoSavableOpenPart(object doc){
+            if (doc == null) return false;
+            if (doc is P.PartDocument || doc is P.SheetMetalDocument) return true;
+            try {
+                object dt = doc.GetType().InvokeMember("Type", BindingFlags.GetProperty, null, doc, null);
+                if (dt != null) {
+                    int iv = Convert.ToInt32(dt);
+                    if (iv == (int)F.DocumentTypeConstants.igPartDocument || iv == (int)F.DocumentTypeConstants.igSheetMetalDocument)
+                        return true;
+                }
+            } catch { }
+            return false;
+        }
+
+        bool TryAutoSaveOpenPart(object doc, string path){
+            if (!IsAutoSavableOpenPart(doc)) return false;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try {
+                if ((File.GetAttributes(path) & FileAttributes.ReadOnly) != 0) return false;
+            } catch { return false; }
+            bool oldAlerts = true, alertsChanged = false;
+            try {
+                if (app != null) {
+                    try { oldAlerts = app.DisplayAlerts; app.DisplayAlerts = false; alertsChanged = true; } catch { }
+                }
+                Attempt("保存已打开零件", () => {
+                    doc.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, doc, null);
+                    return true;
+                });
+                try { if (app != null) app.DoIdle(); } catch { }
+                bool stillDirty = false;
+                try { stillDirty = Convert.ToBoolean(doc.GetType().InvokeMember("Dirty", BindingFlags.GetProperty, null, doc, null)); } catch { }
+                return !stillDirty;
+            } catch (Exception e) {
+                Log.Write("PropCardAutoSave " + path, e);
+                return false;
+            } finally {
+                if (alertsChanged && app != null) { try { app.DisplayAlerts = oldAlerts; } catch { } }
             }
         }
 
@@ -295,9 +397,11 @@ namespace TianGongCadSuite {
         // ---------- 已打开的文档 ----------
 
         // 文档的属性集合按接口类型取：从 Documents.Item / OccurrenceDocument 拿到的是裸 IDispatch
+        internal static F.PropertySets DocPropertySets(object doc){
+            return (F.PropertySets)doc.GetType().InvokeMember("Properties", BindingFlags.GetProperty, null, doc, null);
+        }
         internal static F.Properties DocCustom(object doc){
-            object sets = doc.GetType().InvokeMember("Properties", BindingFlags.GetProperty, null, doc, null);
-            return ((F.PropertySets)sets).Item("Custom");
+            return DocPropertySets(doc).Item("Custom");
         }
 
         // 从内存文档安全读取材料（1-based 枚举，避免按名取不存在属性导致原生异常）
@@ -328,13 +432,16 @@ namespace TianGongCadSuite {
             opened = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
             if (app == null) return;
             try {
-                var docs = app.Documents;
-                for (int i = 1; i <= docs.Count; i++) {
-                    object d = docs.Item(i);
-                    Remember(FullName(d), d);
-                    var dft = d as SolidEdgeDraft.DraftDocument;
-                    if (dft != null) RememberDraftLinks(dft);
-                }
+                Attempt("枚举已打开文档", () => {
+                    var docs = app.Documents;
+                    for (int i = 1; i <= docs.Count; i++) {
+                        object d = docs.Item(i);
+                        Remember(FullName(d), d);
+                        var dft = d as SolidEdgeDraft.DraftDocument;
+                        if (dft != null) RememberDraftLinks(dft);
+                    }
+                    return true;
+                });
             } catch (Exception e) { Log.Write("PropCardDocs", e); }
             if (root is SolidEdgeDraft.DraftDocument) RememberDraftLinks((SolidEdgeDraft.DraftDocument)root);
         }
