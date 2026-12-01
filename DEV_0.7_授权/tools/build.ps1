@@ -87,6 +87,9 @@ if(Test-Path -LiteralPath $fixture){Copy-Item -LiteralPath $fixture -Destination
 $seed=Join-Path $root "tests\fixtures\lineup-models-seed.xml"
 if(Test-Path -LiteralPath $seed){Copy-Item -LiteralPath $seed -Destination $bin -Force}
 
+$dftTpl=Join-Path $root "src\Modules\Drawing\Templates\A4-SK图纸+.dft"
+if(Test-Path -LiteralPath $dftTpl){Copy-Item -LiteralPath $dftTpl -Destination $bin -Force}
+
 $key=Join-Path $root "tests\fixtures\license-test.tgkey"
 if($DevBuild -and (Test-Path -LiteralPath $key)){Copy-Item -LiteralPath $key -Destination (Join-Path $bin 'license-test.tgkey') -Force}
 

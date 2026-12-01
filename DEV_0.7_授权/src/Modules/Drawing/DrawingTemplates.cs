@@ -8,8 +8,9 @@ using S=SolidEdgeFrameworkSupport;
 
 namespace TianGongCadSuite {
     public sealed class DrawingOptions {
-        public string TemplateA3, TemplateA4;   // 空 = 自动找（DrawingTemplates）
-        public string DimensionStyle;           // 空 = 默认按公司标准择优（A3-国标-水平 / A3-国标）
+        public string TemplatePath;             // 非空 = 用户替换的单一工程图模板（自动按其实际图幅排版）；空 = 默认使用 A4-SK图纸+.dft
+        public string TemplateA3, TemplateA4;   // 兼容测试/探针显式指定双模板；常规界面留空走 TemplatePath / 默认模板
+        public string DimensionStyle;           // 空 = 默认按公司标准择优（A4-国标-水平 / A4-国标 / A3-国标-水平 / A3-国标）
         public string OutputDir;                // 空 = 放在模型旁边
         public string OutputName;               // 空 = 与模型同名（批量遇同目录同名 .asm/.par 冲突时由调用方区分）
         public bool Overwrite;                  // 已有同名工程图时：false = 另存为「名字(自动).dft」
@@ -40,8 +41,46 @@ namespace TianGongCadSuite {
         public double Completeness { get { return Required == 0 ? 1 : (double)Covered / Required; } }
     }
 
-    // 找公司模板：优先读天工已配置的模板目录，再查安装目录 Template\SK先惠\A3-SK图纸.dft / A4-SK图纸.dft；没有才回退天工自带 GB 模板
+    // 找公司模板：默认优先用随插件分发的 A4-SK图纸+.dft（再查天工已配置模板目录 / 安装目录 Template\SK先惠\A4-SK图纸+.dft），
+    // 没有才依次回退 A4-SK图纸.dft / A3-SK图纸.dft / 天工自带 GB 模板。用户可通过「替换模板」指定任意 .dft。
     public static class DrawingTemplates {
+        public const string DefaultFileName = "A4-SK图纸+.dft";
+        public const string CustomTemplateChoiceKey = "drawing.template";
+
+        public static string GetSavedCustomTemplate(){
+            return (Choices.Get(CustomTemplateChoiceKey, "") ?? "").Trim();
+        }
+        public static void SetSavedCustomTemplate(string path){
+            Choices.Set(CustomTemplateChoiceKey, (path ?? "").Trim());
+        }
+        public static string DescribeTemplate(string customPath){
+            string clean = (customPath ?? "").Trim();
+            if (clean.Length == 0) return "默认 (" + DefaultFileName + ")";
+            string name = Path.GetFileName(clean);
+            if (string.IsNullOrEmpty(name)) name = clean;
+            return File.Exists(clean) ? name : (name + "（路径无效）");
+        }
+        public static string BundledDefault(){
+            try {
+                string asmDir = Path.GetDirectoryName(typeof(DrawingTemplates).Assembly.Location) ?? "";
+                if (asmDir.Length > 0) {
+                    string direct = Path.Combine(asmDir, DefaultFileName);
+                    if (File.Exists(direct)) return direct;
+                    string sub = Path.Combine(asmDir, "Templates", DefaultFileName);
+                    if (File.Exists(sub)) return sub;
+                }
+            } catch { }
+            return "";
+        }
+        public static string FindDefault(F.Application app){
+            string bundled = BundledDefault();
+            if (bundled.Length > 0) return bundled;
+            string a4 = FindCompany(app, "A4");
+            if (a4.Length > 0) return a4;
+            string a3 = FindCompany(app, "A3");
+            if (a3.Length > 0) return a3;
+            return FindFallback(app);
+        }
         public static string Root(){
             try {
                 string inst = Path.Combine(CadBuilder.CadInstallRoot, "Template");
@@ -58,14 +97,21 @@ namespace TianGongCadSuite {
             if (company.Length > 0) return company;
             return FindFallback(app);
         }
-        // 只查公司模板（A3-SK图纸.dft / A4-SK图纸.dft），避免 A4 缺失时误回退到非公司 GB 模板而放弃已存在的公司 A3 模板
+        // 只查公司模板：A4 优先匹配 A4-SK图纸+.dft（随插件附带或公司模板目录），找不到再查 A4-SK图纸.dft；A3 同理优先 + 版
         public static string FindCompany(F.Application app, string size){
-            string fileName = size + "-SK图纸.dft";
-            foreach (var dir in CandidateDirs(app)) {
-                string direct = Path.Combine(dir, fileName);
-                if (File.Exists(direct)) return direct;
-                string sk = Path.Combine(dir, "SK先惠", fileName);
-                if (File.Exists(sk)) return sk;
+            bool isA4 = string.Equals(size, "A4", StringComparison.OrdinalIgnoreCase);
+            if (isA4) {
+                string bundled = BundledDefault();
+                if (bundled.Length > 0) return bundled;
+            }
+            var names = new[] { size + "-SK图纸+.dft", size + "-SK图纸.dft" };
+            foreach (var fileName in names) {
+                foreach (var dir in CandidateDirs(app)) {
+                    string direct = Path.Combine(dir, fileName);
+                    if (File.Exists(direct)) return direct;
+                    string sk = Path.Combine(dir, "SK先惠", fileName);
+                    if (File.Exists(sk)) return sk;
+                }
             }
             return "";
         }

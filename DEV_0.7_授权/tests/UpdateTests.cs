@@ -73,12 +73,14 @@ namespace PanelTests {
                 f.StartPosition = FormStartPosition.Manual; f.Location = new Point(40, 40);
                 f.Show(); Application.DoEvents();
                 Shot(f, Path.Combine(dir, "update-1-found.png"));
+                check("发现新版本：含「强制关闭天工进程并更新」按钮", FindButton(f, "强制关闭天工进程并更新") != null);
                 f.FinishForTest(@"C:\x\pkg", null);
                 Shot(f, Path.Combine(dir, "update-2-done.png"));
-                check("下载完：主按钮「立即更新」、次按钮「关闭天工时再装」", FindButton(f, "立即更新") != null && FindButton(f, "关闭天工时再装") != null);
+                check("下载完：主按钮「立即更新」、危险次按钮「强制关闭天工进程并更新」、次按钮「关闭天工时再装」",
+                    FindButton(f, "立即更新") != null && FindButton(f, "强制关闭天工进程并更新") != null && FindButton(f, "关闭天工时再装") != null);
                 f.FinishForTest(null, "连不上更新服务器（ConnectFailure）。");
                 Shot(f, Path.Combine(dir, "update-3-failed.png"));
-                check("下载失败：主按钮变「重试」", FindButton(f, "重试") != null);
+                check("下载失败：主按钮变「重试」且保留强制更新按钮", FindButton(f, "重试") != null && FindButton(f, "强制关闭天工进程并更新") != null);
                 f.Close();
             }
         }
@@ -186,6 +188,20 @@ namespace PanelTests {
                 Console.WriteLine("   update.log: " + text.Trim().Replace("\r\n", " ⏎ "));
                 check("取消关闭：天工关掉后照样装（DRYRUN）", text.IndexOf("DRYRUN 会运行") >= 0);
                 check("取消关闭：装完不会突然把天工打开", text.IndexOf("已重新打开") < 0 && File.ReadAllLines(starts).Length == 1);
+
+                // (c) 强制关闭天工进程并更新：即使假天工拒绝关闭（--refuse），也会强制结束进程、安装并重新打开
+                File.Delete(starts); File.Delete(log);
+                var stuck = System.Diagnostics.Process.Start(fakeExe, "--refuse");
+                Thread.Sleep(1500);
+                check("强制更新：起了等待脚本", AutoUpdate.Schedule(m, pkg, true, true, out error));
+                text = "";
+                for (int i = 0; i < 60 && text.IndexOf("DRYRUN 已重新打开") < 0; i++) { Thread.Sleep(500); try { text = File.ReadAllText(log); } catch { } }
+                Console.WriteLine("   update.log (force): " + text.Trim().Replace("\r\n", " ⏎ "));
+                check("强制更新：拒绝关闭的假天工被强制结束", stuck.HasExited);
+                check("强制更新：装完（DRYRUN）后重新打开了天工", text.IndexOf("DRYRUN 已重新打开") >= 0);
+                Thread.Sleep(1500);
+                var fLines = File.Exists(starts) ? File.ReadAllLines(starts) : new string[0];
+                check("强制更新：假天工启动了两次（原来那次 + 重新打开），实 " + fLines.Length, fLines.Length == 2);
             } finally {
                 foreach (var p in System.Diagnostics.Process.GetProcessesByName(AutoUpdate.CadNameForTest)) { try { p.Kill(); } catch { } }
                 AutoUpdate.DryRunForTest = false; AutoUpdate.CadNameForTest = null; AutoUpdate.CadExeForTest = null; AutoUpdate.CloseWaitSecondsForTest = 0;

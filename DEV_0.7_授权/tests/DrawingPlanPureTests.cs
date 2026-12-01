@@ -234,17 +234,35 @@ namespace TianGongCadSuite {
             string s1, s2; DrawingText.ThreadOnly("M4", new ModelHole { Radius = 1.62 * mm, Through = false, Depth = 10.12 * mm }, out s1, out s2);
             Check(s1 == "" && s2 == "%DI3.3%DP10.12", "只有螺纹线的盲螺纹孔：不写假螺纹深度，底孔 Ø3.3↧10.12");
 
-            // ---- 0.13.4 样式、盲孔名义深度、单跨线性、靠侧落点、倒角邻边与细长件比例 ----
+            // ---- 0.13.4 / 0.14.1 样式（含 A4-国标-水平 / A4-国标 / A3-国标-水平 / A3-国标）、图幅适配、盲孔名义深度、单跨线性、靠侧落点、倒角邻边与细长件比例 ----
             var a4Styles = new[] { "中心线", "A3-国标-水平", "ISO", "DIN", "A3-国标", "A4-国标", "标题栏文本", "A4-国标-水平", "A4-水平2", "A4-孔" };
             var a3Styles = new[] { "中心线", "A3-国标-水平", "ISO", "DIN", "A3-国标", "A4-国标", "A3-水平2", "A4-国标-水平", "A3-孔" };
-            Check(DrawingStyleRules.PrimaryDimensionStyle(a4Styles, "A4") == "A3-国标-水平", "A4 模板主尺寸样式选 A3-国标-水平（不用 1.5mm A4-水平2）");
-            Check(DrawingStyleRules.PrimaryDimensionStyle(a3Styles, "A3") == "A3-国标-水平", "A3 模板主尺寸样式选 A3-国标-水平（不用单边箭头 A3-孔）");
+            Check(DrawingStyleRules.DefaultDimensionStyle == "A4-国标-水平", "默认尺寸样式为 A4-国标-水平");
+            Check(DrawingStyleRules.DimensionStyleChoices.Length == 4
+                && DrawingStyleRules.DimensionStyleChoices[0] == "A4-国标-水平"
+                && DrawingStyleRules.DimensionStyleChoices.Contains("A4-国标")
+                && DrawingStyleRules.DimensionStyleChoices.Contains("A3-国标-水平")
+                && DrawingStyleRules.DimensionStyleChoices.Contains("A3-国标"), "尺寸样式下拉列表包含 A4/A3 国标及水平共 4 项");
+            Check(DrawingStyleRules.PrimaryDimensionStyle(a4Styles, "A4") == "A4-国标-水平", "A4 模板主尺寸样式默认选 A4-国标-水平（不用 A4-孔 / 1.5mm A4-水平2）");
+            Check(DrawingStyleRules.PrimaryDimensionStyle(a3Styles, "A3") == "A3-国标-水平", "A3 模板主尺寸样式默认选 A3-国标-水平（不用单边箭头 A3-孔）");
+            Check(DrawingStyleRules.PrimaryDimensionStyle(a4Styles, "A4", "A4-国标") == "A4-国标", "指定偏好 A4-国标 时优先选 A4-国标");
+            Check(DrawingStyleRules.PrimaryDimensionStyle(a4Styles, "A4", "A4-国标水平") == "A4-国标-水平", "指定偏好 A4-国标水平 兼容匹配模板中的 A4-国标-水平");
             Check(DrawingStyleRules.PrimaryDimensionStyle(a3Styles, "A3", "A3-国标") == "A3-国标", "指定偏好 A3-国标 时优先选 A3-国标");
             Check(DrawingStyleRules.PrimaryDimensionStyle(a3Styles, "A3", "A3-国标水平") == "A3-国标-水平", "指定偏好 A3-国标水平 兼容匹配模板中的 A3-国标-水平");
             Check(DrawingStyleRules.PrimaryDimensionStyle(new[] { "ISO", "A3-国标水平", "A3-孔" }, "A3") == "A3-国标水平", "模板样式名为无连字符的 A3-国标水平 也能命中");
             Check(DrawingStyleRules.PrimaryDimensionStyle(new[] { "ISO", "A3－国标", "A3-孔" }, "A3", "A3-国标") == "A3－国标", "全角连字符变体 A3－国标 也能按偏好命中");
             Check(DrawingStyleRules.PrimaryDimensionStyle(new[] { "ISO", "A3-国标", "A3-孔" }, "A3") == "A3-国标", "只有 A3-国标 时选 A3-国标（绝不落回 A3-孔）");
-            Check(DrawingStyleRules.NormalizePreferredStyle("A3-国标水平") == "A3-国标-水平" && DrawingStyleRules.NormalizePreferredStyle("A3-国标") == "A3-国标" && DrawingStyleRules.NormalizePreferredStyle("") == "A3-国标-水平", "样式偏好归一化正确");
+            Check(DrawingStyleRules.NormalizePreferredStyle("A4-国标水平") == "A4-国标-水平"
+                && DrawingStyleRules.NormalizePreferredStyle("A4-国标") == "A4-国标"
+                && DrawingStyleRules.NormalizePreferredStyle("A3-国标水平") == "A3-国标-水平"
+                && DrawingStyleRules.NormalizePreferredStyle("A3-国标") == "A3-国标"
+                && DrawingStyleRules.NormalizePreferredStyle("") == "A4-国标-水平", "样式偏好归一化正确");
+            var zA4 = SheetZones.ForSheetSize(0.297, 0.210);
+            var zA3 = SheetZones.ForSheetSize(0.420, 0.297);
+            var zA2 = SheetZones.ForSheetSize(0.594, 0.420);
+            Check(zA4.Name == "A4" && zA3.Name == "A3" && zA2.Name == "A2" && zA2.MainW > 0.35 && zA2.Iso[2] < zA2.Width, "SheetZones.ForSheetSize 自动识别 A4/A3/A2 模板图幅");
+            double aix, aiy, ais;
+            Check(DrawingLayout.PlaceAssemblyIso(zA4, 0.140, 0.210, 0.080, 0.08, 0.06, 0.5, out aix, out aiy, out ais) && aix > 0 && aiy > 0 && aix < zA4.Width && aiy < zA4.Height, "A4 装配图轴测区自动适配有效坐标");
             Check(DrawingStyleRules.ParseTemplateFolder(@"C:\Program Files\NDS\TianGong 2025\Template\SK先惠//LISTTYPE_3/0/") == @"C:\Program Files\NDS\TianGong 2025\Template\SK先惠", "天工模板路径清洗去掉 //LISTTYPE 后缀");
             Check(DrawingStyleRules.PrimaryDimensionStyle(new[] { "ISO", "DIN" }, "A3") == "", "非公司模板保留原活动样式");
             Check(DrawingStyleRules.EngravingStyle(a4Styles, "A4") == "A3-国标", "刻字引线样式选 A3-国标");

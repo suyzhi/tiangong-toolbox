@@ -67,11 +67,20 @@ namespace TianGongCadSuite {
                     df.TestSetSearch("");
                     Check(df.TestVisibleCount == 4, "DrawingForm clearing search restores 4 items");
 
-                    Check(df.TestDimensionStyle == "A3-国标-水平" || df.TestDimensionStyle == "A3-国标", "DrawingForm default dimension style is A3-国标-水平 or A3-国标 (got " + df.TestDimensionStyle + ")");
+                    Check(df.TestDimensionStyle == "A4-国标-水平" || df.TestDimensionStyle == "A4-国标" || df.TestDimensionStyle == "A3-国标-水平" || df.TestDimensionStyle == "A3-国标",
+                        "DrawingForm default dimension style is valid GB style (got " + df.TestDimensionStyle + ")");
+                    df.TestSetDimensionStyle("A4-国标");
+                    Check(df.TestDimensionStyle == "A4-国标", "DrawingForm supports switching to A4-国标");
+                    df.TestSetDimensionStyle("A4-国标水平");
+                    Check(df.TestDimensionStyle == "A4-国标-水平", "DrawingForm normalizes A4-国标水平 to A4-国标-水平");
                     df.TestSetDimensionStyle("A3-国标");
                     Check(df.TestDimensionStyle == "A3-国标", "DrawingForm supports switching to A3-国标");
                     df.TestSetDimensionStyle("A3-国标水平");
                     Check(df.TestDimensionStyle == "A3-国标-水平", "DrawingForm normalizes A3-国标水平 to A3-国标-水平");
+                    df.TestCustomTemplate = @"C:\custom\MyTpl.dft";
+                    Check(df.TestCustomTemplate == @"C:\custom\MyTpl.dft", "DrawingForm supports replacing custom drawing template");
+                    df.TestCustomTemplate = "";
+                    Check(df.TestCustomTemplate == "", "DrawingForm supports resetting to default template");
                 }
 
                 // 4. FormatConvertForm：默认方案 B（各自源文件夹原地输出）、多站位预览与模式切换

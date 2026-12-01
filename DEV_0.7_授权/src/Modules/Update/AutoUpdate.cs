@@ -216,7 +216,7 @@ namespace TianGongCadSuite {
             if (WaiterRunning()) return;
             Log.Write("UpdateResume", "上次下载的 " + s.Staged + " 还没装上，重新等天工关闭后安装");
             string error;
-            if (!LaunchWaiter(s.StagedDir, s.Staged, false, out error)) Log.Write("UpdateResume", error);
+            if (!LaunchWaiter(s.StagedDir, s.Staged, false, false, out error)) Log.Write("UpdateResume", error);
         }
 
         // ---------- 提示（UI 线程：用户点工具箱命令时） ----------
@@ -360,14 +360,18 @@ namespace TianGongCadSuite {
             }
         }
 
-        // 下载好以后：起等待脚本，记下"已下载待安装"。restart = 「立即更新」：脚本先请天工关闭，装好后重新打开
-        public static bool Schedule(UpdateManifest m, string pkg, out string error){ return Schedule(m, pkg, false, out error); }
-        public static bool Schedule(UpdateManifest m, string pkg, bool restart, out string error){
+        // 下载好以后：起等待脚本，记下"已下载待安装"。
+        // restart = 「立即更新」：脚本先请天工关闭，装好后重新打开；
+        // forceKill = 「强制关闭天工进程并更新」：直接强制结束所有天工进程（含后台残留进程），装好后重新打开。
+        public static bool Schedule(UpdateManifest m, string pkg, out string error){ return Schedule(m, pkg, false, false, out error); }
+        public static bool Schedule(UpdateManifest m, string pkg, bool restart, out string error){ return Schedule(m, pkg, restart, false, out error); }
+        public static bool Schedule(UpdateManifest m, string pkg, bool restart, bool forceKill, out string error){
             string failMark = Path.Combine(pkg, ".install-failed");
             if (File.Exists(failMark)) { try { File.Delete(failMark); } catch { } }
-            if (!LaunchWaiter(pkg, m.Version, restart, out error)) return false;
+            if (!LaunchWaiter(pkg, m.Version, restart || forceKill, forceKill, out error)) return false;
             var s = Load(); s.Staged = m.Version; s.StagedDir = pkg; s.SnoozeUntil = DateTime.MinValue; Save(s);
-            Log.Write("UpdateStaged", m.Version + (restart ? " 立即更新：请天工关闭，装好后重新打开：" : " 已下载，等天工关闭后安装：") + pkg);
+            string mode = forceKill ? " 强制关闭天工进程并更新：" : (restart ? " 立即更新：请天工关闭，装好后重新打开：" : " 已下载，等天工关闭后安装：");
+            Log.Write("UpdateStaged", m.Version + mode + pkg);
             return true;
         }
 
@@ -401,13 +405,46 @@ namespace TianGongCadSuite {
 
         // 等所有天工进程退出 → 运行安装包里的 install.ps1 -Force → 弹一句结果。写在 updates\apply-update.ps1
         internal const string WaiterScript =
-@"param([string]$Pkg, [string]$Version, [string]$Log, [string]$PidFile = '', [switch]$DryRun, [switch]$Restart, [string]$CadExe = '', [string]$CadName = 'TianGong', [int]$CloseWait = 300)
+@"param([string]$Pkg, [string]$Version, [string]$Log, [string]$PidFile = '', [switch]$DryRun, [switch]$Restart, [switch]$ForceKill, [string]$CadExe = '', [string]$CadName = 'TianGong', [int]$CloseWait = 300)
 $ErrorActionPreference = 'Continue'
 function W([string]$s){ try { Add-Content -LiteralPath $Log -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + ' ' + $s) -Encoding UTF8 } catch {} }
+function Get-Targets {
+    if ($CadName -eq 'TianGong') {
+        $names = @('TianGong','TianGongConverter','TianGongDrillWorker','PanelLauncher','TrainingExportRunner','SuiteRenameWorker')
+        @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.ProcessName })
+    } else {
+        @(Get-Process -Name $CadName -ErrorAction SilentlyContinue)
+    }
+}
 function Busy { @(Get-Process -Name $CadName -ErrorAction SilentlyContinue).Count -gt 0 }
 try {
 $relaunch = $false
-if ($Restart) {
+if ($ForceKill) {
+    # 强制关闭天工进程并更新：先等 1 秒让更新窗口保存状态退出，再强制结束所有天工本体及插件工作器进程（含后台残留进程）
+    Start-Sleep -Seconds 1
+    W ('强制更新 ' + $Version + '：强制结束天工进程')
+    for ($i = 0; $i -lt 15; $i++) {
+        $targets = Get-Targets
+        if ($targets.Count -eq 0) { break }
+        foreach ($p in $targets) {
+            try { W ('  强制结束 ' + $p.ProcessName + ' (PID ' + $p.Id + ')'); Stop-Process -Id $p.Id -Force -ErrorAction Stop }
+            catch {
+                try { & taskkill.exe /F /PID $p.Id 2>&1 | Out-Null; W ('  taskkill /F PID ' + $p.Id) } catch {}
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+    $left = Get-Targets
+    if ($left.Count -gt 0) {
+        $pids = ($left | ForEach-Object { $_.Id }) -join ','
+        W ('仍有天工进程未能强制结束（PID ' + $pids + '），放弃本次强制更新')
+        try { Set-Content -LiteralPath (Join-Path $Pkg '.install-failed') -Value ((Get-Date).ToString('s') + ' force-kill-failed pids=' + $pids) -Encoding UTF8 } catch {}
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show('未能强制结束天工进程（PID ' + $pids + '）。' + [Environment]::NewLine + '请在任务管理器手动结束后运行：' + (Join-Path $Pkg '安装.cmd'), '天工工具箱 更新', 'OK', 'Warning') | Out-Null
+        exit 4
+    }
+    $relaunch = $true
+} elseif ($Restart) {
     # 立即更新：请天工关闭（等于点窗口的 ×；没保存的文件天工自己会问）。5 分钟内关掉了才在装好后重新打开它
     Start-Sleep -Seconds 2
     W ('立即更新 ' + $Version + '：请天工关闭')
@@ -454,20 +491,22 @@ if ($ok) {
 }
 ";
 
-        static bool LaunchWaiter(string pkg, string version, bool restart, out string error){
+        static bool LaunchWaiter(string pkg, string version, bool restart, bool forceKill, out string error){
             error = null;
             try {
-                KillWaiter();   // 已经有一个在等（比如先选了"关闭天工时再装"，又点「立即更新」）：换成新的
+                KillWaiter();   // 已经有一个在等（比如先选了"关闭天工时再装"，又点「立即更新」或「强制关闭天工进程并更新」）：换成新的
                 Directory.CreateDirectory(UpdatesRoot);
                 string script = Path.Combine(UpdatesRoot, "apply-update.ps1");
                 File.WriteAllText(script, WaiterScript, new UTF8Encoding(true));   // 带 BOM：Windows PowerShell 5 才按 UTF-8 读中文
                 string ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
                 string cmd = "\"" + ps + "\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script + "\" -Pkg \"" + pkg
                            + "\" -Version \"" + version + "\" -Log \"" + WaiterLog + "\" -PidFile \"" + WaiterPidFile + "\"" + (DryRunForTest ? " -DryRun" : "");
-                if (restart) {
+                if (forceKill) cmd += " -ForceKill";
+                if (restart || forceKill) {
                     string exe = CadExeForTest;
                     if (exe == null) { try { exe = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName; } catch { exe = ""; } }   // 插件就在天工进程里
-                    cmd += " -Restart -CadExe \"" + exe + "\"";
+                    if (!forceKill) cmd += " -Restart";
+                    cmd += " -CadExe \"" + exe + "\"";
                 }
                 if (CadNameForTest != null) cmd += " -CadName \"" + CadNameForTest + "\"";
                 if (CloseWaitSecondsForTest > 0) cmd += " -CloseWait " + CloseWaitSecondsForTest;

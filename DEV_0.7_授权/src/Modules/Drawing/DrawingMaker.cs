@@ -19,13 +19,26 @@ namespace TianGongCadSuite {
                 try { oldAlerts = app.DisplayAlerts; app.DisplayAlerts = false; alertsChanged = true; } catch { }
                 // 覆盖保存前先检查目标 .dft 是否已在天工打开，避免耗时出完图后在 SaveAs 最后一步失败丢图
                 if (opt.Save && opt.Overwrite) CheckTargetNotOpen(app, ResolveTargetPath(modelPath, opt));
-                // 优先查公司 SK先惠 A4/A3 模板；仅当两者都找不到时才回退通用 GB 模板，避免缺 A4 时丢掉已存在的公司 A3 模板
-                string a4 = !string.IsNullOrEmpty(opt.TemplateA4) ? opt.TemplateA4 : DrawingTemplates.FindCompany(app, "A4");
-                string a3 = !string.IsNullOrEmpty(opt.TemplateA3) ? opt.TemplateA3 : DrawingTemplates.FindCompany(app, "A3");
-                if (a3.Length == 0 && a4.Length == 0) a3 = DrawingTemplates.FindFallback(app);
-                if (a3.Length == 0 && a4.Length == 0) throw new InvalidOperationException("找不到工程图模板（天工安装目录 Template\\SK先惠）。");
+                // 模板解析：
+                //   1) 用户通过「替换模板」显式指定 TemplatePath → 统一用该模板并按其实际纸张图幅排版；
+                //   2) 外部测试显式传入 TemplateA4/TemplateA3 → 保留双模板按图幅择优兼容；
+                //   3) 默认 → 统一使用 A4-SK图纸+.dft（DrawingTemplates.FindDefault）。
+                string singleTpl = "";
+                string a4 = "", a3 = "";
+                if (!string.IsNullOrEmpty(opt.TemplatePath)) {
+                    singleTpl = opt.TemplatePath.Trim();
+                    if (!File.Exists(singleTpl)) throw new InvalidOperationException("找不到指定的工程图模板：" + singleTpl);
+                } else if (!string.IsNullOrEmpty(opt.TemplateA4) || !string.IsNullOrEmpty(opt.TemplateA3)) {
+                    a4 = !string.IsNullOrEmpty(opt.TemplateA4) ? opt.TemplateA4 : DrawingTemplates.FindCompany(app, "A4");
+                    a3 = !string.IsNullOrEmpty(opt.TemplateA3) ? opt.TemplateA3 : DrawingTemplates.FindCompany(app, "A3");
+                    if (a3.Length == 0 && a4.Length == 0) a3 = DrawingTemplates.FindFallback(app);
+                    if (a3.Length == 0 && a4.Length == 0) throw new InvalidOperationException("找不到工程图模板（天工安装目录 Template\\SK先惠）。");
+                } else {
+                    singleTpl = DrawingTemplates.FindDefault(app);
+                    if (singleTpl.Length == 0) throw new InvalidOperationException("找不到默认工程图模板（" + DrawingTemplates.DefaultFileName + "）。");
+                }
                 // 1. 先用可用模板建一张，借它的模型链接读零件（不用在 CAD 里另开窗口）
-                string openedTpl = a4.Length > 0 ? a4 : a3;
+                string openedTpl = singleTpl.Length > 0 ? singleTpl : (a4.Length > 0 ? a4 : a3);
                 dft = (D.DraftDocument)app.Documents.Add("SolidEdge.DraftDocument", openedTpl);
                 Idle(app);
                 var link = dft.ModelLinks.Add(modelPath);
@@ -45,23 +58,27 @@ namespace TianGongCadSuite {
                     : facts.PartKind == DrawingPartKind.ProfileFrame ? "型材框架"
                     : facts.PartKind == DrawingPartKind.Lathe ? "车床回转件" : "机加件";
                 o.Notes.Add("视图 模型[" + kindTag + "]：孔 X/Y/Z=" + string.Join("/", facts.Holes) + " 台阶=" + string.Join("/", facts.Steps) + " 倒角=" + facts.Chamfers.Count + "(最大 C" + facts.ChamferMax + ") 三维孔=" + holes.Count);
-                // 2. 选视图、排版：双模板都有时按 A4/A3 择优；仅有一种模板时直接按该图幅排版，杜绝 A4 布局塞进 A3 图框或重复开关文档
+                // 2. 选视图、排版：单模板模式（默认 A4-SK图纸+.dft 或用户替换模板）直接按模板真实图幅排版，零重复开关文档
                 var specs = DrawingLayout.Choose(facts);
                 double iw, ih; DrawingLayout.IsoBox(facts.Size, out iw, out ih);
                 DwgLayout lay;
-                if (a4.Length > 0 && a3.Length > 0) lay = DrawingLayout.Arrange(specs, iw, ih);
-                else if (a3.Length > 0) lay = DrawingLayout.ArrangeForSheet(specs, SheetZones.A3(), iw, ih);
-                else lay = DrawingLayout.ArrangeForSheet(specs, SheetZones.A4(), iw, ih);
-                string wantTpl = lay.Zones.Name == "A4" ? a4 : a3;
-                if (!string.Equals(openedTpl, wantTpl, StringComparison.OrdinalIgnoreCase)) {
-                    try { dft.Close(false); } catch { }
-                    dft = null;
-                    dft = (D.DraftDocument)app.Documents.Add("SolidEdge.DraftDocument", wantTpl);
-                    Idle(app);
-                    link = dft.ModelLinks.Add(modelPath);
+                if (singleTpl.Length > 0) {
+                    lay = DrawingLayout.ArrangeForSheet(specs, ReadSheetZones(dft.ActiveSheet, SheetZones.A4()), iw, ih);
+                } else {
+                    if (a4.Length > 0 && a3.Length > 0) lay = DrawingLayout.Arrange(specs, iw, ih);
+                    else if (a3.Length > 0) lay = DrawingLayout.ArrangeForSheet(specs, SheetZones.A3(), iw, ih);
+                    else lay = DrawingLayout.ArrangeForSheet(specs, SheetZones.A4(), iw, ih);
+                    string wantTpl = lay.Zones.Name == "A4" ? a4 : a3;
+                    if (!string.Equals(openedTpl, wantTpl, StringComparison.OrdinalIgnoreCase)) {
+                        try { dft.Close(false); } catch { }
+                        dft = null;
+                        dft = (D.DraftDocument)app.Documents.Add("SolidEdge.DraftDocument", wantTpl);
+                        Idle(app);
+                        link = dft.ModelLinks.Add(modelPath);
+                    }
                 }
                 o.Sheet = lay.Zones.Name; o.Scale = DrawingPlan.ScaleText(lay.Scale);
-                // 切换为公司标准尺寸样式（A3-国标-水平 或 A3-国标）：模板保存时常停留在 A4-水平2（1.5mm 细字）或 A3-孔（单边箭头），
+                // 切换为公司标准尺寸样式（A4-国标-水平 / A4-国标 / A3-国标-水平 / A3-国标）：模板保存时常停留在 A4-孔 / A4-水平2 / A3-孔，
                 // 必须同时锁定文档活动样式 + 标注集合 Style + 逐对象兜底核验，确保所有尺寸、孔标注、倒角、形位公差、粗糙度均不落回默认样式；
                 // 若模板缺公司样式，提前记录原活动样式以便检索中心线后无损恢复，防止活动样式残留为「中心线」。
                 string origActiveStyle = DwgWriter.GetActiveStyle(dft);
@@ -71,7 +88,7 @@ namespace TianGongCadSuite {
                 string centerStyle = DrawingStyleRules.CenterMarkStyle(stylesAvail, lay.Zones.Name);
                 string restoreStyle = dimStyle.Length > 0 ? dimStyle : origActiveStyle;
                 o.Style = dimStyle;
-                if (dimStyle.Length == 0) o.Notes.Add("模板未找到 A3-国标 / A3-国标-水平 尺寸样式，已沿用模板原样式");
+                if (dimStyle.Length == 0) o.Notes.Add("模板未找到所选国标尺寸样式，已沿用模板原样式");
                 D.Sheet sheet = dft.ActiveSheet;
                 DwgWriter.ApplySheetStyle(dft, sheet, dimStyle);
                 // 标题栏的「比例」读的是图纸比例
@@ -256,9 +273,20 @@ namespace TianGongCadSuite {
             return o;
         }
 
+        static SheetZones ReadSheetZones(D.Sheet sheet, SheetZones fallback){
+            if (sheet != null) {
+                try {
+                    double sw = sheet.SheetSetup.SheetWidth;
+                    double sh = sheet.SheetSetup.SheetHeight;
+                    if (sw > 0.10 && sh > 0.10) return SheetZones.ForSheetSize(sw, sh);
+                } catch { }
+            }
+            return fallback ?? SheetZones.A4();
+        }
+
         // ---- 装配图 ----
         // 公司装配图（普查 SK26.01-OK010-05-07A 等）：两个正投影标外形尺寸 + 一个轴测图挂零件序号 + 明细表（公司配置 SK-BOM）。
-        // A3：主视图（前视）左上、俯视图在它下面，轴测图右边，明细表压在标题栏上方往上长。
+        // 按模板实际图幅（默认 A4-SK图纸+.dft，替换模板时自动适配 A3/A4）排布主/俯视图、轴测图与明细表。
         public static DrawingOutcome Assembly(F.Application app, string asmPath, DrawingOptions opt){
             var o = new DrawingOutcome { Model = asmPath };
             if (opt == null) opt = new DrawingOptions();
@@ -267,30 +295,38 @@ namespace TianGongCadSuite {
             try {
                 try { oldAlerts = app.DisplayAlerts; app.DisplayAlerts = false; alertsChanged = true; } catch { }
                 if (opt.Save && opt.Overwrite) CheckTargetNotOpen(app, ResolveTargetPath(asmPath, opt));
-                string a3 = string.IsNullOrEmpty(opt.TemplateA3) ? DrawingTemplates.Find(app, "A3") : opt.TemplateA3;
-                if (a3.Length == 0) throw new InvalidOperationException("找不到工程图模板（天工安装目录 Template\\SK先惠）。");
-                dft = (D.DraftDocument)app.Documents.Add("SolidEdge.DraftDocument", a3);
+                string tpl = "";
+                if (!string.IsNullOrEmpty(opt.TemplatePath)) {
+                    tpl = opt.TemplatePath.Trim();
+                    if (!File.Exists(tpl)) throw new InvalidOperationException("找不到指定的工程图模板：" + tpl);
+                } else if (!string.IsNullOrEmpty(opt.TemplateA3)) {
+                    tpl = opt.TemplateA3;
+                } else {
+                    tpl = DrawingTemplates.FindDefault(app);
+                }
+                if (tpl.Length == 0) throw new InvalidOperationException("找不到默认工程图模板（" + DrawingTemplates.DefaultFileName + "）。");
+                dft = (D.DraftDocument)app.Documents.Add("SolidEdge.DraftDocument", tpl);
                 Idle(app);
-                // 装配图同样切到 A3-国标-水平 / A3-国标，避免外形线性尺寸继承 A3-孔 变成单边箭头；缺失公司样式时记录原活动样式
+                D.Sheet sheet = dft.ActiveSheet;
+                var z = ReadSheetZones(sheet, SheetZones.A4());
+                // 装配图同样切到所选国标尺寸样式（A4-国标-水平 / A4-国标 / A3-国标-水平 / A3-国标），避免继承 A4-孔 / A3-孔 变成单边箭头
                 string origActiveStyle = DwgWriter.GetActiveStyle(dft);
-                string dimStyle = DrawingStyleRules.PrimaryDimensionStyle(DwgWriter.AvailableStyles(dft), "A3", opt.DimensionStyle);
+                string dimStyle = DrawingStyleRules.PrimaryDimensionStyle(DwgWriter.AvailableStyles(dft), z.Name, opt.DimensionStyle);
                 string restoreStyle = dimStyle.Length > 0 ? dimStyle : origActiveStyle;
                 o.Style = dimStyle;
-                if (dimStyle.Length == 0) o.Notes.Add("模板未找到 A3-国标 / A3-国标-水平 尺寸样式，已沿用模板原样式");
-                D.Sheet sheet = dft.ActiveSheet;
+                if (dimStyle.Length == 0) o.Notes.Add("模板未找到所选国标尺寸样式，已沿用模板原样式");
                 DwgWriter.ApplySheetStyle(dft, sheet, dimStyle);
                 var link = dft.ModelLinks.Add(asmPath);
                 // 装配的 ModelLink.Range3d 天工给的是一个假的 200×200×200（e2e asm-3 实测），外形尺寸要从视图量：
                 // 先按 1:10 放主视图 + 俯视图，读它们在图纸上多大，换算出真实的长宽高，再定比例、挪位置
-                var z = SheetZones.A3();
                 const double s0 = 0.1;
-                var main = sheet.DrawingViews.AddAssemblyView(link, D.ViewOrientationConstants.igFrontView, s0, 0.10, 0.20, D.AssemblyDrawingViewTypeConstants.seAssemblyDesignedView);
+                var main = sheet.DrawingViews.AddAssemblyView(link, D.ViewOrientationConstants.igFrontView, s0, z.Main[0] + z.MainW * 0.35, z.Main[1] + z.MainH * 0.70, D.AssemblyDrawingViewTypeConstants.seAssemblyDesignedView);
                 Idle(app);
                 var mainEdges0 = DrawingViewRead.Edges(main);
                 if (mainEdges0.Count == 0)
                     throw new InvalidOperationException("装配主视图未投影出任何有效边线（装配为空或子零件全部缺失/未加载），已中止保存。");
                 D.DrawingView below = null;
-                try { below = sheet.DrawingViews.AddByFold(main, D.FoldTypeConstants.igFoldDown, 0.10, 0.08); Idle(app); } catch (Exception e) { o.Notes.Add("俯视图建不出来：" + e.Message); }
+                try { below = sheet.DrawingViews.AddByFold(main, D.FoldTypeConstants.igFoldDown, z.Main[0] + z.MainW * 0.35, z.Main[1] + z.MainH * 0.25); Idle(app); } catch (Exception e) { o.Notes.Add("俯视图建不出来：" + e.Message); }
                 // 视图的 Range 四周带一圈固定留白（1:10 时把 188 宽量成 326），所以量视图里图元的外框（视图坐标 = 模型尺寸）
                 var mb0 = DrawingPlan.Box(mainEdges0);
                 double sx = mb0[2] - mb0[0], sz = mb0[3] - mb0[1], sy = 0;
@@ -305,10 +341,11 @@ namespace TianGongCadSuite {
                     if (below != null) { try { var br0 = DwgWriter.SheetBox(below); sy = (br0[3] - br0[1]) / s0; } catch { } }
                     if (sy < 1e-4) sy = sx * 0.5;
                 }
-                // 主视图 X×Z，俯视图 X×Y 在下面；左边 2/3 宽放两个正投影
-                double availW = 0.250 - 2 * DrawingLayout.DimBand, availH = z.MainH - 3 * DrawingLayout.DimBand - DrawingLayout.Gap;
+                // 主视图 X×Z，俯视图 X×Y 在下面；左边主区放两个正投影
+                double mainSpanW = Math.Max(0.080, z.MainW * 0.88);
+                double availW = mainSpanW - 2 * DrawingLayout.DimBand, availH = z.MainH - 3 * DrawingLayout.DimBand - DrawingLayout.Gap;
                 double scale = DrawingPlan.PickScale(sx, sz + sy, availW, availH);
-                o.Sheet = "A3"; o.Scale = DrawingPlan.ScaleText(scale);
+                o.Sheet = z.Name; o.Scale = DrawingPlan.ScaleText(scale);
                 try { if (scale >= 1) sheet.SheetSetup.SetScale(scale, 1); else sheet.SheetSetup.SetScale(1, Math.Round(1 / scale, 3)); } catch { }
                 try { main.ScaleFactor = scale; SetViewScaleText(main, scale); Idle(app); } catch (Exception e) { Log.Write("DrawingAsmScale", e); }
                 if (below != null) { try { if (Math.Abs(below.ScaleFactor - scale) > 1e-9) below.ScaleFactor = scale; SetViewScaleText(below, scale); Idle(app); } catch { } }
@@ -318,9 +355,9 @@ namespace TianGongCadSuite {
                 // 折叠出来的俯视图只沿 Y 移动，保持与主视图水平投影对齐
                 if (below != null) { double by = my - sz * scale / 2 - DrawingLayout.DimBand - DrawingLayout.Gap - sy * scale / 2; Center(below, mx, by, false, true); }
                 // 轴测图 + 明细表
-                double isoX0 = 0.262, isoX1 = 0.412, isoY0 = 0.110, isoY1 = 0.242;
+                double isoX0 = z.Iso[0], isoX1 = z.Iso[2], isoY0 = z.Iso[1], isoY1 = z.Iso[3];
                 double iw, ih; DrawingLayout.IsoBox(new[] { sx, sy, sz }, out iw, out ih);
-                double isoScale = Math.Min(scale, DrawingPlan.PickScale(iw, ih, isoX1 - isoX0 - 0.02, isoY1 - isoY0 - 0.02));
+                double isoScale = Math.Min(scale, DrawingPlan.PickScale(iw, ih, Math.Max(0.02, isoX1 - isoX0 - 0.014), Math.Max(0.02, isoY1 - isoY0 - 0.014)));
                 var iso = sheet.DrawingViews.AddAssemblyView(link, D.ViewOrientationConstants.igTopFrontRightView, isoScale, (isoX0 + isoX1) / 2, (isoY0 + isoY1) / 2, D.AssemblyDrawingViewTypeConstants.seAssemblyDesignedView);
                 SetViewScaleText(iso, isoScale);
                 Idle(app); Center(iso, (isoX0 + isoX1) / 2, (isoY0 + isoY1) / 2, true, true);
@@ -337,14 +374,14 @@ namespace TianGongCadSuite {
                     int rows = 0; try { rows = pl.Rows.Count; } catch { }
                     o.Notes.Add("明细表 " + rows + " 行");
                     o.Required++; o.Covered++;
-                    double bx0 = 0.240, by1 = 0.0445 + (rows + 2) * 0.0075;
+                    double bx0 = z.Width * 0.57, by1 = 0.0445 + (rows + 2) * 0.0075;
                     try { double a, b, c, d; ((dynamic)pl).Range(out a, out b, out c, out d); bx0 = Math.Min(a, c); by1 = Math.Max(b, d); } catch { }
-                    double orthoRight = MeasureOrthoRight(main, below);
+                    double orthoRight = MeasureOrthoRight(main, below, z);
                     double ix, iy, s2;
-                    bool placed = DrawingLayout.PlaceAssemblyIso(orthoRight, bx0, by1, iw, ih, scale, out ix, out iy, out s2);
-                    if (!placed && bx0 > z.Main[0] + 0.140) {
-                        // 长明细表（≥25 行）把上方和右侧都挤满时：适度缩窄正投影占宽重排主/俯视图，在明细表左侧腾出独立轴测区
-                        double narrowAvailW = Math.Max(0.080, bx0 - 0.085 - z.Main[0] - 2 * DrawingLayout.DimBand);
+                    bool placed = DrawingLayout.PlaceAssemblyIso(z, orthoRight, bx0, by1, iw, ih, scale, out ix, out iy, out s2);
+                    if (!placed && bx0 > z.Main[0] + 0.110) {
+                        // 长明细表把上方和右侧都挤满时：适度缩窄正投影占宽重排主/俯视图，在明细表左侧腾出独立轴测区
+                        double narrowAvailW = Math.Max(0.060, bx0 - 0.065 - z.Main[0] - 2 * DrawingLayout.DimBand);
                         double newScale = DrawingPlan.PickScale(sx, sz + sy, narrowAvailW, availH);
                         if (newScale < scale - 1e-9) {
                             scale = newScale;
@@ -355,16 +392,16 @@ namespace TianGongCadSuite {
                             mx = left + sx * scale / 2; my = top - sz * scale / 2;
                             Center(main, mx, my, true, true);
                             if (below != null) { double by = my - sz * scale / 2 - DrawingLayout.DimBand - DrawingLayout.Gap - sy * scale / 2; Center(below, mx, by, false, true); }
-                            orthoRight = MeasureOrthoRight(main, below);
-                            placed = DrawingLayout.PlaceAssemblyIso(orthoRight, bx0, by1, iw, ih, scale, out ix, out iy, out s2);
+                            orthoRight = MeasureOrthoRight(main, below, z);
+                            placed = DrawingLayout.PlaceAssemblyIso(z, orthoRight, bx0, by1, iw, ih, scale, out ix, out iy, out s2);
                         }
                     }
                     if (!placed) {
                         // 极端超长宽明细表兜底：放到图框内有效正坐标区并提示人工微调，绝不使用 Y 翻转坐标压到右上公差表上
-                        double fx0 = Math.Min(orthoRight, Math.Max(z.Main[0] + 0.02, bx0 - 0.070));
-                        double fx1 = Math.Max(fx0 + 0.050, Math.Min(bx0 - 0.006, 0.296));
+                        double fx0 = Math.Min(orthoRight, Math.Max(z.Main[0] + 0.015, bx0 - 0.060));
+                        double fx1 = Math.Max(fx0 + 0.040, Math.Min(bx0 - 0.006, z.Iso[0]));
                         ix = (fx0 + fx1) / 2;
-                        iy = 0.195;
+                        iy = z.Main[1] + z.MainH * 0.65;
                         s2 = Math.Min(scale, Math.Max(scale * 0.2, Math.Min(0.045 / Math.Max(iw, 1e-6), 0.070 / Math.Max(ih, 1e-6))));
                         o.Notes.Add("明细表较长（" + rows + " 行），轴测图空间偏紧，请人工微调位置");
                     }
@@ -389,8 +426,8 @@ namespace TianGongCadSuite {
             return o;
         }
 
-        static double MeasureOrthoRight(D.DrawingView main, D.DrawingView below){
-            double orthoRight = 0.262;
+        static double MeasureOrthoRight(D.DrawingView main, D.DrawingView below, SheetZones z){
+            double orthoRight = z != null ? z.Iso[0] : 0.262;
             try {
                 var mb = DwgWriter.SheetBox(main);
                 orthoRight = mb[2] + DrawingLayout.DimBand;

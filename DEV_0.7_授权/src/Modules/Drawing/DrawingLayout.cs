@@ -86,6 +86,29 @@ namespace TianGongCadSuite {
         //   A4 297×210：标题栏 x≥97、y≤43；右上公差表 x≥217、y≥173；左上图号框 y≥194；小方框 x 272～292、y 43～61
         public static SheetZones A3(){ return new SheetZones { Name = "A3", Width = 0.420, Height = 0.297, Main = new[] { 0.010, 0.050, 0.290, 0.272 }, Iso = new[] { 0.295, 0.095, 0.412, 0.242 } }; }
         public static SheetZones A4(){ return new SheetZones { Name = "A4", Width = 0.297, Height = 0.210, Main = new[] { 0.008, 0.048, 0.205, 0.190 }, Iso = new[] { 0.208, 0.064, 0.290, 0.170 } }; }
+        // 按实际打开模板的纸张尺寸（米）匹配绘图区域：标准 A4 / A3 直接用公司实测区，自定义/更大图幅按比例安全留边。
+        public static SheetZones ForSheetSize(double widthM, double heightM){
+            if (double.IsNaN(widthM) || double.IsNaN(heightM) || widthM < 0.10 || heightM < 0.10) return A4();
+            if (Math.Abs(widthM - 0.297) <= 0.015 && Math.Abs(heightM - 0.210) <= 0.015) return A4();
+            if (Math.Abs(widthM - 0.420) <= 0.015 && Math.Abs(heightM - 0.297) <= 0.015) return A3();
+            bool large = widthM > 0.350 || heightM > 0.350;
+            string name = widthM > 0.700 ? "A1" : (widthM > 0.500 ? "A2" : (large ? "A3" : "A4"));
+            double left = large ? 0.010 : 0.008;
+            double right = widthM - (large ? 0.008 : 0.007);
+            double bottom = large ? 0.050 : 0.048;
+            double top = heightM - (large ? 0.025 : 0.020);
+            if (top <= bottom + 0.050) top = heightM - 0.010;
+            double splitX = left + (right - left) * 0.69;
+            double isoBottom = Math.Min(top - 0.040, bottom + (top - bottom) * 0.16);
+            double isoTop = Math.Max(isoBottom + 0.030, top - (top - bottom) * 0.12);
+            return new SheetZones {
+                Name = name,
+                Width = widthM,
+                Height = heightM,
+                Main = new[] { left, bottom, splitX, top },
+                Iso = new[] { splitX + 0.004, isoBottom, right, isoTop }
+            };
+        }
         public double MainW { get { return Main[2] - Main[0]; } }
         public double MainH { get { return Main[3] - Main[1]; } }
     }
@@ -319,11 +342,17 @@ namespace TianGongCadSuite {
         // 装配图轴测区择优：在明细表上方、明细表左侧与公差表左上方中挑选正面积有效区域，按动态气泡留白计算最大可用比例；
         // 避免明细表较长（≥18/25 行）时区域宽/高变负或上下翻转导致轴测图压上明细表或右上未注公差表。
         public static bool PlaceAssemblyIso(double orthoRight, double bx0, double by1, double iw, double ih, double mainScale, out double cx, out double cy, out double isoScale){
+            return PlaceAssemblyIso(SheetZones.A3(), orthoRight, bx0, by1, iw, ih, mainScale, out cx, out cy, out isoScale);
+        }
+        public static bool PlaceAssemblyIso(SheetZones z, double orthoRight, double bx0, double by1, double iw, double ih, double mainScale, out double cx, out double cy, out double isoScale){
+            if (z == null) z = SheetZones.A3();
             cx = 0; cy = 0; isoScale = 0;
+            double minAboveX = Math.Max(orthoRight, z.Width * 0.476);
+            double minLeftTolX = Math.Max(orthoRight, z.Width * 0.381);
             var candidates = new[] {
-                new[] { Math.Max(orthoRight, 0.200), by1 + 0.006, 0.412, 0.242 },   // 明细表上方、公差表下方
-                new[] { orthoRight, 0.050, bx0 - 0.006, 0.272 },                     // 正投影右侧到明细表左侧
-                new[] { Math.Max(orthoRight, 0.160), by1 + 0.006, 0.296, 0.272 }     // 公差表左侧、明细表上方（窄明细表场景）
+                new[] { minAboveX, by1 + 0.006, z.Iso[2], z.Iso[3] },                // 明细表上方、公差表下方
+                new[] { orthoRight, z.Main[1], bx0 - 0.006, z.Main[3] },             // 正投影右侧到明细表左侧
+                new[] { minLeftTolX, by1 + 0.006, z.Iso[0] + 0.001, z.Main[3] }      // 公差表左侧、明细表上方（窄明细表场景）
             };
             double bestScore = -1;
             double[] bestZone = null;

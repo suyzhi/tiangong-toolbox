@@ -21,13 +21,16 @@ namespace TianGongCadSuite {
         readonly ListView list = new ListView();
         readonly PartPreview preview = new PartPreview();
         readonly ContextMenuStrip menu = Ui.Menu();
-        readonly Label head = new Label(), status = new Label();
+        readonly Label head = new Label(), status = new Label(), hint = new Label();
         readonly TextBox searchBox = new TextBox { BorderStyle = BorderStyle.FixedSingle, Font = Ui.F9 };
         readonly Button searchClearBtn = Ui.Small("×");
         readonly CheckBox overwrite = new CheckBox(), openAfter = new CheckBox();
         readonly CheckBox autoBreak = new CheckBox(), autoHoleTable = new CheckBox();
         readonly Button btnTolRules = Ui.Small("公差规则…");
+        readonly Button btnTemplate = Ui.Small("替换模板…");
+        readonly Button btnResetTemplate = Ui.Small("恢复默认");
         readonly ComboBox dimStyleBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Ui.F9 };
+        string customTemplate = "";
         bool tolPinHoles = true, tolBearings = true, tolGuideRails = true, tolDatumsAndGdt = true, tolRoughness = true, autoMultiSheet = true;
         readonly SlimProgress bar = new SlimProgress { Visible = false };
         readonly FlatButton run = (FlatButton)Ui.Primary("出图", 128, 40);
@@ -147,10 +150,7 @@ namespace TianGongCadSuite {
             tools.Controls.AddRange(new Control[] { bAll, bNone, bCustom, bMissing, bFailed, bRefresh });
             body.Add(tools);
 
-            var hint = new Label {
-                AutoSize = false, Height = Ui.S(22), Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Bg, AutoEllipsis = true,
-                Text = "按公司模板（SK先惠 A4 / A3）自动出图 · 点一行右侧预览三维 · 双击打开工程图 · 右键单件重跑 · 可直接拖入零件或文件夹"
-            };
+            hint.AutoSize = false; hint.Height = Ui.S(22); hint.Font = Ui.F8; hint.ForeColor = Ui.Muted; hint.BackColor = Ui.Bg; hint.AutoEllipsis = true;
             body.Add(hint);
 
             body.Add(listFrame, true);
@@ -159,13 +159,24 @@ namespace TianGongCadSuite {
             var opts = new FlowLayoutPanel { Height = Ui.S(34), FlowDirection = FlowDirection.LeftToRight, BackColor = Ui.Bg, WrapContents = true, Tag = "autoheight", MinimumSize = new Size(0, Ui.S(32)) };
             var lblStyle = new Label { Text = "尺寸样式：", AutoSize = true, Font = Ui.F9, ForeColor = Ui.Text2, Margin = Ui.SPad(0, 6, 4, 0) };
             dimStyleBox.Width = Ui.S(126);
-            dimStyleBox.Margin = Ui.SPad(0, 2, 18, 0);
+            dimStyleBox.Margin = Ui.SPad(0, 2, 10, 0);
             foreach (var st in DrawingStyleRules.DimensionStyleChoices) dimStyleBox.Items.Add(st);
             string savedStyle = DrawingStyleRules.NormalizePreferredStyle(Choices.Get("drawing.dimstyle", DrawingStyleRules.DefaultDimensionStyle));
             int styleIdx = dimStyleBox.Items.IndexOf(savedStyle);
             dimStyleBox.SelectedIndex = styleIdx >= 0 ? styleIdx : 0;
             dimStyleBox.SelectionChangeCommitted += (s, e) => Choices.Set("drawing.dimstyle", SelectedDimensionStyle());
-            tips.SetToolTip(dimStyleBox, "新建工程图统一使用的尺寸样式（默认 A3-国标-水平，也可切为 A3-国标，不再沿用模板默认的 A3-孔 / A4-水平2）。");
+            tips.SetToolTip(dimStyleBox, "新建工程图统一使用的尺寸样式（默认 A4-国标-水平，可选 A4/A3 国标及水平样式，不再沿用模板默认的 A4-孔 / A3-孔 / A4-水平2）。");
+
+            customTemplate = DrawingTemplates.GetSavedCustomTemplate();
+            ((FlatButton)btnTemplate).SetFore(Ui.Text2);
+            btnTemplate.Margin = Ui.SPad(0, 2, 4, 0);
+            btnTemplate.Click += (s, e) => PickCustomTemplate();
+            ((FlatButton)btnResetTemplate).SetFore(Ui.Muted);
+            btnResetTemplate.Margin = Ui.SPad(0, 2, 12, 0);
+            btnResetTemplate.Click += (s, e) => ResetCustomTemplate();
+            tips.SetToolTip(btnResetTemplate, "恢复使用默认工程图模板（" + DrawingTemplates.DefaultFileName + "）。");
+            UpdateTemplateUi();
+
             // 覆盖开关默认每次打开窗口均不勾选（不持久化到 choices.tsv），防止上次勾过覆盖导致跨会话误覆写已有人工图纸
             overwrite.Text = "覆盖已有图"; overwrite.AutoSize = true; overwrite.Checked = false; overwrite.Font = Ui.F9; overwrite.Margin = Ui.SPad(0, 5, 14, 0);
             tips.SetToolTip(overwrite, "已有同名工程图时覆盖原文件；不勾选则另存为「名字(自动).dft」。");
@@ -190,12 +201,15 @@ namespace TianGongCadSuite {
             tips.SetToolTip(btnTolRules, "配置单零件智能公差（定位销孔/轴承位/导轨面/基准与形位公差/粗糙度）及多页补图规则。");
 
             busyLockControls.Add(dimStyleBox);
+            busyLockControls.Add(btnTemplate);
+            busyLockControls.Add(btnResetTemplate);
             busyLockControls.Add(overwrite);
             busyLockControls.Add(openAfter);
             busyLockControls.Add(autoBreak);
             busyLockControls.Add(autoHoleTable);
             busyLockControls.Add(btnTolRules);
-            opts.Controls.Add(lblStyle); opts.Controls.Add(dimStyleBox); opts.Controls.Add(overwrite); opts.Controls.Add(openAfter);
+            opts.Controls.Add(lblStyle); opts.Controls.Add(dimStyleBox); opts.Controls.Add(btnTemplate); opts.Controls.Add(btnResetTemplate);
+            opts.Controls.Add(overwrite); opts.Controls.Add(openAfter);
             opts.Controls.Add(autoBreak); opts.Controls.Add(autoHoleTable); opts.Controls.Add(btnTolRules);
             body.Add(opts);
 
@@ -240,10 +254,62 @@ namespace TianGongCadSuite {
         internal bool ReuseIfOpen() {
             if (IsDisposed) return false;
             if (!busy) {
+                SyncSavedTemplateAndStyle();
                 status.Text = "窗口一直开着（如需切换为当前 CAD 文档，点右上角「载入当前文档」）。";
                 status.ForeColor = Ui.Accent;
             }
             return true;
+        }
+
+        void SyncSavedTemplateAndStyle() {
+            customTemplate = DrawingTemplates.GetSavedCustomTemplate();
+            UpdateTemplateUi();
+            string savedStyle = DrawingStyleRules.NormalizePreferredStyle(Choices.Get("drawing.dimstyle", DrawingStyleRules.DefaultDimensionStyle));
+            int idx = dimStyleBox.Items.IndexOf(savedStyle);
+            if (idx >= 0 && dimStyleBox.SelectedIndex != idx) dimStyleBox.SelectedIndex = idx;
+        }
+
+        void UpdateTemplateUi() {
+            string desc = DrawingTemplates.DescribeTemplate(customTemplate);
+            hint.Text = "工程图模板：" + desc + " · 点一行右侧预览三维 · 双击打开工程图 · 右键单件重跑 · 可直接拖入零件或文件夹";
+            btnResetTemplate.Visible = customTemplate.Length > 0;
+            btnTemplate.Margin = customTemplate.Length > 0 ? Ui.SPad(0, 2, 4, 0) : Ui.SPad(0, 2, 12, 0);
+            string fullTip = customTemplate.Length > 0
+                ? ("当前自定义工程图模板：\r\n" + customTemplate + "\r\n点击可更换其他 .dft 模板（与出图清单工作台同步）。")
+                : ("当前使用默认工程图模板：" + DrawingTemplates.DefaultFileName + "\r\n点击可替换为任意自定义 .dft 模板（与出图清单工作台同步）。");
+            tips.SetToolTip(btnTemplate, fullTip);
+            tips.SetToolTip(hint, fullTip);
+        }
+
+        void PickCustomTemplate() {
+            if (busy) return;
+            using (var dlg = new OpenFileDialog {
+                Title = "选择替换的工程图模板 (.dft)",
+                Filter = "天工工程图模板 (*.dft)|*.dft|所有文件 (*.*)|*.*"
+            }) {
+                string initDir = "";
+                try { if (customTemplate.Length > 0) initDir = Path.GetDirectoryName(customTemplate) ?? ""; } catch { }
+                if (string.IsNullOrEmpty(initDir) || !Directory.Exists(initDir)) {
+                    string skDir = Path.Combine(DrawingTemplates.Root(), "SK先惠");
+                    initDir = Directory.Exists(skDir) ? skDir : DrawingTemplates.Root();
+                }
+                if (!string.IsNullOrEmpty(initDir) && Directory.Exists(initDir)) dlg.InitialDirectory = initDir;
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                customTemplate = (dlg.FileName ?? "").Trim();
+                DrawingTemplates.SetSavedCustomTemplate(customTemplate);
+                UpdateTemplateUi();
+                status.Text = "已替换工程图模板：" + Path.GetFileName(customTemplate);
+                status.ForeColor = Ui.Ok;
+            }
+        }
+
+        void ResetCustomTemplate() {
+            if (busy) return;
+            customTemplate = "";
+            DrawingTemplates.SetSavedCustomTemplate("");
+            UpdateTemplateUi();
+            status.Text = "已恢复默认工程图模板（" + DrawingTemplates.DefaultFileName + "）。";
+            status.ForeColor = Ui.Muted;
         }
 
         Action ResolveShortcut(Keys keyData) {
@@ -857,6 +923,13 @@ namespace TianGongCadSuite {
             bool optAutoMultiSheet = autoMultiSheet;
             bool optTolPin = tolPinHoles, optTolBearing = tolBearings, optTolRail = tolGuideRails, optTolGdt = tolDatumsAndGdt, optTolRough = tolRoughness;
             string optStyle = SelectedDimensionStyle();
+            string optTemplate = (customTemplate ?? "").Trim();
+            if (optTemplate.Length > 0 && !File.Exists(optTemplate)) {
+                MessageBox.Show(this,
+                    "当前设置的自定义工程图模板不存在：\r\n" + optTemplate + "\r\n\r\n请点「替换模板…」重新选择，或点「恢复默认」切回 " + DrawingTemplates.DefaultFileName + "。",
+                    Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             if (optOverwrite) {
                 int existingDft = 0;
                 foreach (var j in todo) {
@@ -907,6 +980,7 @@ namespace TianGongCadSuite {
                     int stemDup;
                     bool hasStemCollision = stemCounts.TryGetValue(stemKey, out stemDup) && stemDup > 1;
                     var opt = new DrawingOptions {
+                        TemplatePath = optTemplate,
                         Overwrite = optOverwrite,
                         Close = !keep,
                         DimensionStyle = optStyle,
@@ -1054,6 +1128,7 @@ namespace TianGongCadSuite {
         internal int TestVisibleCount { get { return list.Items.Count; } }
         internal int TestCheckedCount { get { return jobs.Count(j => j.Selected); } }
         internal string TestDimensionStyle { get { return SelectedDimensionStyle(); } }
+        internal string TestCustomTemplate { get { return customTemplate; } set { customTemplate = (value ?? "").Trim(); UpdateTemplateUi(); } }
         internal bool TestAutoBreak { get { return autoBreak.Checked; } set { autoBreak.Checked = value; } }
         internal bool TestAutoHoleTable { get { return autoHoleTable.Checked; } set { autoHoleTable.Checked = value; } }
         internal void TestSetDimensionStyle(string style) {

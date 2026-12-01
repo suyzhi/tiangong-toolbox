@@ -2582,9 +2582,19 @@ namespace TianGongCadSuite {
             if (app == null) { SetStatus("未连接到天工 CAD，无法一键出图。", Ui.Warn); return; }
             var todo = targets.Where(r => !r.IsDraftOnly && !r.Bom.HasDraft && File.Exists(r.Rename.Path)).ToList();
             if (todo.Count == 0) { SetStatus("选中的行都已有工程图或不支持自动出图。", Ui.Muted); return; }
+            string optTemplate = DrawingTemplates.GetSavedCustomTemplate();
+            string optStyle = DrawingStyleRules.NormalizePreferredStyle(Choices.Get("drawing.dimstyle", DrawingStyleRules.DefaultDimensionStyle));
+            if (optTemplate.Length > 0 && !File.Exists(optTemplate)) {
+                MessageBox.Show(this,
+                    "当前设置的自定义工程图模板不存在：\r\n" + optTemplate + "\r\n\r\n请在右上角「模板设置…」里重新选择模板，或恢复默认模板（" + DrawingTemplates.DefaultFileName + "）。",
+                    Title + " · 一键补出图", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             if (todo.Count > 1) {
                 var ask = MessageBox.Show(this,
-                    "即将为选中的 " + todo.Count + " 个缺图模型按公司模板一键出图（保存为模型旁边的同名 .dft）。\r\n继续吗？",
+                    "即将为选中的 " + todo.Count + " 个缺图模型一键出图（保存为模型旁边的同名 .dft）。\r\n"
+                    + "工程图模板：" + DrawingTemplates.DescribeTemplate(optTemplate) + "\r\n"
+                    + "尺寸样式：" + optStyle + "\r\n\r\n继续吗？（如需更换模板或尺寸样式，请点右上角「模板设置…」）",
                     Title + " · 一键补出图", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (ask != DialogResult.Yes) return;
             }
@@ -2603,9 +2613,10 @@ namespace TianGongCadSuite {
                     SetStatus("正在出图 " + (done + 1) + "/" + todo.Count + "：" + r.Rename.FileName, Ui.Muted);
                     try { Application.DoEvents(); } catch { }
                     var opt = new DrawingOptions {
+                        TemplatePath = optTemplate,
                         Overwrite = false,
                         Close = todo.Count > 1,
-                        DimensionStyle = DrawingStyleRules.NormalizePreferredStyle(Choices.Get("drawing.dimstyle", DrawingStyleRules.DefaultDimensionStyle))
+                        DimensionStyle = optStyle
                     };
                     var o = r.Bom.IsAssembly ? DrawingMaker.Assembly(app, r.Rename.Path, opt) : DrawingMaker.Part(app, r.Rename.Path, opt);
                     if (o.Ok) {
@@ -2705,6 +2716,8 @@ namespace TianGongCadSuite {
                     : "为选中的 " + missingPicked.Count + " 个缺图零件一键出图…";
                 gridMenu.Items.Add(drawLabel, null, (s, ev) => QuickDrawMissingRows(missingPicked));
             }
+            string curDftDesc = DrawingTemplates.DescribeTemplate(DrawingTemplates.GetSavedCustomTemplate());
+            gridMenu.Items.Add("替换工程图模板 / 尺寸样式…（" + curDftDesc + "）", null, (s, ev) => EditTemplates());
             gridMenu.Items.Add("刷新全部工程图配对状态", null, (s, ev) => RefreshAllDraftLinks());
             var openLoc = gridMenu.Items.Add("在资源管理器中定位源文件", null, (s, ev) => {
                 if (File.Exists(r.Rename.Path)) {
@@ -2845,37 +2858,86 @@ namespace TianGongCadSuite {
         void EditTemplates() {
             if (busy) return;
             using (var dlg = new Form()) {
-                Ui.Shell(dlg, "自定义 Excel 清单模板", 640, 270, 540, 240);
+                Ui.Shell(dlg, "模板与出图设置", 660, 390, 560, 350);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false; dlg.MinimizeBox = false;
                 var body = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(18, 14, 18, 8), Gap = Ui.S(8) };
+
+                var lblDftSection = new Label { Text = "一键出图工程图模板与尺寸样式（与「一键出图」窗口共享）", AutoSize = false, Height = Ui.S(22), Font = Ui.F9B, ForeColor = Ui.Text, BackColor = Ui.Bg };
+                var hintDft = Ui.Muted8("留空默认使用 " + DrawingTemplates.DefaultFileName + "；如需换用其他图框模板，可在下方替换任意 .dft 文件（自动按模板实际图幅排版）：");
+                hintDft.AutoSize = false; hintDft.Height = Ui.S(32);
+                body.Add(lblDftSection);
+                body.Add(hintDft);
+
+                var tbDft = new TextBox { Text = DrawingTemplates.GetSavedCustomTemplate(), BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8, Width = Ui.S(410) };
+                body.Add(TemplateRow("工程图模板 (.dft)：", tbDft, "天工工程图模板 (*.dft)|*.dft|所有文件 (*.*)|*.*", true));
+
+                var styleRow = new FlowLayoutPanel { Height = Ui.S(34), FlowDirection = FlowDirection.LeftToRight, WrapContents = false, BackColor = Ui.Bg };
+                var lblStyle = new Label { Text = "出图尺寸样式：", Width = Ui.S(126), Height = Ui.S(28), TextAlign = ContentAlignment.MiddleLeft, Font = Ui.F8, ForeColor = Ui.Text2 };
+                var cbStyle = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Ui.F8, Width = Ui.S(160), Margin = Ui.SPad(0, 2, 0, 0) };
+                foreach (var st in DrawingStyleRules.DimensionStyleChoices) cbStyle.Items.Add(st);
+                string curStyle = DrawingStyleRules.NormalizePreferredStyle(Choices.Get("drawing.dimstyle", DrawingStyleRules.DefaultDimensionStyle));
+                int stIdx = cbStyle.Items.IndexOf(curStyle);
+                cbStyle.SelectedIndex = stIdx >= 0 ? stIdx : 0;
+                styleRow.Controls.AddRange(new Control[] { lblStyle, cbStyle });
+                body.Add(styleRow);
+
+                var lblXlsxSection = new Label { Text = "Excel 清单模板", AutoSize = false, Height = Ui.S(24), Font = Ui.F9B, ForeColor = Ui.Text, BackColor = Ui.Bg, TextAlign = ContentAlignment.BottomLeft };
                 var hint = Ui.Muted8("留空则使用插件内置的公司标准模板（含 SK LOGO、八大类规则图、样式与 ERP 词典）。\r\n如果部门更新了模板，可在下面指定明文 .xlsx 模板路径：");
-                hint.AutoSize = false; hint.Height = Ui.S(40);
+                hint.AutoSize = false; hint.Height = Ui.S(36);
+                body.Add(lblXlsxSection);
                 body.Add(hint);
 
-                var tbList = new TextBox { Text = customListTemplate, BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8, Width = Ui.S(400) };
-                var tbCode = new TextBox { Text = customCodeTemplate, BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8, Width = Ui.S(400) };
-                body.Add(TemplateRow("加工件清单模板：", tbList));
-                body.Add(TemplateRow("编码申请表模板：", tbCode));
+                var tbList = new TextBox { Text = customListTemplate, BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8, Width = Ui.S(410) };
+                var tbCode = new TextBox { Text = customCodeTemplate, BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8, Width = Ui.S(410) };
+                body.Add(TemplateRow("加工件清单模板：", tbList, "Excel 工作簿 (*.xlsx)|*.xlsx", false));
+                body.Add(TemplateRow("编码申请表模板：", tbCode, "Excel 工作簿 (*.xlsx)|*.xlsx", false));
 
                 var foot = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(56), Padding = Ui.SPad(16, 0, 16, 0) };
-                var bReset = Ui.Ghost("恢复内置模板");
-                bReset.Click += (s, e) => { tbList.Text = ""; tbCode.Text = ""; };
+                var bReset = Ui.Ghost("恢复默认模板");
+                bReset.Click += (s, e) => {
+                    tbDft.Text = "";
+                    int defIdx = cbStyle.Items.IndexOf(DrawingStyleRules.DefaultDimensionStyle);
+                    if (defIdx >= 0) cbStyle.SelectedIndex = defIdx;
+                    tbList.Text = "";
+                    tbCode.Text = "";
+                };
                 var bCancel = Ui.Secondary("取消", 80, 34); bCancel.Click += (s, e) => dlg.DialogResult = DialogResult.Cancel;
-                var bOk = Ui.Primary("确定", 92, 34); bOk.Click += (s, e) => { customListTemplate = tbList.Text.Trim(); customCodeTemplate = tbCode.Text.Trim(); SaveRememberedDefaults(); dlg.DialogResult = DialogResult.OK; };
+                var bOk = Ui.Primary("确定", 92, 34); bOk.Click += (s, e) => {
+                    string nextDft = tbDft.Text.Trim();
+                    if (nextDft.Length > 0 && !File.Exists(nextDft)) {
+                        MessageBox.Show(dlg, "指定的工程图模板文件不存在：\r\n" + nextDft, "模板与出图设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    DrawingTemplates.SetSavedCustomTemplate(nextDft);
+                    string chosenStyle = DrawingStyleRules.NormalizePreferredStyle(cbStyle.SelectedItem as string);
+                    Choices.Set("drawing.dimstyle", chosenStyle);
+                    customListTemplate = tbList.Text.Trim();
+                    customCodeTemplate = tbCode.Text.Trim();
+                    SaveRememberedDefaults();
+                    SetStatus("已更新模板设置（工程图：" + DrawingTemplates.DescribeTemplate(nextDft) + " · 尺寸样式：" + chosenStyle + "）。", Ui.Ok);
+                    dlg.DialogResult = DialogResult.OK;
+                };
                 foot.AddLeft(bReset); foot.AddRight(bCancel); foot.AddRight(bOk);
                 dlg.Controls.Add(body); dlg.Controls.Add(foot);
                 dlg.ShowDialog(this);
             }
         }
 
-        Control TemplateRow(string label, TextBox box) {
+        Control TemplateRow(string label, TextBox box, string filter, bool preferDraftDir) {
             var p = new FlowLayoutPanel { Height = Ui.S(34), FlowDirection = FlowDirection.LeftToRight, WrapContents = false, BackColor = Ui.Bg };
-            int lw = Math.Max(Ui.S(116), TextRenderer.MeasureText(label, Ui.F8).Width + Ui.S(10));
+            int lw = Math.Max(Ui.S(126), TextRenderer.MeasureText(label, Ui.F8).Width + Ui.S(10));
             var l = new Label { Text = label, Width = lw, Height = Ui.S(28), TextAlign = ContentAlignment.MiddleLeft, Font = Ui.F8, ForeColor = Ui.Text2 };
             var b = Ui.Small("选择…");
             b.Click += (s, e) => {
-                using (var fd = new OpenFileDialog { Filter = "Excel 工作簿 (*.xlsx)|*.xlsx" }) {
+                using (var fd = new OpenFileDialog { Filter = filter }) {
+                    string initDir = "";
+                    try { if (!string.IsNullOrEmpty(box.Text.Trim())) initDir = Path.GetDirectoryName(box.Text.Trim()) ?? ""; } catch { }
+                    if ((string.IsNullOrEmpty(initDir) || !Directory.Exists(initDir)) && preferDraftDir) {
+                        string skDir = Path.Combine(DrawingTemplates.Root(), "SK先惠");
+                        initDir = Directory.Exists(skDir) ? skDir : DrawingTemplates.Root();
+                    }
+                    if (!string.IsNullOrEmpty(initDir) && Directory.Exists(initDir)) fd.InitialDirectory = initDir;
                     if (fd.ShowDialog(this) == DialogResult.OK) box.Text = fd.FileName;
                 }
             };

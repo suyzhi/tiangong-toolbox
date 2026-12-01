@@ -16,26 +16,29 @@ namespace TianGongCadSuite {
     public static class DrawingStyleRules {
         static readonly Regex MetricNom = new Regex(@"^M(\d+(?:\.\d+)?)", RegexOptions.IgnoreCase);
 
-        public const string DefaultDimensionStyle = "A3-国标-水平";
-        public static readonly string[] DimensionStyleChoices = { "A3-国标-水平", "A3-国标" };
+        public const string DefaultDimensionStyle = "A4-国标-水平";
+        public static readonly string[] DimensionStyleChoices = { "A4-国标-水平", "A4-国标", "A3-国标-水平", "A3-国标" };
 
-        static readonly string[] PrimaryCandidates = { "A3-国标-水平", "A3-国标水平", "A3-国标", "A4-国标-水平", "A4-国标水平", "A4-国标" };
+        static readonly string[] PrimaryCandidatesA4 = { "A4-国标-水平", "A4-国标水平", "A4-国标", "A3-国标-水平", "A3-国标水平", "A3-国标" };
+        static readonly string[] PrimaryCandidatesA3 = { "A3-国标-水平", "A3-国标水平", "A3-国标", "A4-国标-水平", "A4-国标水平", "A4-国标" };
         static readonly string[] EngravingCandidates = { "A3-国标", "A3-国标-水平", "A3-国标水平", "A4-国标", "A4-国标-水平", "A4-国标水平" };
-        static readonly string[] CenterMarkCandidates = { "中心线", "A3-国标-水平", "A3-国标水平", "A3-国标" };
+        static readonly string[] CenterMarkCandidates = { "中心线", "A4-国标-水平", "A4-国标水平", "A3-国标-水平", "A3-国标水平", "A3-国标" };
 
-        // 统一界面 / 配置里的尺寸样式选项：A3-国标水平 与 A3-国标-水平 视为同一种，默认 A3-国标-水平。
+        // 统一界面 / 配置里的尺寸样式选项：A4/A3 国标水平与带连字符写法视为同一种，默认 A4-国标-水平。
         public static string NormalizePreferredStyle(string preferred){
             if (string.IsNullOrEmpty(preferred)) return DefaultDimensionStyle;
             string trimmed = preferred.Trim();
             if (trimmed.Length == 0) return DefaultDimensionStyle;
             string compact = CompactKey(trimmed);
+            if (compact == "A4国标水平") return "A4-国标-水平";
+            if (compact == "A4国标") return "A4-国标";
             if (compact == "A3国标水平") return "A3-国标-水平";
             if (compact == "A3国标") return "A3-国标";
             return trimmed;
         }
 
         // 主尺寸样式（坐标、线性、直径、半径、倒角、形位公差、粗糙度）。
-        // 支持「A3-国标-水平」「A3-国标水平」「A3-国标」等命名变体；模板里找不到公司样式时返回空串，沿用模板自带样式。
+        // 支持「A4-国标-水平」「A4-国标」「A3-国标-水平」「A3-国标」等命名变体；模板里找不到公司样式时返回空串，沿用模板自带样式。
         public static string PrimaryDimensionStyle(IEnumerable<string> available, string sheetSize){
             return PrimaryDimensionStyle(available, sheetSize, "");
         }
@@ -47,13 +50,14 @@ namespace TianGongCadSuite {
                 string prefHit = PickFirst(list, new[] { preferred.Trim() });
                 if (prefHit.Length > 0) return prefHit;
             }
-            string hit = PickFirst(list, PrimaryCandidates);
+            bool preferA3 = string.Equals(sheetSize, "A3", StringComparison.OrdinalIgnoreCase);
+            string hit = PickFirst(list, preferA3 ? PrimaryCandidatesA3 : PrimaryCandidatesA4);
             if (hit.Length > 0) return hit;
-            // 兜底：模板里把公司样式改名成带前后缀的 A3 国标样式（排除孔 / 水平2 / 标题栏）
+            // 兜底：模板里把公司样式改名成带前后缀的 A4/A3 国标样式（排除孔 / 水平2 / 标题栏）
             string fallback = list
                 .Where(s => {
                     string c = CompactKey(s);
-                    return c.Contains("A3国标") && !c.Contains("孔") && !c.Contains("水平2") && !c.Contains("标题栏");
+                    return (c.Contains("A4国标") || c.Contains("A3国标")) && !c.Contains("孔") && !c.Contains("水平2") && !c.Contains("标题栏");
                 })
                 .OrderByDescending(s => CompactKey(s).Contains("水平") ? 1 : 0)
                 .FirstOrDefault();

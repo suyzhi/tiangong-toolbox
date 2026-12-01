@@ -32,7 +32,7 @@ if(-not $SkipTests){
     }
     Write-Output '  纯逻辑测试全部通过'
 }
-if(-not $OutputRoot){ $OutputRoot = $repo }
+if(-not $OutputRoot){ $OutputRoot = $repo } else { $OutputRoot = [IO.Path]::GetFullPath($OutputRoot) }
 $stamp = Get-Date -Format 'yyyyMMdd'
 $name  = '天工工具箱_DEV' + $Version + '_安装包_' + $stamp
 $dst   = Join-Path $OutputRoot $name
@@ -48,8 +48,8 @@ if(!(Test-Path -LiteralPath $dll)){ throw '编译失败：没有生成 TianGongC
 Write-Output '2/5 组装 payload（只带插件运行时真正要用的文件）…'
 $payload = Join-Path $dst 'payload'
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
-# 清单含义：插件本体 / Solid Edge 互操作库 / 批量格式转换的独立进程 / Lineup 默认型号表
-foreach($f in 'TianGongCadSuite.dll','Interop.TG.dll','TianGongConverter.exe','lineup-models-seed.xml','SuiteRenameWorker.exe'){   # + 批量改名的改文件名进程
+# 清单含义：插件本体 / Solid Edge 互操作库 / 批量格式转换的独立进程 / Lineup 默认型号表 / 默认工程图模板
+foreach($f in 'TianGongCadSuite.dll','Interop.TG.dll','TianGongConverter.exe','lineup-models-seed.xml','SuiteRenameWorker.exe','A4-SK图纸+.dft'){   # + 批量改名的改文件名进程 + 默认 A4 工程图模板
     $src = Join-Path $bin $f
     if(Test-Path -LiteralPath $src){ Copy-Item -LiteralPath $src -Destination $payload -Force }
     else { Write-Output ('  （缺少 ' + $f + '，跳过；若运行中报错请检查这一项）') }
