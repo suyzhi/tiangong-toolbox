@@ -33,6 +33,7 @@ namespace TianGongCadSuite {
             TestRevisionChangelogAndBomDiff();
             TestSharedGridParserAndSheetPickers();
             TestTsdEncryptedDetection();
+            TestSingleRowHeightEstimation();
             Console.WriteLine("LineupXlsxPureTests PASSED " + passed);
         }
 
@@ -550,6 +551,78 @@ namespace TianGongCadSuite {
                 }
             } finally {
                 try { File.Delete(fake); } catch { }
+            }
+        }
+
+        static void TestSingleRowHeightEstimation() {
+            var p = new LineupProject { ProjectCode = "SK26.01", StationCode = "OK100", Revision = "A" };
+            LineupNumbering.SetIsland(p, "OK100", 1, "EX260-SPR1-X8-超长总线阀岛带IO通讯及多协议扩展模块完整型号描述验证文本", "阀岛");
+            p.Records.Add(new LineupRecord {
+                Id = "v1", Category = "阀片", Number = "OK100-Y1V01",
+                Description = "二位五通单控电磁阀", Model = "SY5120-5LZD-01", Brand = "SMC"
+            });
+            // 2 行同阀岛阀片（应合并，首行不撑高单行到超长） vs 1 行超长机构名称（无纵向合并，必须撑高）
+            LineupNumbering.SetIsland(p, "OK100", 2, "SS5Y5-42P-04D", "汇流排");
+            p.Records.Add(new LineupRecord {
+                Id = "v2a", Category = "阀片", Number = "OK100-Y2V01",
+                Description = "二位五通", Model = "SY5120", Brand = "SMC"
+            });
+            p.Records.Add(new LineupRecord {
+                Id = "v2b", Category = "阀片", Number = "OK100-Y2V02",
+                Description = "二位五通", Model = "SY5120", Brand = "SMC"
+            });
+            p.Records.Add(new LineupRecord {
+                Id = "cy1", Category = "气缸", Number = "OK100-Y1C01",
+                Description = "顶升气缸", Model = "CDQ2B32", Brand = "SMC",
+                Mechanism = "上料机械手夹紧定位及伺服旋转顶升工位执行机构总成超长文本自动行高测试"
+            });
+
+            string outXlsx = Path.Combine(Path.GetTempPath(), "tg-rowht-" + Guid.NewGuid().ToString("N") + ".xlsx");
+            try {
+                LineupXlsxWriter.Write(outXlsx, p, new LineupXlsxOptions { IncludeCadPages = false, Export11Columns = true });
+                using (var zip = ZipFile.OpenRead(outXlsx)) {
+                    var sstDoc = new XmlDocument();
+                    sstDoc.LoadXml(ReadZipText(zip, "xl/sharedStrings.xml"));
+                    var sstNsm = new XmlNamespaceManager(sstDoc.NameTable);
+                    sstNsm.AddNamespace("s", "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
+                    var sst = new List<string>();
+                    foreach (XmlElement si in sstDoc.SelectNodes("//s:si", sstNsm)) sst.Add(si.InnerText ?? "");
+
+                    string bomXml = ReadZipText(zip, "xl/worksheets/sheet3.xml");
+                    var doc = new XmlDocument();
+                    doc.LoadXml(bomXml);
+                    var nsm = new XmlNamespaceManager(doc.NameTable);
+                    nsm.AddNamespace("s", "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
+
+                    double singleValveHt = 0;
+                    double mergedValveHeadHt = 0;
+                    double singleMechCyHt = 0;
+                    foreach (XmlElement rowEl in doc.SelectNodes("//s:sheetData/s:row", nsm)) {
+                        string rowText = "";
+                        foreach (XmlElement cell in rowEl.SelectNodes("s:c", nsm)) {
+                            string t = cell.GetAttribute("t");
+                            var vNode = cell.SelectSingleNode("s:v", nsm);
+                            if (vNode == null) continue;
+                            if (t == "s") {
+                                int siIdx;
+                                if (int.TryParse(vNode.InnerText, out siIdx) && siIdx >= 0 && siIdx < sst.Count)
+                                    rowText += sst[siIdx] + " ";
+                            } else {
+                                rowText += vNode.InnerText + " ";
+                            }
+                        }
+                        double ht;
+                        double.TryParse(rowEl.GetAttribute("ht"), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out ht);
+                        if (rowText.Contains("OK100-Y1V01")) singleValveHt = ht;
+                        if (rowText.Contains("OK100-Y2V01")) mergedValveHeadHt = ht;
+                        if (rowText.Contains("OK100-Y1C01")) singleMechCyHt = ht;
+                    }
+                    Assert(singleValveHt > 30.0, "unmerged single valve row estimates tall island model height (" + singleValveHt + ")");
+                    Assert(mergedValveHeadHt <= 35.0, "merged multi-row valve head skips inflating single row (" + mergedValveHeadHt + ")");
+                    Assert(singleMechCyHt > 24.0, "unmerged single cylinder row estimates wrapped mechanism text height (" + singleMechCyHt + ")");
+                }
+            } finally {
+                try { File.Delete(outXlsx); } catch { }
             }
         }
 

@@ -209,15 +209,19 @@ namespace TianGongCadSuite {
             var rightHost = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg };
 
             var toolbar = new FlowLayoutPanel {
-                Dock = DockStyle.Top, Height = Ui.S(38), WrapContents = false, BackColor = Ui.Bg, Padding = Ui.SPad(0, 2, 0, 4)
+                Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = true, BackColor = Ui.Bg, Padding = Ui.SPad(0, 2, 0, 2), MinimumSize = new Size(0, Ui.S(36))
             };
-            btnAdd.Margin = Ui.SPad(0, 0, 6, 0);
-            btnEdit.Margin = Ui.SPad(0, 0, 6, 0);
-            btnRecat.Margin = Ui.SPad(0, 0, 6, 0);
-            btnDelete.Margin = Ui.SPad(0, 0, 10, 0);
-            btnImport.Margin = Ui.SPad(0, 0, 6, 0);
-            btnExport.Margin = new Padding(0);
+            btnAdd.Margin = Ui.SPad(0, 0, 6, 4);
+            btnEdit.Margin = Ui.SPad(0, 0, 6, 4);
+            btnRecat.Margin = Ui.SPad(0, 0, 6, 4);
+            btnDelete.Margin = Ui.SPad(0, 0, 10, 4);
+            btnImport.Margin = Ui.SPad(0, 0, 6, 4);
+            btnExport.Margin = Ui.SPad(0, 0, 0, 4);
             toolbar.Controls.AddRange(new Control[] { btnAdd, btnEdit, btnRecat, btnDelete, btnImport, btnExport });
+            rightHost.SizeChanged += (s, e) => {
+                toolbar.MaximumSize = new Size(Math.Max(Ui.S(200), rightHost.ClientSize.Width), 0);
+            };
 
             tips.SetToolTip(btnAdd, "新增一条型号记录（Insert / Ctrl+N），默认归入当前选中分类");
             tips.SetToolTip(btnEdit, "编辑选中型号的大类、细分类型、型号、品牌、接口与备注");
@@ -227,7 +231,14 @@ namespace TianGongCadSuite {
             tips.SetToolTip(btnExport, "按分类导出 CSV 共享给同事，或打开本机 XML 文件位置");
 
             var searchRow = new Panel { Dock = DockStyle.Top, Height = Ui.S(36), BackColor = Ui.Bg, Padding = Ui.SPad(0, 2, 0, 6) };
-            var searchWrap = new Panel { Dock = DockStyle.Left, Width = Ui.S(300), BackColor = Ui.Bg };
+            var searchWrap = new Panel { Dock = DockStyle.Left, Width = Ui.S(260), BackColor = Ui.Bg };
+            searchRow.SizeChanged += (s, e) => {
+                int w = searchRow.ClientSize.Width;
+                if (w <= 0) return;
+                searchWrap.Width = w < Ui.S(520)
+                    ? Math.Max(Ui.S(148), w - Ui.S(220))
+                    : Math.Min(Ui.S(300), Math.Max(Ui.S(200), w / 2));
+            };
             searchBox.Dock = DockStyle.Fill;
             searchBox.Font = Ui.F9;
             searchBox.HandleCreated += (s, e) => { try { SendMessage(searchBox.Handle, EmSetCueBanner, (IntPtr)1, "搜索型号、品牌、细分类型、接口或备注…"); } catch { } };
@@ -242,6 +253,7 @@ namespace TianGongCadSuite {
             scopeLabel.ForeColor = Ui.Muted;
             scopeLabel.TextAlign = ContentAlignment.MiddleRight;
             scopeLabel.AutoEllipsis = true;
+            scopeLabel.Padding = Ui.SPad(8, 0, 0, 0);
             searchRow.Controls.Add(scopeLabel);
             searchRow.Controls.Add(searchWrap);
 
@@ -668,7 +680,8 @@ namespace TianGongCadSuite {
             string scopeName = selectedCategory.Length == 0
                 ? "全部型号"
                 : (selectedSubCategory.Length == 0 ? selectedCategory : selectedCategory + " · " + selectedSubCategory);
-            scopeLabel.Text = scopeName + "（显示 " + visibleEntries.Count + " / 库内共 " + catalog.Entries.Count + " 条）";
+            scopeLabel.Text = scopeName + "（" + visibleEntries.Count + " / 共 " + catalog.Entries.Count + " 条）";
+            tips.SetToolTip(scopeLabel, scopeName + "（显示 " + visibleEntries.Count + " / 库内共 " + catalog.Entries.Count + " 条）");
             UpdateButtonsState();
         }
 
@@ -768,7 +781,7 @@ namespace TianGongCadSuite {
             string initSub = template != null ? template.EffectiveSubCategory : selectedSubCategory;
 
             using (var d = new Form()) {
-                Ui.Shell(d, isNew ? "新增型号库条目" : "编辑型号库条目", 500, 392, 440, 360);
+                Ui.Shell(d, isNew ? "新增型号库条目" : "编辑型号库条目", 510, 405, 480, 380);
                 d.FormBorderStyle = FormBorderStyle.FixedDialog;
 
                 var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(20, 14, 20, 8), BackColor = Ui.Bg };
@@ -827,7 +840,7 @@ namespace TianGongCadSuite {
                 addRow(5, "备注 (可选)", txtNotes, null);
 
                 var hint = new Label {
-                    Dock = DockStyle.Bottom, Height = Ui.S(30), ForeColor = Ui.Muted, Font = Ui.F8,
+                    Dock = DockStyle.Bottom, Height = Ui.S(38), ForeColor = Ui.Muted, Font = Ui.F8,
                     Text = "细分类型可直接下拉选择或手工输入新分类名；留空时将按型号前缀自动归类。"
                 };
                 body.Controls.Add(layout);
@@ -870,12 +883,11 @@ namespace TianGongCadSuite {
                 string nextSub = resultEntry.EffectiveSubCategory;
                 string focusKey = EntryKeyOf(resultEntry);
                 string modelName = resultEntry.Model;
-                PersistDraft(validatedDraft, (isNew ? "已新增型号：" : "已更新型号：") + modelName, focusKey);
                 selectedCategory = nextCat;
                 expandedCategories.Add(nextCat);
                 if (selectedSubCategory.Length > 0 && !string.Equals(selectedSubCategory, nextSub, StringComparison.OrdinalIgnoreCase))
                     selectedSubCategory = "";
-                RebuildNavAndGrid(catalog.Entries.FirstOrDefault(e => string.Equals(EntryKeyOf(e), focusKey, StringComparison.OrdinalIgnoreCase)));
+                PersistDraft(validatedDraft, (isNew ? "已新增型号：" : "已更新型号：") + modelName, focusKey);
             }
         }
 
@@ -965,11 +977,10 @@ namespace TianGongCadSuite {
                 if (toRemoveDup.Count > 0) draft.RemoveEntries(toRemoveDup);
                 var focusItem = draftSel.FirstOrDefault(x => !toRemoveDup.Contains(x));
                 string focusKey = EntryKeyOf(focusItem);
-                PersistDraft(draft, "已将 " + draftSel.Count + " 条型号移入「" + newCat + (autoSub ? "」" : " · " + rawSub + "」") + (toRemoveDup.Count > 0 ? "（自动合并重复 " + toRemoveDup.Count + " 条）" : ""), focusKey);
                 selectedCategory = newCat;
                 selectedSubCategory = autoSub ? "" : rawSub;
                 expandedCategories.Add(newCat);
-                RebuildNavAndGrid(string.IsNullOrEmpty(focusKey) ? null : catalog.Entries.FirstOrDefault(e => string.Equals(EntryKeyOf(e), focusKey, StringComparison.OrdinalIgnoreCase)));
+                PersistDraft(draft, "已将 " + draftSel.Count + " 条型号移入「" + newCat + (autoSub ? "」" : " · " + rawSub + "」") + (toRemoveDup.Count > 0 ? "（自动合并重复 " + toRemoveDup.Count + " 条）" : ""), focusKey);
             }
         }
 

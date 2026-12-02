@@ -23,9 +23,9 @@ namespace TianGongCadSuite {
         dynamic highlight;
         internal static readonly string[] Names={"编号","地址","功能参数","描述","型号","品牌","原位","安装方式","机构名称","传感器接口类型","备注","所属阀岛","所属阀片"};
         public LineupForm(F.Application a,A.AssemblyDocument d){
-            app=a;assembly=d;assemblyFile=LineupCad.AssemblyFile(d);store=Path.ChangeExtension(assemblyFile,".lineup.xml");
+            app=a;assembly=d;assemblyFile=d==null?"":LineupCad.AssemblyFile(d);store=string.IsNullOrEmpty(assemblyFile)?"":Path.ChangeExtension(assemblyFile,".lineup.xml");
             // Never replace a corrupt or foreign project with an empty one.
-            project=File.Exists(store)?LineupProject.Load(store,assemblyFile):new LineupProject{AssemblyFile=assemblyFile};
+            project=!string.IsNullOrEmpty(store)&&File.Exists(store)?LineupProject.Load(store,assemblyFile):new LineupProject{AssemblyFile=assemblyFile};
             Text="Lineup 模型标记";Font=new Font("Microsoft YaHei UI",9F);Width=1000;Height=780;MinimumSize=new Size(850,650);
             var split=new SplitContainer{Size=ClientSize,Dock=DockStyle.Fill,FixedPanel=FixedPanel.Panel1,SplitterDistance=280,Panel1MinSize=200,Panel2MinSize=500};Controls.Add(split);Controls.Add(status);
             records.Dock=DockStyle.Fill;split.Panel1.Controls.Add(records);records.SelectedIndexChanged+=(s,e)=>SelectRecord();

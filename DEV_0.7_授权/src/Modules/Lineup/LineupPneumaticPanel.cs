@@ -803,9 +803,25 @@ namespace TianGongCadSuite {
 
         void LayoutIslandHeaderModel() {
             if (topHeaderBar == null || headerRightBtns == null) return;
-            int avail = topHeaderBar.ClientSize.Width - headerRightBtns.Width - islandTitleLbl.Width - islandKindBadge.Width - Ui.S(32);
-            islandModelLbl.Visible = avail >= Ui.S(60);
-            if (islandModelLbl.Visible) islandModelLbl.MaximumSize = new Size(Math.Max(Ui.S(60), avail), Ui.S(24));
+            topHeaderBar.PerformLayout();
+            int leftAvail = topHeaderBar.ClientSize.Width - headerRightBtns.Width - Ui.S(12);
+            if (leftAvail < Ui.S(80)) leftAvail = Ui.S(80);
+            islandTitleLbl.AutoEllipsis = true;
+            islandTitleLbl.MaximumSize = new Size(Math.Max(Ui.S(70), leftAvail), Ui.S(26));
+            int remAfterTitle = leftAvail - islandTitleLbl.Width - Ui.S(8);
+            bool hasKindText = !string.IsNullOrWhiteSpace(islandKindBadge.Text);
+            islandKindBadge.Visible = hasKindText && remAfterTitle >= Ui.S(52);
+            if (islandKindBadge.Visible) {
+                islandKindBadge.AutoEllipsis = true;
+                islandKindBadge.MaximumSize = new Size(Math.Max(Ui.S(52), remAfterTitle - Ui.S(8)), Ui.S(24));
+            }
+            int badgeUsed = islandKindBadge.Visible ? (Math.Min(islandKindBadge.Width, islandKindBadge.MaximumSize.Width) + Ui.S(8)) : 0;
+            int remAfterBadge = remAfterTitle - badgeUsed;
+            islandModelLbl.Visible = remAfterBadge >= Ui.S(120);
+            if (islandModelLbl.Visible) {
+                islandModelLbl.AutoEllipsis = true;
+                islandModelLbl.MaximumSize = new Size(Math.Max(Ui.S(120), remAfterBadge - Ui.S(4)), Ui.S(24));
+            }
         }
 
         void CheckSubTabCompactness() {
@@ -1009,6 +1025,9 @@ namespace TianGongCadSuite {
                 islandKindBadge.Text = isl.Kind;
                 islandModelLbl.Text = string.IsNullOrWhiteSpace(isl.Model) ? "未填阀岛型号（点此设置）" : "型号：" + isl.Model;
                 islandModelLbl.ForeColor = string.IsNullOrWhiteSpace(isl.Model) ? Ui.Faint : Ui.Text2;
+                tips.SetToolTip(islandTitleLbl, isl.Key ?? "");
+                tips.SetToolTip(islandKindBadge, isl.Kind ?? "");
+                tips.SetToolTip(islandModelLbl, (string.IsNullOrWhiteSpace(isl.Model) ? "点击修改本阀岛型号与控制方式" : "型号：" + isl.Model + "（点击修改）"));
 
                 var p = GetProject();
                 currentChannels = LineupPneumaticOps.BuildChannelRows(p, isl.Key);
@@ -1653,11 +1672,20 @@ namespace TianGongCadSuite {
             }
 
             if (recId.Length == 0 || field.Length == 0 || ApplyInlineField == null) return;
-            Try(() => {
+            try {
                 ApplyInlineField(recId, field, after, lookupModel);
                 // 若自动补全了品牌或接口，回显到当前行（不触发整表刷新）
                 if (lookupModel) SyncAutoFilledRowDisplay(rowIndex, recId);
-            });
+            } catch (Exception ex) {
+                loadingGrid = true;
+                try {
+                    if (rowIndex >= 0 && rowIndex < pGrid.Rows.Count && colIndex >= 0 && colIndex < pGrid.Columns.Count)
+                        pGrid.Rows[rowIndex].Cells[colIndex].Value = editStartVal ?? "";
+                } finally {
+                    loadingGrid = false;
+                }
+                MessageBox.Show(FindForm(), ex.Message, "Lineup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         void SyncAutoFilledRowDisplay(int rowIndex, string recId) {
@@ -2096,7 +2124,7 @@ namespace TianGongCadSuite {
             int defNum = LineupPneumaticOps.NextIslandNumber(p, defPrefix);
 
             using (var d = new Form()) {
-                Ui.Shell(d, "新建阀岛 / 阀组", 500, 388, 460, 360);
+                Ui.Shell(d, "新建阀岛 / 阀组", 520, 400, 496, 380);
                 d.FormBorderStyle = FormBorderStyle.FixedDialog;
 
                 var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(20, 14, 20, 8), BackColor = Ui.Bg };
@@ -2113,7 +2141,7 @@ namespace TianGongCadSuite {
                 var cat = GetCatalog != null ? GetCatalog() : null;
                 if (cat != null) cmbModel.Items.AddRange(cat.Entries.Where(x => x.Category == "阀岛").Select(x => x.Model).Distinct().OrderBy(x => x).Cast<object>().ToArray());
                 var numPreSlices = new NumericUpDown { Minimum = 0, Maximum = 32, Value = 0, Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle };
-                var chkSyncE = new CheckBox { Text = "同时将此阀岛本体加入「其他电气件 (E**)」清单", AutoSize = true, Checked = false, BackColor = Ui.Bg, ForeColor = Ui.Text2, Font = Ui.F8 };
+                var chkSyncE = new CheckBox { Text = "同时将此阀岛本体加入「其他电气件 (E**)」清单", AutoSize = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Ui.SPad(0, 2, 0, 2), Checked = false, BackColor = Ui.Bg, ForeColor = Ui.Text2, Font = Ui.F8 };
 
                 var previewLbl = new Label { Dock = DockStyle.Bottom, Height = Ui.S(34), ForeColor = Ui.Accent, Font = Ui.F8 };
                 Action updatePrev = () => {

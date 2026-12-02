@@ -67,6 +67,7 @@ namespace TianGongCadSuite {
         readonly Button btnTag;
         readonly Button btnLocate;
         readonly Button btnRemovePt;
+        readonly ToolTip tips = new ToolTip { AutoPopDelay = 10000, InitialDelay = 250 };
 
         sealed class CanvasPanel : Panel {
             public CanvasPanel() {
@@ -134,6 +135,7 @@ namespace TianGongCadSuite {
                 newPageMenu.Dispose();
                 managePageMenu.Dispose();
                 pointMenu.Dispose();
+                tips.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -295,6 +297,8 @@ namespace TianGongCadSuite {
             canvasHint.Font = Ui.F8;
             canvasHint.Padding = Ui.SPad(10, 0, 10, 0);
             canvasHint.TextAlign = ContentAlignment.MiddleLeft;
+            canvasHint.AutoEllipsis = true;
+            centerPane.Resize += (s, e) => UpdateCanvasHint();
 
             canvas.Dock = DockStyle.Fill;
             canvas.Cursor = Cursors.Cross;
@@ -589,9 +593,12 @@ namespace TianGongCadSuite {
             UpdateAppendHwVisibility();
 
             if (selectId != null) {
+                int idxMatch = -1;
                 for (int i = 0; i < pointList.Items.Count; i++) {
-                    if (((PointListEntry)pointList.Items[i]).Point.Id == selectId) { pointList.SelectedIndex = i; break; }
+                    if (((PointListEntry)pointList.Items[i]).Point.Id == selectId) { idxMatch = i; break; }
                 }
+                if (idxMatch >= 0) pointList.SelectedIndex = idxMatch;
+                else if (pointList.Items.Count > 0) pointList.SelectedIndex = 0;
             } else if (pointList.Items.Count > 0) {
                 int firstUnresolved = -1;
                 for (int i = 0; i < pointList.Items.Count; i++) {
@@ -637,9 +644,11 @@ namespace TianGongCadSuite {
         void SyncSideControl() {
             var pt = CurrentPoint();
             bool has = pt != null;
+            LineupRecord rec = null;
+            if (has) BuildRecordMapById().TryGetValue(pt.Id ?? "", out rec);
             sideSeg.Enabled = has;
             btnTag.Enabled = has;
-            btnLocate.Enabled = has && app != null;
+            btnLocate.Enabled = has && app != null && rec != null && !string.IsNullOrEmpty(rec.ReferenceKey);
             btnRemovePt.Enabled = has;
             if (!has) return;
             syncing = true;
@@ -664,15 +673,26 @@ namespace TianGongCadSuite {
             var entry = pointList.SelectedItem as PointListEntry;
             var pt = entry == null ? null : entry.Point;
             string num = entry != null && !string.IsNullOrWhiteSpace(entry.Number) ? entry.Number : (pt == null ? "" : (pt.Number ?? ""));
+            canvasHint.AutoEllipsis = true;
+            int w = canvasHint.Parent != null && canvasHint.Parent.ClientSize.Width > 0 ? canvasHint.Parent.ClientSize.Width : canvasHint.Width;
+            bool compact = w > 0 && w < Ui.S(760);
+            string fullText;
+            string nextText;
             if (CurrentPage() == null) {
-                canvasHint.Text = "点击右上角「+ 新建图页 ▾」截取当前 CAD 视角或导入图片。";
+                fullText = "点击右上角「+ 新建图页 ▾」截取当前 CAD 视角或导入图片。";
+                nextText = fullText;
             } else if (pt == null) {
-                canvasHint.Text = "本页还没有器件，点击右侧「选器件…」勾选要标注的 BOM 项。";
+                fullText = "本页还没有器件，点击右侧「选器件…」勾选要标注的 BOM 项。";
+                nextText = fullText;
             } else if (pt.State == "ok") {
-                canvasHint.Text = "已定位「" + num + "」 · 左键点三维图可微调箭头起点 · 右键文字行可换左右栏或填备忘";
+                fullText = "已定位「" + num + "」 · 左键点三维图可微调箭头起点 · 右键文字行可换左右栏或填备忘";
+                nextText = compact ? ("已定位「" + num + "」 · 左键微调箭头 · 右键改栏/备忘") : fullText;
             } else {
-                canvasHint.Text = "待定位「" + num + "」 · 直接在下方三维图上左键点一下它所在的位置（箭头从图指向单元格，点完自动跳下一条）";
+                fullText = "待定位「" + num + "」 · 直接在下方三维图上左键点一下它所在的位置（箭头从图指向单元格，点完自动跳下一条）";
+                nextText = compact ? ("待定位「" + num + "」 · 左键点图落点（自动跳下一条）") : fullText;
             }
+            if (canvasHint.Text != nextText) canvasHint.Text = nextText;
+            if (tips.GetToolTip(canvasHint) != fullText) tips.SetToolTip(canvasHint, fullText);
         }
 
         void Persist(string msg) {
@@ -870,10 +890,13 @@ namespace TianGongCadSuite {
                 // 增量更新画布、列表项与页签计数，450ms 防抖落盘，连点多处箭头彻底无卡顿
                 RebuildPlan();
                 UpdateActivePageTabLabel();
-                int nextIdx = pointList.SelectedIndex;
-                if (wasUnresolved) {
-                    for (int i = 0; i < pointList.Items.Count; i++) {
-                        if (((PointListEntry)pointList.Items[i]).Point.State != "ok") { nextIdx = i; break; }
+                int curIdx = pointList.SelectedIndex;
+                int nextIdx = curIdx;
+                if (wasUnresolved && pointList.Items.Count > 0) {
+                    int cnt = pointList.Items.Count;
+                    for (int step = 1; step < cnt; step++) {
+                        int candidate = (Math.Max(0, curIdx) + step) % cnt;
+                        if (((PointListEntry)pointList.Items[candidate]).Point.State != "ok") { nextIdx = candidate; break; }
                     }
                 }
                 if (nextIdx >= 0 && nextIdx < pointList.Items.Count && pointList.SelectedIndex != nextIdx)
@@ -918,9 +941,13 @@ namespace TianGongCadSuite {
         void ImportImagePage() {
             using (var ofd = new OpenFileDialog { Filter = "图片文件|*.png;*.jpg;*.jpeg;*.bmp", Title = "选择三维截图文件" }) {
                 if (ofd.ShowDialog(FindForm()) != DialogResult.OK) return;
+                if (string.IsNullOrWhiteSpace(project.AssemblyFile))
+                    throw new InvalidOperationException("请先保存装配后再导入位置图底图。");
                 var picked = PromptNewPageOptions(false, true, Path.GetFileNameWithoutExtension(ofd.FileName));
                 if (picked == null) return;
                 string assets = LineupProject.CadAssetsDir(project.AssemblyFile);
+                if (string.IsNullOrWhiteSpace(assets))
+                    throw new InvalidOperationException("无法确定底图保存目录，请先保存装配。");
                 Directory.CreateDirectory(assets);
                 string ext = Path.GetExtension(ofd.FileName).ToLowerInvariant();
                 if (ext != ".png" && ext != ".jpg" && ext != ".jpeg") ext = ".png";
@@ -1158,19 +1185,28 @@ namespace TianGongCadSuite {
         NewPageRequest PromptNewPageOptions(bool isIso, bool isImageImport = false, string defaultName = null) {
             string defName = !string.IsNullOrWhiteSpace(defaultName) ? defaultName : (project.CadPages.Count == 0 ? "总图" : "机构" + project.CadPages.Count);
             using (var d = new Form()) {
-                Ui.Shell(d, isImageImport ? "从图片新建位置图" : (isIso ? "正交等轴测新建位置图" : "截取当前 CAD 画面"), 640, 520, 520, 420);
+                Ui.Shell(d, isImageImport ? "从图片新建位置图" : (isIso ? "正交等轴测新建位置图" : "截取当前 CAD 画面"), 640, 520, 560, 440);
                 d.FormBorderStyle = FormBorderStyle.Sizable;
 
-                var top = new Panel { Dock = DockStyle.Top, Height = Ui.S(isImageImport ? 54 : 82), Padding = Ui.SPad(16, 12, 16, 6), BackColor = Ui.Rail };
+                var top = new Panel { Dock = DockStyle.Top, Height = Ui.S(isImageImport ? 54 : 84), Padding = Ui.SPad(16, 12, 16, 6), BackColor = Ui.Rail };
                 var lbl = new Label { Text = "页标题 / 机构名", Left = Ui.S(16), Top = Ui.S(15), AutoSize = true, Font = Ui.F9B, ForeColor = Ui.Text2 };
-                var txtName = new TextBox { Left = Ui.S(136), Top = Ui.S(12), Width = Ui.S(240), Text = defName, BorderStyle = BorderStyle.FixedSingle };
-                var chkZoom = new CheckBox { Text = "自动缩放到所选件", Left = Ui.S(396), Top = Ui.S(14), AutoSize = true, Checked = isIso, Visible = !isImageImport };
+                var chkZoom = new CheckBox { Text = "自动缩放到所选件", Top = Ui.S(14), AutoSize = true, Checked = isIso, Visible = !isImageImport, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+                var txtName = new TextBox { Left = Ui.S(136), Top = Ui.S(12), Width = Ui.S(220), Text = defName, BorderStyle = BorderStyle.FixedSingle, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
                 bool anyBound = project.Records.Any(r => !string.IsNullOrEmpty(r.ReferenceKey));
                 var chkDetect = new CheckBox {
                     Text = anyBound ? "自动识别已绑三维件的箭头位置（不勾则秒截图后手工点选）" : "自动识别三维位置（当前尚未绑定 3D 件，建议不勾直接手工点选）",
                     Left = Ui.S(16), Top = Ui.S(48), AutoSize = true, Checked = !isImageImport && anyBound, Visible = !isImageImport, ForeColor = Ui.Muted
                 };
                 top.Controls.AddRange(new Control[] { lbl, txtName, chkZoom, chkDetect });
+                top.Resize += (s, e) => {
+                    if (isImageImport) {
+                        txtName.Width = Math.Max(Ui.S(160), top.ClientSize.Width - Ui.S(154));
+                    } else {
+                        chkZoom.Left = Math.Max(Ui.S(300), top.ClientSize.Width - Ui.S(16) - chkZoom.Width);
+                        txtName.Width = Math.Max(Ui.S(140), chkZoom.Left - txtName.Left - Ui.S(12));
+                    }
+                    chkDetect.MaximumSize = new Size(Math.Max(Ui.S(260), top.ClientSize.Width - Ui.S(32)), Ui.S(32));
+                };
                 top.Paint += (s, e) => { using (var p = new Pen(Ui.Line)) e.Graphics.DrawLine(p, 0, top.Height - 1, top.Width, top.Height - 1); };
 
                 var covered = new HashSet<string>(project.CadPages.SelectMany(pg => pg.Points ?? new List<LineupLocationPoint>()).Select(p => p.Id));
@@ -1229,22 +1265,42 @@ namespace TianGongCadSuite {
         Control BuildRecordChecklist(List<LineupRecord> items, HashSet<string> checkedIds, HashSet<string> coveredOther, int initFilterIndex) {
             var host = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg, Padding = Ui.SPad(16, 10, 16, 8) };
             var bar = new Panel { Dock = DockStyle.Top, Height = Ui.S(38), BackColor = Ui.Bg };
-            var seg = new Segmented("未上图", "主器件", "全部") { Height = Ui.S(30), Dock = DockStyle.Left };
+            var seg = new Segmented("未上图", "主器件", "全部") { Height = Ui.S(30), Left = 0, Top = Ui.S(2) };
             seg.Width = seg.PreferredWidth + Ui.S(10);
             seg.SelectedIndex = initFilterIndex;
 
-            var searchBox = new TextBox { Width = Ui.S(160), BorderStyle = BorderStyle.FixedSingle };
+            var searchBox = new TextBox { Width = Ui.S(140), BorderStyle = BorderStyle.FixedSingle };
             var btnAll = Ui.Small("全选"); ((FlatButton)btnAll).SetFore(Ui.Text2);
             var btnNone = Ui.Small("清空"); ((FlatButton)btnNone).SetFore(Ui.Text2);
-            var rightTools = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, BackColor = Ui.Bg };
+            var rightTools = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, BackColor = Ui.Bg, Top = 0 };
             searchBox.Margin = Ui.SPad(0, 3, 6, 0);
             btnAll.Margin = Ui.SPad(0, 2, 2, 0);
             btnNone.Margin = Ui.SPad(0, 2, 0, 0);
             rightTools.Controls.AddRange(new Control[] { searchBox, btnAll, btnNone });
             bar.Controls.Add(seg);
             bar.Controls.Add(rightTools);
+            Action layoutBar = () => {
+                int avail = bar.ClientSize.Width;
+                if (avail <= 0) return;
+                int btnW = btnAll.Width + btnNone.Width + Ui.S(14);
+                bool needTwoRows = seg.Width + btnW + Ui.S(96) > avail;
+                if (needTwoRows) {
+                    seg.Location = new Point(0, Ui.S(2));
+                    searchBox.Width = Math.Max(Ui.S(120), avail - btnW - Ui.S(6));
+                    rightTools.Location = new Point(0, seg.Bottom + Ui.S(6));
+                    bar.Height = rightTools.Bottom + Ui.S(6);
+                } else {
+                    seg.Location = new Point(0, Ui.S(2));
+                    searchBox.Width = Math.Min(Ui.S(180), Math.Max(Ui.S(110), avail - seg.Width - btnW - Ui.S(14)));
+                    rightTools.PerformLayout();
+                    rightTools.Location = new Point(Math.Max(seg.Right + Ui.S(8), avail - rightTools.Width), Ui.S(1));
+                    bar.Height = Ui.S(38);
+                }
+            };
+            bar.Resize += (s, e) => layoutBar();
+            layoutBar();
 
-            var clb = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, Font = Ui.F9, BorderStyle = BorderStyle.FixedSingle, IntegralHeight = false };
+            var clb = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, Font = Ui.F9, BorderStyle = BorderStyle.FixedSingle, IntegralHeight = false, HorizontalScrollbar = true };
             var rows = new List<LineupRecord>();
             bool updating = false;
             Action refresh = () => {

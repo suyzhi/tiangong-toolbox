@@ -64,10 +64,10 @@ namespace TianGongCadSuite {
             grid.DefaultCellStyle.SelectionBackColor = Ui.AccentSoft;
             grid.DefaultCellStyle.SelectionForeColor = Ui.Text;
             grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "级别", HeaderText = "级别", FillWeight = 10 });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "类目", HeaderText = "类目", FillWeight = 16 });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "编号", HeaderText = "编号", FillWeight = 22 });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "说明", HeaderText = "检查说明（双击跳转对应行）", FillWeight = 52 });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "级别", HeaderText = "级别", FillWeight = 12, MinimumWidth = Ui.S(50) });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "类目", HeaderText = "类目", FillWeight = 16, MinimumWidth = Ui.S(76) });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "编号", HeaderText = "编号", FillWeight = 22, MinimumWidth = Ui.S(72) });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "说明", HeaderText = "检查说明（双击跳转对应行）", FillWeight = 50, MinimumWidth = Ui.S(180) });
             Ui.FitGrid(grid);
             grid.CellDoubleClick += (s, e) => {
                 if (e.RowIndex >= 0 && e.RowIndex < currentIssues.Count) {

@@ -215,15 +215,17 @@ namespace TianGongCadSuite {
             addMeta(1, 2, "编辑人", tbEditor);
 
             var optGrid = new TableLayoutPanel {
-                Dock = DockStyle.Top, Height = Ui.S(54), ColumnCount = 2, RowCount = 2,
+                Dock = DockStyle.Top, Height = Ui.S(58), ColumnCount = 2, RowCount = 2,
                 BackColor = Color.White, Padding = Ui.SPad(0, 4, 0, 0)
             };
-            optGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
-            optGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
+            optGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
+            optGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
             optGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
             optGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
             chkCad.Margin = Ui.SPad(0, 2, 8, 0);
             chk11.Margin = Ui.SPad(0, 2, 0, 0);
+            chk11.Text = "BOM 含「机构名称」列（标准 11 列，不勾为 10 列）";
+            tips.SetToolTip(chk11, "模板标准 11 列含「机构名称」列；不勾选则为精简 10 列参考 BOM");
             chkHighlight.Margin = Ui.SPad(0, 2, 8, 0);
             chkMarkChanges.Margin = Ui.SPad(0, 2, 0, 0);
             chk11.CheckedChanged += (s, e) => TryUi(CommitMetadataIfChanged, "保存导出选项");

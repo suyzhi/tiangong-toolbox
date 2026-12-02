@@ -49,6 +49,10 @@ namespace TianGongCadSuite {
         readonly ActionBar footer = new ActionBar();
         readonly Toast toast = new Toast();
         readonly StepPill[] stepPills = new StepPill[3];
+        readonly Label[] stepChevrons = new Label[2];
+        FlowLayoutPanel stepFlow;
+        FlowLayoutPanel topRightFlow;
+        bool topStepCompact;
         int currentStep;
         EventHandler toastHandler;
 
@@ -110,7 +114,7 @@ namespace TianGongCadSuite {
             public int StepNumber;
             public string Title = "";
             public string Badge = "";
-            public bool Active, Done, Error;
+            public bool Active, Done, Error, Compact;
             bool hover;
             public StepPill(int num, string title) {
                 StepNumber = num;
@@ -121,6 +125,12 @@ namespace TianGongCadSuite {
                 BackColor = Ui.Rail;
                 RecalcWidth();
             }
+            public void SetCompact(bool compact) {
+                if (Compact == compact) return;
+                Compact = compact;
+                RecalcWidth();
+                Invalidate();
+            }
             public void SetState(bool active, bool done, bool error, string badge) {
                 string b = badge ?? "";
                 if (Active == active && Done == done && Error == error && Badge == b) return;
@@ -130,8 +140,8 @@ namespace TianGongCadSuite {
             }
             void RecalcWidth() {
                 int tw = TextRenderer.MeasureText(Title, Ui.F9B).Width;
-                int bw = Badge.Length > 0 ? TextRenderer.MeasureText(Badge, Ui.F8).Width + Ui.S(14) : 0;
-                Width = Ui.S(40) + tw + bw + Ui.S(12);
+                int bw = Badge.Length > 0 ? TextRenderer.MeasureText(Badge, Ui.F8).Width + Ui.S(Compact ? 10 : 14) : 0;
+                Width = Ui.S(Compact ? 28 : 40) + tw + bw + Ui.S(Compact ? 8 : 12);
             }
             protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
             protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
@@ -148,7 +158,7 @@ namespace TianGongCadSuite {
                 }
 
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                int d = Ui.S(20), cx = Ui.S(10), cy = Height / 2;
+                int d = Ui.S(Compact ? 18 : 20), cx = Ui.S(Compact ? 6 : 10), cy = Height / 2;
                 var circle = new Rectangle(cx, cy - d / 2, d, d);
                 if (Error) {
                     using (var br = new SolidBrush(Ui.BadSoft)) g.FillEllipse(br, circle);
@@ -165,7 +175,7 @@ namespace TianGongCadSuite {
                 }
                 g.SmoothingMode = SmoothingMode.Default;
 
-                int tx = cx + d + Ui.S(8);
+                int tx = cx + d + Ui.S(Compact ? 4 : 8);
                 int tw = TextRenderer.MeasureText(Title, Ui.F9B).Width;
                 TextRenderer.DrawText(g, Title, Active ? Ui.F9B : Ui.F9,
                     new Rectangle(tx, 0, tw + Ui.S(4), Height),
@@ -173,8 +183,8 @@ namespace TianGongCadSuite {
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
                 if (Badge.Length > 0) {
-                    int bx = tx + tw + Ui.S(6);
-                    int bw = Math.Max(Ui.S(20), Width - bx - Ui.S(8));
+                    int bx = tx + tw + Ui.S(Compact ? 3 : 6);
+                    int bw = Math.Max(Ui.S(18), Width - bx - Ui.S(Compact ? 4 : 8));
                     var br = new Rectangle(bx, Ui.S(7), bw, Height - Ui.S(14));
                     Color bg = Error ? Ui.BadSoft : (Active ? Ui.AccentSoft : Color.FromArgb(0xEB, 0xEB, 0xEE));
                     Color fg = Error ? Ui.Bad : (Active ? Ui.Accent : Ui.Muted);
@@ -404,14 +414,69 @@ namespace TianGongCadSuite {
 
         void UpdateTableTipForMode() {
             if (tableTipLabel == null) return;
-            if (activeViewMode == 0)
-                tableTipLabel.Text = "气动主线：左侧建/选阀岛 · 右侧「+ 添加气缸」自动配阀片与 H/W · 选中格子直接打字输入（双击/F2 编辑） · 双击型号选库 · 右键进入 3D 点选/多行顺序绑定";
-            else if (activeViewMode == 1)
-                tableTipLabel.Text = "普通传感器 (SE)：选中格子直接打字输入（双击/F2 编辑） · 双击「型号」选库 · 只有常闭需填「常开/常闭」 · 右键进入 3D 点选/多行顺序绑定";
-            else if (activeViewMode == 2)
-                tableTipLabel.Text = "其他电气件 (E)：三联件、伺服、相机、安全门锁、按钮盒等 · 选中格子直接打字输入 · 右键可进入 3D 点选/多行顺序绑定 · Ctrl+滚轮缩放";
-            else
-                tableTipLabel.Text = "BOM 总表：类 Excel 全表视图 · 单击选中、直接打字输入（双击/F2 编辑） · 支持 Ctrl+C/V 粘贴、Ctrl+D 向下填充、Delete 清空、右键 3D 顺序绑定";
+            bool compact = tableTipLabel.Width > 0 && tableTipLabel.Width < Ui.S(860);
+            string full;
+            string shortText;
+            if (activeViewMode == 0) {
+                full = "气动主线：左侧建/选阀岛 · 右侧「+ 添加气缸」自动配阀片与 H/W · 选中格子直接打字输入（双击/F2 编辑） · 双击型号选库 · 右键进入 3D 点选/多行顺序绑定";
+                shortText = "气动主线：左侧建/选阀岛 · 右侧「+ 添加气缸」配阀与H/W · 直接打字/双击型号选库 · 右键 3D 绑定";
+            } else if (activeViewMode == 1) {
+                full = "普通传感器 (SE)：选中格子直接打字输入（双击/F2 编辑） · 双击「型号」选库 · 只有常闭需填「常开/常闭」 · 右键进入 3D 点选/多行顺序绑定";
+                shortText = "普通传感器 (SE)：直接打字输入 · 双击「型号」选库 · 仅常闭填「常开/常闭」 · 右键 3D 绑定";
+            } else if (activeViewMode == 2) {
+                full = "其他电气件 (E)：三联件、伺服、相机、安全门锁、按钮盒等 · 选中格子直接打字输入 · 右键可进入 3D 点选/多行顺序绑定 · Ctrl+滚轮缩放";
+                shortText = "其他电气件 (E)：三联件/伺服/相机等 · 直接打字输入 · 右键 3D 绑定 · Ctrl+滚轮缩放";
+            } else {
+                full = "BOM 总表：类 Excel 全表视图 · 单击选中、直接打字输入（双击/F2 编辑） · 支持 Ctrl+C/V 粘贴、Ctrl+D 向下填充、Delete 清空、右键 3D 顺序绑定";
+                shortText = "BOM 总表：直接打字/双击编辑 · Ctrl+C/V 粘贴 · Ctrl+D 向下填充 · 右键 3D 绑定";
+            }
+            tableTipLabel.Text = compact ? shortText : full;
+            tips.SetToolTip(tableTipLabel, full);
+        }
+
+        void LayoutTopStepBar() {
+            if (topStepBar == null || stepFlow == null || topRightFlow == null) return;
+            int avail = topStepBar.ClientSize.Width - topStepBar.Padding.Horizontal;
+            if (avail <= 0) return;
+
+            bool wantCompact = topStepBar.ClientSize.Width < Ui.S(1020);
+            if (topStepCompact != wantCompact) {
+                topStepCompact = wantCompact;
+                for (int i = 0; i < stepPills.Length; i++) {
+                    if (stepPills[i] != null) stepPills[i].SetCompact(wantCompact);
+                }
+                for (int i = 0; i < stepChevrons.Length; i++) {
+                    if (stepChevrons[i] != null) stepChevrons[i].Margin = wantCompact ? Ui.SPad(2, 6, 2, 0) : Ui.SPad(6, 6, 6, 0);
+                }
+                SyncPreviewButtonText();
+                if (modelLibraryBtn != null) {
+                    modelLibraryBtn.Width = Ui.S(wantCompact ? 62 : 74);
+                    modelLibraryBtn.Margin = Ui.SPad(0, 0, wantCompact ? 4 : 8, 0);
+                }
+                if (previewToggleBtn != null) {
+                    previewToggleBtn.Margin = Ui.SPad(0, 2, wantCompact ? 4 : 8, 0);
+                }
+            }
+
+            topRightFlow.PerformLayout();
+            stepFlow.PerformLayout();
+            int rightPref = topRightFlow.PreferredSize.Width;
+            int leftPref = stepFlow.PreferredSize.Width;
+            if (leftPref + rightPref + Ui.S(8) > avail && stationPillBtn != null) {
+                int extraLeft = leftPref + rightPref + Ui.S(8) - avail;
+                int minPillW = Ui.S(92);
+                int targetW = Math.Max(minPillW, stationPillBtn.Width - extraLeft);
+                if (stationPillBtn.Width != targetW) {
+                    stationPillBtn.Width = targetW;
+                    topRightFlow.PerformLayout();
+                    rightPref = topRightFlow.PreferredSize.Width;
+                }
+            }
+            int rightW = Math.Min(avail, rightPref);
+            int rightX = topStepBar.ClientSize.Width - topStepBar.Padding.Right - rightW;
+            int leftW = Math.Max(0, Math.Min(leftPref, rightX - topStepBar.Padding.Left - Ui.S(6)));
+            stepFlow.SetBounds(topStepBar.Padding.Left, topStepBar.Padding.Top, leftW, Math.Max(Ui.S(32), topStepBar.ClientSize.Height - topStepBar.Padding.Vertical));
+            topRightFlow.SetBounds(rightX, topStepBar.Padding.Top, rightW, Math.Max(Ui.S(32), topStepBar.ClientSize.Height - topStepBar.Padding.Vertical));
         }
 
         void InitShellAndPages() {
@@ -423,9 +488,10 @@ namespace TianGongCadSuite {
             topStepBar.Paint += (s, e) => {
                 using (var p = new Pen(Ui.Line)) e.Graphics.DrawLine(p, 0, topStepBar.Height - 1, topStepBar.Width, topStepBar.Height - 1);
             };
+            topStepBar.Resize += (s, e) => LayoutTopStepBar();
 
-            var stepFlow = new FlowLayoutPanel {
-                Dock = DockStyle.Left, AutoSize = true, WrapContents = false, BackColor = Ui.Rail, Padding = new Padding(0)
+            stepFlow = new FlowLayoutPanel {
+                AutoSize = false, WrapContents = false, BackColor = Ui.Rail, Padding = new Padding(0)
             };
             string[] titles = { "整理清单", "标位置图", "检查导出" };
             for (int i = 0; i < 3; i++) {
@@ -434,15 +500,17 @@ namespace TianGongCadSuite {
                 stepPills[i].Click += (s, e) => Try(() => GoStep(idx));
                 stepFlow.Controls.Add(stepPills[i]);
                 if (i < 2) {
-                    stepFlow.Controls.Add(new Label {
+                    var chev = new Label {
                         Text = "›", AutoSize = true, Font = Ui.F10B, ForeColor = Ui.Faint, BackColor = Ui.Rail,
                         Margin = Ui.SPad(6, 6, 6, 0)
-                    });
+                    };
+                    stepChevrons[i] = chev;
+                    stepFlow.Controls.Add(chev);
                 }
             }
 
-            var topRightFlow = new FlowLayoutPanel {
-                Dock = DockStyle.Right, AutoSize = true, WrapContents = false, BackColor = Ui.Rail, Padding = Ui.SPad(0, 2, 0, 0)
+            topRightFlow = new FlowLayoutPanel {
+                AutoSize = false, WrapContents = false, BackColor = Ui.Rail, Padding = Ui.SPad(0, 2, 0, 0)
             };
             previewToggleBtn = Ui.Small("显示 3D 预览");
             ((FlatButton)previewToggleBtn).SetFore(Ui.Text2);
@@ -458,6 +526,7 @@ namespace TianGongCadSuite {
 
             stationPillBtn = Ui.Secondary("设置抬头 / 阀岛 ▾", 148, 30);
             stationPillBtn.Font = Ui.F8;
+            stationPillBtn.AutoEllipsis = true;
             stationPillBtn.Margin = new Padding(0);
             stationPillBtn.Click += (s, e) => Try(() => ShowNumberSettings());
             tips.SetToolTip(stationPillBtn, "点击修改项目编号、工位前缀、当前阀岛 (Y*) 及阀岛型号");
@@ -467,6 +536,7 @@ namespace TianGongCadSuite {
             topRightFlow.Controls.Add(stationPillBtn);
             topStepBar.Controls.Add(stepFlow);
             topStepBar.Controls.Add(topRightFlow);
+            LayoutTopStepBar();
 
             // ---- 中央全宽工作区 ----
             pageHost.Dock = DockStyle.Fill;
@@ -512,6 +582,7 @@ namespace TianGongCadSuite {
                 AutoSize = false, Height = Ui.S(20), Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Bg,
                 TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true
             };
+            tableTipLabel.SizeChanged += (s, e) => UpdateTableTipForMode();
             listStack.Add(tableTipLabel, false);
 
             // 步骤 ②：嵌入式 CAD 位置图工作台（轻量提交：仅落盘并更新顶栏徽标，不重建 BOM 表和气动树）
@@ -1071,7 +1142,7 @@ namespace TianGongCadSuite {
             var cardsRow = new FlowLayoutPanel {
                 Dock = DockStyle.Top, Height = Ui.S(126), WrapContents = true, BackColor = Color.White
             };
-            Func<string, string, string, bool, Action, Panel> makeCard = (head, desc, btnText, primary, act) => {
+            Func<string, string, string, bool, Action, Card> makeCard = (head, desc, btnText, primary, act) => {
                 var c = new Card { Fill = true, Width = Ui.S(212), Height = Ui.S(116), Padding = Ui.SPad(12, 12, 12, 10) };
                 c.Margin = Ui.SPad(6, 4, 6, 4);
                 var lh = new Label { Text = head, Font = Ui.F9B, ForeColor = primary ? Ui.Accent : Ui.Text, BackColor = Ui.Rail, Dock = DockStyle.Top, Height = Ui.S(24) };
@@ -1080,6 +1151,7 @@ namespace TianGongCadSuite {
                 b.Dock = DockStyle.Bottom;
                 b.Click += (s, e) => Try(act);
                 c.Controls.Add(b); c.Controls.Add(ld); c.Controls.Add(lh);
+                c.Tag = new Control[] { lh, ld, b };
                 return c;
             };
 
@@ -1090,7 +1162,8 @@ namespace TianGongCadSuite {
             var c2 = makeCard("② 自动扫描装配", "一键识别三维里的气缸、阀岛与传感器", "扫描当前装配", false, ScanAssemblyDialog);
             var c3 = makeCard("③ 在 CAD 点选加入", "在三维里点哪个零件就录入哪个", "开始点选零件", false, () => StartContinuous("add"));
             var c4 = makeCard("④ 导入已有清单", "打开明文/加密 Excel 或粘贴表格继续改", "导入 Excel…", false, ImportXlsxDialog);
-            cardsRow.Controls.AddRange(new Control[] { c1, c2, c3, c4 });
+            var emptyCards = new[] { c1, c2, c3, c4 };
+            cardsRow.Controls.AddRange(emptyCards);
 
             var linkRow = new FlowLayoutPanel { Dock = DockStyle.Top, Height = Ui.S(38), WrapContents = false, BackColor = Color.White };
             var lOr = new Label { Text = "或者直接新增：", AutoSize = true, ForeColor = Ui.Muted, Font = Ui.F8, Margin = Ui.SPad(0, 7, 2, 0) };
@@ -1110,22 +1183,43 @@ namespace TianGongCadSuite {
             host.Controls.Add(inner);
 
             host.Resize += (s, e) => {
+                if (host.ClientSize.Width <= 0 || host.ClientSize.Height <= 0) return;
                 int availW = Math.Max(Ui.S(460), host.ClientSize.Width - Ui.S(36));
                 int oneRowW = c1.Width * 4 + Ui.S(48);
                 bool twoByTwo = availW < oneRowW + Ui.S(12);
-                flowChip.Height = twoByTwo ? Ui.S(38) : Ui.S(34);
+                bool compactV = host.ClientSize.Height < Ui.S(420);
+
+                title.Height = compactV ? Ui.S(26) : Ui.S(34);
+                flowChip.Height = compactV ? (twoByTwo ? Ui.S(32) : Ui.S(28)) : (twoByTwo ? Ui.S(38) : Ui.S(34));
+                sub.Height = compactV ? Ui.S(24) : Ui.S(34);
+                linkRow.Height = compactV ? Ui.S(30) : Ui.S(38);
+                int cardH = compactV ? Ui.S(102) : Ui.S(116);
+                foreach (var ec in emptyCards) {
+                    ec.Height = cardH;
+                    ec.Padding = compactV ? Ui.SPad(10, 6, 10, 6) : Ui.SPad(12, 12, 12, 10);
+                    ec.Margin = compactV ? Ui.SPad(6, 2, 6, 2) : Ui.SPad(6, 4, 6, 4);
+                    var parts = ec.Tag as Control[];
+                    if (parts != null && parts.Length == 3) {
+                        parts[0].Height = compactV ? Ui.S(20) : Ui.S(24);
+                        parts[1].Height = compactV ? Ui.S(35) : Ui.S(38);
+                        parts[2].Height = compactV ? Ui.S(28) : Ui.S(32);
+                    }
+                }
+
                 int rowW = twoByTwo ? (c1.Width * 2 + Ui.S(24)) : oneRowW;
                 int w = Math.Min(availW, Math.Max(rowW + Ui.S(12), twoByTwo ? Ui.S(520) : oneRowW + Ui.S(16)));
                 cardsRow.WrapContents = twoByTwo;
-                cardsRow.Height = twoByTwo ? (c1.Height * 2 + Ui.S(18)) : (c1.Height + Ui.S(10));
+                cardsRow.Height = twoByTwo ? ((cardH + (compactV ? Ui.S(4) : Ui.S(8))) * 2 + Ui.S(4)) : (cardH + Ui.S(10));
                 int h = title.Height + flowChip.Height + sub.Height + cardsRow.Height + linkRow.Height + Ui.S(6);
-                host.AutoScroll = h > host.ClientSize.Height;
-                int top = Math.Max(Ui.S(6), (host.ClientSize.Height - h) / 2 - Ui.S(4));
+                bool needScroll = h > host.ClientSize.Height;
+                host.AutoScroll = needScroll;
+                if (!needScroll && host.AutoScrollPosition != Point.Empty) host.AutoScrollPosition = Point.Empty;
+                int top = Math.Max(Ui.S(4), (host.ClientSize.Height - h) / 2 - Ui.S(2));
                 inner.SetBounds(Math.Max(Ui.S(12), (host.ClientSize.Width - w) / 2), top, w, h);
                 int cPad = Math.Max(0, (w - rowW) / 2);
                 cardsRow.Padding = new Padding(cPad, Ui.S(2), 0, 0);
                 int linkW = lOr.PreferredSize.Width + bAddSe.Width + bAddE.Width + bPaste.Width + Ui.S(24);
-                linkRow.Padding = new Padding(Math.Max(0, (w - linkW) / 2), Ui.S(4), 0, 0);
+                linkRow.Padding = new Padding(Math.Max(0, (w - linkW) / 2), compactV ? Ui.S(2) : Ui.S(4), 0, 0);
             };
             return host;
         }
@@ -1214,7 +1308,8 @@ namespace TianGongCadSuite {
 
         void SyncPreviewButtonText() {
             if (previewToggleBtn != null && preview != null) {
-                previewToggleBtn.Text = preview.Visible ? "隐藏 3D 预览" : "显示 3D 预览";
+                if (topStepCompact) previewToggleBtn.Text = preview.Visible ? "隐藏 3D" : "3D 预览";
+                else previewToggleBtn.Text = preview.Visible ? "隐藏 3D 预览" : "显示 3D 预览";
                 Ui.FitButton(previewToggleBtn);
             }
         }
@@ -1226,6 +1321,7 @@ namespace TianGongCadSuite {
             previewSplit.Visible = next;
             Choices.Set("lineup.preview", next ? "1" : "0");
             SyncPreviewButtonText();
+            LayoutTopStepBar();
             if (next) UpdatePreviewForCurrentRow();
             else preview.Hold(true);
         }
@@ -1561,7 +1657,7 @@ namespace TianGongCadSuite {
                 string pid = pneumaticPanel.SelectedRecordId ?? pneumaticSelectedId;
                 return string.IsNullOrEmpty(pid) ? null : pid;
             }
-            if (grid.CurrentRow == null || grid.CurrentRow.DataBoundItem == null) return pneumaticSelectedId;
+            if (grid.CurrentRow == null || grid.CurrentRow.DataBoundItem == null) return null;
             return Convert.ToString(((DataRowView)grid.CurrentRow.DataBoundItem)["Id"]);
         }
 
@@ -1950,20 +2046,31 @@ namespace TianGongCadSuite {
             var targets = grid.SelectedCells.Cast<DataGridViewCell>().Where(c => c.RowIndex >= 0 && business(c.OwningColumn)).ToList();
             bool fill = block.Count == 1 && block[0].Length == 1 && targets.Count > 1;
 
-            // 多格选区矩形粘贴时以选区左上角（最小 RowIndex、最小可视列序）为起点，兼容从右下向左上拖选
+            // 多格选区矩形粘贴时以选区左上角（最小 RowIndex、最小可视列序）为起点，兼容从右下向左上拖选；
+            // 若多列粘贴横跨「上级」等只读派生列（DisplayIndex 居中），跳过只读列而非整块拒绝。
             int top = grid.CurrentCell.RowIndex;
             int start = cols.IndexOf(grid.CurrentCell.OwningColumn);
             if (!fill && targets.Count > 1) {
                 top = targets.Min(c => c.RowIndex);
                 start = targets.Min(c => cols.IndexOf(c.OwningColumn));
             }
-            if (!fill && (top + block.Count > grid.Rows.Count || start < 0 || block.Any(r => start + r.Length > cols.Count || cols.Skip(start).Take(r.Length).Any(c => !business(c)))))
+            if (!fill && (top + block.Count > grid.Rows.Count || start < 0 || block.Any(r => start + r.Length > cols.Count)))
                 throw new InvalidOperationException("粘贴区域超出已有单元格。新增整表请点「+ 添加器件 ▾ → 从剪贴板粘贴整张清单」。");
+
+            Func<DataGridViewColumn, bool> writableBusiness = c => business(c) && !c.ReadOnly;
+            if (!fill) {
+                bool singleCellOnly = block.All(r => r.Length <= 1);
+                if (singleCellOnly && !writableBusiness(cols[start]))
+                    throw new InvalidOperationException("当前列为只读或系统列，无法直接粘贴写入。");
+                if (block.All(r => cols.Skip(start).Take(r.Length).All(c => !writableBusiness(c))))
+                    throw new InvalidOperationException("粘贴目标区域不包含可编辑的业务字段列。");
+            }
 
             // 预收集底层 DataRow 写入计划，彻底规避 DefaultView 在筛选/排序状态下首行改动后立即移位或隐藏引发的错写与越界
             var ops = new List<Tuple<DataRow, string, string, int>>();
             if (fill) {
                 foreach (var cell in targets) {
+                    if (!writableBusiness(cell.OwningColumn)) continue;
                     var drv = grid.Rows[cell.RowIndex].DataBoundItem as DataRowView;
                     if (drv == null) continue;
                     string colName = cell.OwningColumn.DataPropertyName;
@@ -1975,6 +2082,7 @@ namespace TianGongCadSuite {
                     if (drv == null) continue;
                     for (int x = 0; x < block[y].Length; x++) {
                         var col = cols[start + x];
+                        if (!writableBusiness(col)) continue;
                         string colName = col.DataPropertyName;
                         if (!string.IsNullOrEmpty(colName)) ops.Add(Tuple.Create(drv.Row, colName, block[y][x], col.Index));
                     }

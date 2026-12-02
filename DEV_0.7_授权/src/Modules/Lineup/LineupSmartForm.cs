@@ -460,6 +460,15 @@ namespace TianGongCadSuite {
             if (string.IsNullOrEmpty(recordId)) return;
             var r = project.Records.FirstOrDefault(x => x.Id == recordId);
             if (r == null) return;
+
+            if (field == "编号") {
+                string cand = (newValue ?? "").Trim();
+                if (cand.Length > 0 && project.Records.Any(x => x.Id != r.Id && !string.IsNullOrWhiteSpace(x.Number)
+                    && string.Equals(x.Number.Trim(), cand, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("编号「" + cand + "」已存在，不能重复。");
+                newValue = cand;
+            }
+
             if (!dirty) undo.Push(LineupEntry.Clone(project));
 
             if (field == "气缸描述联动") {
@@ -708,14 +717,18 @@ namespace TianGongCadSuite {
                 }
 
                 if (stationPillBtn != null) {
-                    string head = string.Join(" · ", new[] {
-                        (project.ProjectCode ?? "").Trim(),
-                        !string.IsNullOrWhiteSpace(project.NumberPrefix) ? project.NumberPrefix.Trim() : (project.StationCode ?? "").Trim(),
-                        "Y" + Math.Max(1, project.ActiveIsland)
-                    }.Where(s => s.Length > 0));
-                    stationPillBtn.Text = (head.Length > 0 ? head : "设置抬头 / 阀岛") + " ▾";
+                    string projPart = (project.ProjectCode ?? "").Trim();
+                    string stPart = !string.IsNullOrWhiteSpace(project.NumberPrefix) ? project.NumberPrefix.Trim() : (project.StationCode ?? "").Trim();
+                    string islPart = "Y" + Math.Max(1, project.ActiveIsland);
+                    string fullHead = string.Join(" · ", new[] { projPart, stPart, islPart }.Where(s => s.Length > 0));
+                    if (stPart.Length > 12) stPart = stPart.Substring(0, 11) + "…";
+                    string dispHead = string.Join(" · ", new[] { projPart, stPart, islPart }.Where(s => s.Length > 0));
+                    if (dispHead.Length > 24) dispHead = dispHead.Substring(0, 23) + "…";
+                    stationPillBtn.Text = (dispHead.Length > 0 ? dispHead : "设置抬头 / 阀岛") + " ▾";
                     Ui.FitButton(stationPillBtn);
+                    tips.SetToolTip(stationPillBtn, (fullHead.Length > 0 ? fullHead + "\n" : "") + "点击修改项目编号、工位前缀、当前阀岛 (Y*) 及阀岛型号");
                 }
+                LayoutTopStepBar();
 
                 RefreshGuideBanner(audit);
             } catch (Exception ex) { Log.Write("LineupHeader", ex.Message); }
@@ -845,11 +858,12 @@ namespace TianGongCadSuite {
 
         bool ShowNumberSettings() {
             using (var dialog = new Form()) {
-                Ui.Shell(dialog, "项目抬头与阀岛设置", 520, 430, 460, 400);
+                Ui.Shell(dialog, "项目抬头与阀岛设置", 520, 480, 480, 460);
                 dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
 
-                var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(20, 16, 20, 10), BackColor = Ui.Bg };
-                var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, BackColor = Ui.Bg };
+                var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(20, 14, 20, 8), BackColor = Ui.Bg };
+                var layoutHost = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Ui.Bg };
+                var layout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, BackColor = Ui.Bg };
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Ui.S(136)));
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
@@ -894,9 +908,10 @@ namespace TianGongCadSuite {
 
                 var note = new Label {
                     Text = "例：工位号 OK170 + Y1 → 自动生成 OK170-Y1C01 / OK170-Y1V01；同一 Y 阀岛的阀片在导出 Excel 时自动合并标注。",
-                    Dock = DockStyle.Bottom, Height = Ui.S(38), ForeColor = Ui.Muted, Font = Ui.F8
+                    Dock = DockStyle.Bottom, Height = Ui.S(42), ForeColor = Ui.Muted, Font = Ui.F8, Padding = Ui.SPad(0, 6, 0, 0)
                 };
-                body.Controls.Add(layout);
+                layoutHost.Controls.Add(layout);
+                body.Controls.Add(layoutHost);
                 body.Controls.Add(note);
 
                 var footer = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(58), Padding = Ui.SPad(20, 0, 20, 0) };
@@ -1042,19 +1057,24 @@ namespace TianGongCadSuite {
                 return;
             }
             using (var d = new Form()) {
-                Ui.Shell(d, "扫描到 " + candidates.Count + " 个未录入器件", 760, 500, 560, 380);
+                Ui.Shell(d, "扫描到 " + candidates.Count + " 个未录入器件", 760, 500, 580, 400);
                 d.FormBorderStyle = FormBorderStyle.Sizable;
-                var clb = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, Font = Ui.F9, BorderStyle = BorderStyle.FixedSingle, IntegralHeight = false };
+                var clb = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, Font = Ui.F9, BorderStyle = BorderStyle.FixedSingle, IntegralHeight = false, HorizontalScrollbar = true };
                 foreach (var c in candidates)
                     clb.Items.Add("[" + c.Category + "] " + c.Model + (string.IsNullOrEmpty(c.Brand) ? "" : " (" + c.Brand + ")") + "  ←  " + c.DisplayPath, true);
 
-                var top = new FlowLayoutPanel { Dock = DockStyle.Top, Height = Ui.S(38), Padding = Ui.SPad(16, 6, 16, 2), BackColor = Ui.Bg };
+                var top = new Panel { Dock = DockStyle.Top, Height = Ui.S(38), Padding = Ui.SPad(16, 6, 16, 2), BackColor = Ui.Bg };
+                var topBtns = new FlowLayoutPanel { Dock = DockStyle.Left, AutoSize = true, WrapContents = false, BackColor = Ui.Bg };
                 var selAll = Ui.Small("全选"); ((FlatButton)selAll).SetFore(Ui.Text2);
                 var selNone = Ui.Small("全不选"); ((FlatButton)selNone).SetFore(Ui.Text2);
+                selAll.Margin = Ui.SPad(0, 0, 4, 0);
+                selNone.Margin = new Padding(0);
                 selAll.Click += (s, e) => { for (int i = 0; i < clb.Items.Count; i++) clb.SetItemChecked(i, true); };
                 selNone.Click += (s, e) => { for (int i = 0; i < clb.Items.Count; i++) clb.SetItemChecked(i, false); };
-                var tip = new Label { Text = "取消勾选不需要的件，确定后自动编号并绑定三维模型：", AutoSize = true, ForeColor = Ui.Muted, Font = Ui.F8, Margin = Ui.SPad(8, 5, 0, 0) };
-                top.Controls.AddRange(new Control[] { selAll, selNone, tip });
+                topBtns.Controls.AddRange(new Control[] { selAll, selNone });
+                var tip = new Label { Text = "取消勾选不需要的件，确定后自动编号并绑定三维模型：", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, ForeColor = Ui.Muted, Font = Ui.F8, Padding = Ui.SPad(8, 0, 0, 0) };
+                top.Controls.Add(tip);
+                top.Controls.Add(topBtns);
 
                 var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(16, 4, 16, 8), BackColor = Ui.Bg };
                 body.Controls.Add(clb);

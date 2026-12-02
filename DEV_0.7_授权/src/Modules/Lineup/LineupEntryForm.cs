@@ -35,7 +35,7 @@ namespace TianGongCadSuite {
         }
 
         void InitializeEntry() {
-            var card = new Card { Fill = true, Height = Ui.S(126), Padding = Ui.SPad(12, 8, 12, 6), Visible = false };
+            var card = new Card { Fill = true, Height = Ui.S(130), Padding = Ui.SPad(12, 6, 12, 4), Visible = false };
             entryPanel = card;
 
             var setup = new FlowLayoutPanel { Dock = DockStyle.Top, Height = Ui.S(36), WrapContents = false, AutoScroll = false, BackColor = Ui.Rail };
@@ -163,7 +163,7 @@ namespace TianGongCadSuite {
             entryLoading = true;
             entryKind = preset.Category;
             entryModel.Items.Clear();
-            entryModel.Items.AddRange(catalog.Entries.Where(x => x.Category == entryKind).Select(x => x.Model).Distinct().OrderBy(x => x).Cast<object>().ToArray());
+            entryModel.Items.AddRange(catalog.Entries.Where(x => x.Category == entryKind || LineupTableData.Category(x.Category) == entryKind).Select(x => x.Model).Distinct().OrderBy(x => x).Cast<object>().ToArray());
             entryMounting.Items.Clear();
             entryMounting.Items.AddRange((entryKind == "阀片" ? LineupPresets.ValveKinds : LineupPresets.CylinderMountings).Cast<object>().ToArray());
             entryModel.Text = preset.Model; entryBrand.Text = preset.Brand; entryConnector.Text = preset.Connector;
@@ -185,7 +185,7 @@ namespace TianGongCadSuite {
             string kind = entryKind == "气缸" ? "阀片" : entryKind == "气缸传感器" ? "气缸" : "";
             entryParent.Items.Clear();
             entryParent.Items.Add(new ParentChoice { Id = "", Text = kind.Length == 0 ? "自动处理" : "选择" + kind });
-            foreach (var r in project.Records.Where(x => kind.Length > 0 && x.Category == kind))
+            foreach (var r in project.Records.Where(x => kind.Length > 0 && LineupTableData.Category(x.Category) == kind))
                 entryParent.Items.Add(new ParentChoice { Id = r.Id, Text = r.Number + " · " + r.Description });
             entryParent.SelectedIndex = 0;
             for (int i = 1; i < entryParent.Items.Count; i++) if (((ParentChoice)entryParent.Items[i]).Id == id) entryParent.SelectedIndex = i;
@@ -233,7 +233,7 @@ namespace TianGongCadSuite {
             entryLoading = true;
             try {
                 entryModel.Items.Clear();
-                entryModel.Items.AddRange(catalog.Entries.Where(x => x.Category == entryKind).Select(x => x.Model).Distinct().OrderBy(x => x).Cast<object>().ToArray());
+                entryModel.Items.AddRange(catalog.Entries.Where(x => x.Category == entryKind || LineupTableData.Category(x.Category) == entryKind).Select(x => x.Model).Distinct().OrderBy(x => x).Cast<object>().ToArray());
                 entryModel.Text = prev;
             } finally { entryLoading = wasLoading; }
         }

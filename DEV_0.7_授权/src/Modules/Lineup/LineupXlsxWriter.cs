@@ -759,11 +759,25 @@ namespace TianGongCadSuite {
 
                     bool warn = warnIds.Contains(r.Id);
 
-                    // 纵向合并首格不计入单行高度，避免把整段阀岛型号或机构名称撑高到单行
+                    // 纵向合并超过 1 行时，首格不计入单行高度，避免把整段阀岛型号或机构名称撑高到单行；
+                    // 若仅 1 行（下条不同，未发生纵向合并），则必须计入当前行高以防长文本被裁切。
+                    bool nextDiffAdded = (i + 1 < items.Count) && (diff != null && diff.AddedIds.Contains(items[i + 1].Id));
+                    bool valveMergesNext = false;
+                    if (isValveMergeHead && i + 1 < items.Count && nextDiffAdded == isAdded) {
+                        string nextIlabel = LineupNumbering.IslandLabel(p, items[i + 1]);
+                        valveMergesNext = !string.IsNullOrWhiteSpace(nextIlabel) && nextIlabel != "单片阀"
+                            && string.Equals(nextIlabel, valveMergeLabel, StringComparison.OrdinalIgnoreCase);
+                    }
+                    bool mechMergesNext = false;
+                    if (col11 && !isMechMergeBody && mechMergeStart == row && i + 1 < items.Count && nextDiffAdded == isAdded) {
+                        string nextMech = (LineupTableData.Cells(items[i + 1])[8] ?? "").Trim();
+                        mechMergesNext = nextMech.Length > 0 && string.Equals(nextMech, mechMergeVal, StringComparison.OrdinalIgnoreCase);
+                    }
+
                     var heightVals = new string[colCount];
                     for (int c = 0; c < colCount; c++) {
-                        if (c == 7 && isValveMergeHead) heightVals[c] = "";
-                        else if (col11 && c == 9 && !isMechMergeBody && mechMergeStart == row) heightVals[c] = "";
+                        if (c == 7 && isValveMergeHead && valveMergesNext) heightVals[c] = "";
+                        else if (col11 && c == 9 && !isMechMergeBody && mechMergeStart == row && mechMergesNext) heightVals[c] = "";
                         else heightVals[c] = rowVals[c];
                     }
                     double minHt = cat == "阀片" ? 30.0 : 20.0;

@@ -320,6 +320,9 @@ static class LineupPneumaticPureTests {
 
             // 20. 气动系统（阀岛树）与常规表格视图上移/下移选中行（单选/多选/一阀多缸/边界/撤销/右键菜单）
             TestPneumaticAndGridRowMove(tmpDir);
+
+            // 21. UI/UX 回归测试：PasteCells 跨只读上级列、CurrentId 空行清空、行内改号防重、型号库提示保留与窄屏防重叠
+            TestLineupUxAndRegressionFixes(tmpDir);
         } finally {
             try { Directory.Delete(tmpDir, true); } catch { }
         }
@@ -679,6 +682,116 @@ static class LineupPneumaticPureTests {
             Check(Convert.ToString(form.Grid.Rows[0].Cells["编号"].Value) == "SE03",
                 "repeated MoveRows(-1) moves SE03 to top cleanly");
             form.Close();
+        }
+    }
+
+    static void TestLineupUxAndRegressionFixes(string tmpDir) {
+        // 1. LineupForm(null, null) 无 CAD 空参构造不再抛出 NullReferenceException
+        using (var legacy = new LineupForm(null, null)) {
+            Check(legacy.RecordCount == 0, "LineupForm(null, null) constructs cleanly with 0 records");
+        }
+
+        // 2. 空表 MinimumSize (860x520) 无顶部卡片负坐标裁切 + 顶栏 StepPill 不重叠
+        string emptyAsm = Path.Combine(tmpDir, "empty-min.asm");
+        using (var ef = new LineupTableForm(emptyAsm, Path.Combine(tmpDir, "empty-models.xml"))) {
+            ef.Show();
+            ef.Size = ef.MinimumSize;
+            Application.DoEvents();
+            var emptyHostField = typeof(LineupTableForm).GetField("emptyHost", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var emptyHost = emptyHostField != null ? emptyHostField.GetValue(ef) as Control : null;
+            Check(emptyHost != null && emptyHost.Controls.Count > 0 && emptyHost.Controls[0].Top >= 0,
+                "empty state inner overlay never clips above top edge at MinimumSize");
+            ef.Close();
+        }
+
+        // 3. 模式3跨「上级」只读列粘贴 + CurrentId 空滤归零 + 气动行内重号校验 + 顶栏布局
+        string asm = Path.Combine(tmpDir, "ux-fix.asm");
+        string lib = Path.Combine(tmpDir, "ux-models.xml");
+        var proj = new LineupProject { AssemblyFile = asm, ProjectCode = "PRJ-2026-LONGCODE", StationCode = "OP10-ULTRA-LONG-STATION" };
+        string ik = LineupPneumaticOps.CreateIsland(proj, "OP10", 1, "阀岛", "EX260-LONG-ISLAND-MODEL-TEST");
+        LineupPneumaticOps.AddCylinderBundle(proj, ik, true, 1, false,
+            new LineupRecord { Description = "一缸", Model = "CDQ1", Brand = "SMC" }, null);
+        LineupPneumaticOps.AddCylinderBundle(proj, ik, true, 1, false,
+            new LineupRecord { Description = "二缸", Model = "CDQ2", Brand = "SMC" }, null);
+        proj.Save(Path.ChangeExtension(asm, ".lineup.xml"));
+
+        using (var form = new LineupTableForm(asm, lib)) {
+            form.Show();
+            form.Size = form.MinimumSize;
+            Application.DoEvents();
+
+            var topStepBar = (Control)typeof(LineupTableForm).GetField("topStepBar", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            var stepFlow = (Control)typeof(LineupTableForm).GetField("stepFlow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            var topRightFlow = (Control)typeof(LineupTableForm).GetField("topRightFlow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            Check(stepFlow.Right <= topRightFlow.Left && topRightFlow.Right <= topStepBar.ClientSize.Width + 1,
+                "topStepBar stepFlow and topRightFlow never overlap at MinimumSize 860px");
+
+            // 气动行内改号重号校验：不得改写记录、不压入撤销、不联动更改传感器
+            var applyField = typeof(LineupTableForm).GetMethod("ApplyPneumaticInlineField", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var cyl2 = form.CurrentProject.Records.First(r => r.Description == "二缸");
+            var cyl1 = form.CurrentProject.Records.First(r => r.Description == "一缸");
+            bool dupCaught = false;
+            try {
+                applyField.Invoke(form, new object[] { cyl2.Id, "编号", cyl1.Number, false });
+            } catch (System.Reflection.TargetInvocationException tie) {
+                dupCaught = tie.InnerException is InvalidOperationException && tie.InnerException.Message.Contains("不能重复");
+            }
+            Check(dupCaught && form.CurrentProject.Records.First(r => r.Id == cyl2.Id).Number == "OP10-Y1C02",
+                "ApplyPneumaticInlineField rejects duplicate Number before mutating project");
+
+            // CurrentId 在总表搜不到任何行时必须返回 null，不能泄露旧 pneumaticSelectedId
+            form.SetViewMode(3);
+            Application.DoEvents();
+            var searchBox = (TextBox)typeof(LineupTableForm).GetField("search", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            searchBox.Text = "__NO_MATCH_9999__";
+            var applySearch = typeof(LineupTableForm).GetMethod("ApplySearchFilterNow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            applySearch.Invoke(form, null);
+            var curIdMethod = typeof(LineupTableForm).GetMethod("CurrentId", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Check(curIdMethod.Invoke(form, null) == null, "CurrentId returns null in table mode when grid has 0 visible rows");
+
+            searchBox.Text = "";
+            applySearch.Invoke(form, null);
+            form.SetCategory("气缸");
+            Application.DoEvents();
+
+            // 寻找第0行「编号」列与其右侧紧邻的「上级」+「原位」可视列，跨只读「上级」粘贴
+            var visCols = form.Grid.Columns.Cast<DataGridViewColumn>().Where(c => c.Visible).OrderBy(c => c.DisplayIndex).ToList();
+            int idxParent = visCols.FindIndex(c => c.Name == "上级");
+            if (idxParent > 1 && idxParent + 1 < visCols.Count) {
+                var prevCol = visCols[idxParent - 1];
+                var nextCol = visCols[idxParent + 1];
+                if (!prevCol.ReadOnly && !nextCol.ReadOnly && prevCol.Index >= 1 && prevCol.Index <= 11 && nextCol.Index >= 1 && nextCol.Index <= 11) {
+                    string origNum = Convert.ToString(form.Grid.Rows[0].Cells[prevCol.Index].Value);
+                    form.Grid.ClearSelection();
+                    form.Grid.CurrentCell = form.Grid.Rows[0].Cells[prevCol.Index];
+                    form.PasteCells(origNum + "\tIGNORE_READONLY\t粘贴跨越上级值");
+                    Check(Convert.ToString(form.Grid.Rows[0].Cells[nextCol.Index].Value) == "粘贴跨越上级值",
+                        "PasteCells across read-only 上级 column skips read-only cell and updates next business column");
+                }
+                form.Grid.CurrentCell = form.Grid.Rows[0].Cells[visCols[idxParent].Index];
+                Reject(() => form.PasteCells("只读目标测试"), "PasteCells directly into single read-only column is rejected");
+            }
+            form.Close();
+        }
+
+        // 4. ModelLibrary PersistDraft 保留提示状态 + 窄屏工具栏不裁切导出按钮
+        var cat = LineupModelCatalog.LoadSeed(null);
+        string pickLib = Path.Combine(tmpDir, "pick-lib.xml");
+        cat.Save(pickLib);
+        using (var libPick = new LineupModelLibraryForm(cat, pickLib, true, "气缸", 0, "OP10-Y1C01", c => c.Save(pickLib), null, () => LineupModelCatalog.LoadSeed(null))) {
+            libPick.Show();
+            libPick.Size = libPick.MinimumSize;
+            Application.DoEvents();
+            var btnExport = (Button)typeof(LineupModelLibraryForm).GetField("btnExport", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(libPick);
+            Check(btnExport.Right <= btnExport.Parent.ClientSize.Width + 1,
+                "ModelLibrary toolbar Export button wraps instead of clipping at MinimumSize 740px");
+
+            var persist = typeof(LineupModelLibraryForm).GetMethod("PersistDraft", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var draft = cat.Clone();
+            persist.Invoke(libPick, new object[] { draft, "已新增型号：TEST-X1", "" });
+            var footerStatus = (Label)typeof(LineupModelLibraryForm).GetField("footerStatus", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(libPick);
+            Check(footerStatus.Text.Contains("TEST-X1"), "PersistDraft preserves status message in pick mode");
+            libPick.Close();
         }
     }
 }
