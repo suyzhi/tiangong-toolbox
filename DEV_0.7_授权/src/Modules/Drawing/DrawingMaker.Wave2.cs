@@ -278,12 +278,7 @@ namespace TianGongCadSuite {
             foreach (var rg in DrawingPlan.Holes(mainEdges, maxD)) {
                 allMainGroups.AddRange(DrawingPlan.SplitHoleGroupByKey(rg, c => HoleGroupKey(c, rg.DiameterMm, map, threads, axisHoles)));
             }
-            bool hasCompanionMounting = allMainGroups.Any(hg => {
-                ModelHole cmh; map.TryGetValue(hg.Leader, out cmh);
-                if (cmh != null && (cmh.CbRadius > 0 || cmh.CsRadius > 0 || (cmh.Spec != null && cmh.Spec.Kind == HoleKind.Tapped))) return true;
-                if (DrawingPlan.ThreadFromEdges(hg.Leader, threads).Length > 0) return true;
-                return hg.DiameterMm >= 3.2 && hg.DiameterMm <= 14.0 && !DrawingTolerance.IsPinHole(hg.DiameterMm, true, false, false);
-            });
+            bool hasCompanionMounting = HasCompanionMountingHoles(allMainGroups, map, threads);
 
             foreach (var g in allMainGroups) {
                 var nonPcd = g.Circles.Where(c => pcdCircles == null || !pcdCircles.Contains(c)).ToList();

@@ -180,6 +180,18 @@ static class FormatConvertTests {
         CommandLineQuoting();
         DynamicQueueAndFilter();
         MultiStationOutputModes();
+        SubfolderValidationRules();
+    }
+
+    static void SubfolderValidationRules(){
+        Assert(ConvertOptions.IsValidSubfolderName("天工格式输出"),"default Chinese output subfolder is valid");
+        Assert(ConvertOptions.IsValidSubfolderName("导出结果_V2"),"mixed Chinese/ASCII subfolder is valid");
+        Assert(!ConvertOptions.IsValidSubfolderName(""),"empty subfolder rejected");
+        Assert(!ConvertOptions.IsValidSubfolderName("."),"dot subfolder rejected");
+        Assert(!ConvertOptions.IsValidSubfolderName(".."),"parent traversal subfolder rejected");
+        Assert(!ConvertOptions.IsValidSubfolderName("bad/sub"),"forward slash subfolder rejected");
+        Assert(!ConvertOptions.IsValidSubfolderName("bad\\sub"),"backslash subfolder rejected");
+        Assert(!ConvertOptions.IsValidSubfolderName("bad:sub"),"colon subfolder rejected");
     }
 
     // 0.13.10 多站位输出模式测试：原地输出（方案 B 默认）、各自建子文件夹、统一总目录多站位自动分目录与同名消歧、

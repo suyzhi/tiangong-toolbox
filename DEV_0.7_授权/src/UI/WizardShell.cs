@@ -144,8 +144,8 @@ namespace TianGongCadSuite {
 
     // 底部操作栏：左边次要按钮 → 中间一行状态字（吃掉剩余宽度）→ 右边按钮，主按钮放最右。
     public sealed class ActionBar : Panel {
-        public readonly List<Control> Left = new List<Control>();
-        public readonly List<Control> Right = new List<Control>();   // 从左到右的顺序，最后一个贴右边
+        public new readonly List<Control> Left = new List<Control>();
+        public new readonly List<Control> Right = new List<Control>();   // 从左到右的顺序，最后一个贴右边
         Label status = new Label();
         // 状态字：窗口可以把自己原有的状态 Label 换进来（老代码到处 status.Text = …，不用改）
         public Label Status {
@@ -176,23 +176,44 @@ namespace TianGongCadSuite {
         public void AddRight(Control c){ Right.Add(c); Controls.Add(c); PerformLayout(); }
         protected override void OnLayout(LayoutEventArgs e){
             base.OnLayout(e);
-            int x = Padding.Left;
+            bool checkVis = IsHandleCreated && (TopLevelControl == null || TopLevelControl.Visible);
+            var leftVis = new List<Control>();
+            int leftW = 0;
             foreach (var c in Left) {
-                if (!c.Visible && IsHandleCreated) continue;
+                if (checkVis && !c.Visible) continue;
+                leftVis.Add(c);
+                leftW += c.Width;
+            }
+            var rightVis = new List<Control>();
+            int rightW = 0;
+            foreach (var c in Right) {
+                if (checkVis && !c.Visible) continue;
+                rightVis.Add(c);
+                rightW += c.Width;
+            }
+            int avail = Math.Max(0, Width - Padding.Horizontal);
+            int gaps = Math.Max(0, leftVis.Count - 1) + Math.Max(0, rightVis.Count - 1) + (leftVis.Count > 0 && rightVis.Count > 0 ? 1 : 0);
+            int gap = Gap;
+            if (gaps > 0 && leftW + rightW + gaps * gap > avail)
+                gap = Math.Max(Ui.S(2), (avail - leftW - rightW) / gaps);
+
+            int x = Padding.Left;
+            foreach (var c in leftVis) {
                 var pt = new Point(x, (Height - c.Height) / 2);
                 if (c.Location != pt) c.Location = pt;
-                x += c.Width + Gap;
+                x += c.Width + gap;
             }
             int rx = Width - Padding.Right;
-            for (int i = Right.Count - 1; i >= 0; i--) {
-                var c = Right[i];
-                if (!c.Visible && IsHandleCreated) continue;
+            for (int i = rightVis.Count - 1; i >= 0; i--) {
+                var c = rightVis[i];
                 rx -= c.Width;
                 var pt = new Point(rx, (Height - c.Height) / 2);
                 if (c.Location != pt) c.Location = pt;
-                rx -= Gap;
+                rx -= gap;
             }
-            var sr = new Rectangle(x + Ui.S(4), Ui.S(6), Math.Max(0, rx - x - Ui.S(8)), Height - Ui.S(12));
+            int sw = Math.Max(0, rx - x - Ui.S(8));
+            int sh = sw < Ui.S(52) ? Math.Min(Height - Ui.S(12), Ui.S(22)) : (Height - Ui.S(12));
+            var sr = new Rectangle(x + Ui.S(4), (Height - sh) / 2, sw, sh);
             if (status.Bounds != sr) status.Bounds = sr;
         }
         protected override void OnPaint(PaintEventArgs e){
@@ -421,7 +442,8 @@ namespace TianGongCadSuite {
                 int y0 = Ui.S(18);
                 int y = y0;
                 if (railTop != null) y += railTop.Height + Ui.S(12);
-                int railNeed = Rail.Visible ? Rail.PreferredHeight : 0;
+                bool showRail = StepCaption && Rail.Items.Count > 0 && (TopLevelControl == null || !TopLevelControl.Visible || Rail.Visible);
+                int railNeed = showRail ? Rail.PreferredHeight : 0;
                 int bottomPad = Ui.S(14), bottomGap = Ui.S(10);
                 int bottomH = railBottom != null ? railBottom.Height : 0;
                 int minTotalH = y + railNeed + (railBottom != null ? bottomGap + bottomH : 0) + bottomPad;
@@ -438,10 +460,10 @@ namespace TianGongCadSuite {
                 if (railTop != null) { railTop.SetBounds(pad, cy + scrollY, w, railTop.Height); cy += railTop.Height + Ui.S(12); }
                 if (railBottom != null) {
                     int bottomY = Math.Max(cy + railNeed + bottomGap, fullH - bottomPad - bottomH);
-                    if (Rail.Visible) Rail.SetBounds(pad, cy + scrollY, w, Math.Max(railNeed, bottomY - bottomGap - cy));
+                    if (showRail) Rail.SetBounds(pad, cy + scrollY, w, Math.Max(railNeed, bottomY - bottomGap - cy));
                     railBottom.SetBounds(pad, bottomY + scrollY, w, bottomH);
                 } else {
-                    if (Rail.Visible) Rail.SetBounds(pad, cy + scrollY, w, Math.Max(railNeed, fullH - bottomPad - cy));
+                    if (showRail) Rail.SetBounds(pad, cy + scrollY, w, Math.Max(railNeed, fullH - bottomPad - cy));
                 }
                 if (needVScroll) {
                     if (!railPanel.AutoScroll) railPanel.AutoScroll = true;
@@ -475,9 +497,11 @@ namespace TianGongCadSuite {
             bool cap = stepLabel.Text.Length > 0;
             int rx = w - Ui.S(20);
             int lpad = Ui.S(28);
+            bool topShown = header.IsHandleCreated && (TopLevelControl == null || TopLevelControl.Visible);
             if (current >= 0)
                 for (int i = Pages[current].HeaderControls.Count - 1; i >= 0; i--) {
                     var c = Pages[current].HeaderControls[i];
+                    if (topShown && !c.Visible) continue;
                     rx -= c.Width; c.Location = new Point(rx, Math.Max(Ui.S(8), h - c.Height - Ui.S(4))); rx -= Ui.S(4);
                 }
             stepLabel.SetBounds(lpad, Ui.S(16), Math.Max(0, w - lpad * 2), cap ? Ui.S(22) : 0);

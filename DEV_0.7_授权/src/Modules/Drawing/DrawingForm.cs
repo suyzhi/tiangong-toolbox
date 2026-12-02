@@ -38,6 +38,7 @@ namespace TianGongCadSuite {
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 15000, InitialDelay = 300 };
         readonly Timer searchDebounce = new Timer { Interval = 140 };
         readonly CadKeyShield keyShield;
+        readonly VerticalStack body = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(18, 12, 18, 8), Gap = Ui.S(8), AutoScroll = false };
 
         readonly List<DrawingJob> jobs = new List<DrawingJob>();
         readonly List<Control> busyLockControls = new List<Control>();
@@ -53,14 +54,13 @@ namespace TianGongCadSuite {
             app = application;
             preview.App = application;
             Ui.Shell(this, Product.Title(Title), 1240, 680, 860, 480);
+            run.MinimumSize = new Size(Ui.S(116), 0);
             FormBorderStyle = FormBorderStyle.Sizable;
             AllowDrop = true;
             DragEnter += OnFormDragEnter;
             DragDrop += OnFormDragDrop;
             keyShield = new CadKeyShield(this, () => busy, ResolveShortcut);
             WindowStateStore.Bind(this, "drawing");
-
-            var body = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(18, 12, 18, 8), Gap = Ui.S(8), AutoScroll = false };
 
             // ---- 顶部标题与来源按钮行 ----
             var topBar = new Panel { Height = Ui.S(34), BackColor = Ui.Bg };
@@ -220,6 +220,7 @@ namespace TianGongCadSuite {
             close.Click += (s, e) => Close();
             actions.AddRight(close); actions.AddRight(run);
             actions.Status = status;
+            status.TextChanged += (s, e) => tips.SetToolTip(status, status.Text);
             status.ForeColor = Ui.Muted;
 
             Controls.Add(body); Controls.Add(actions);
@@ -246,6 +247,7 @@ namespace TianGongCadSuite {
             list.Columns.Add("需要人工确认", 320);
             Ui.FitListView(list);
             list.DoubleClick += (s, e) => OpenSelectedDrawing();
+            list.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter && !busy) { OpenSelectedDrawing(); e.Handled = true; } };
             list.ItemChecked += OnListItemChecked;
             list.SelectedIndexChanged += (s, e) => ShowSelectedPreview();
             list.MouseUp += OnListMouseUp;
@@ -279,6 +281,7 @@ namespace TianGongCadSuite {
                 : ("当前使用默认工程图模板：" + DrawingTemplates.DefaultFileName + "\r\n点击可替换为任意自定义 .dft 模板（与出图清单工作台同步）。");
             tips.SetToolTip(btnTemplate, fullTip);
             tips.SetToolTip(hint, fullTip);
+            body.PerformLayout();
         }
 
         void PickCustomTemplate() {
@@ -795,7 +798,14 @@ namespace TianGongCadSuite {
         }
 
         void ShowSelectedPreview() {
-            if (rebuilding || busy || list.SelectedItems.Count == 0) return;
+            if (rebuilding || busy) return;
+            if (list.SelectedItems.Count == 0) {
+                if (lastPreviewPath.Length > 0) {
+                    lastPreviewPath = "";
+                    preview.ShowFile("");
+                }
+                return;
+            }
             var j = list.SelectedItems[0].Tag as DrawingJob;
             if (j == null) return;
             string p = j.File ?? "";
@@ -846,6 +856,7 @@ namespace TianGongCadSuite {
                 var drop = new HashSet<DrawingJob>(selItems.Select(x => x.Tag as DrawingJob).Where(x => x != null));
                 jobs.RemoveAll(drop.Contains);
                 RebuildList();
+                ShowSelectedPreview();
             });
 
             menu.Show(Cursor.Position);
@@ -1072,7 +1083,7 @@ namespace TianGongCadSuite {
         void EditToleranceRules() {
             if (busy) return;
             using (var dlg = new Form()) {
-                Ui.Shell(dlg, "智能公差与出图规则", 420, 340, 380, 300);
+                Ui.Shell(dlg, "智能公差与出图规则", 480, 360, 440, 320);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
                 dlg.MinimizeBox = false;
@@ -1080,13 +1091,13 @@ namespace TianGongCadSuite {
 
                 var stack = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(18, 14, 18, 10), Gap = Ui.S(8), AutoScroll = false };
                 var note = new Label {
-                    AutoSize = false, Height = Ui.S(34), Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Bg,
+                    AutoSize = false, MinimumSize = new Size(0, Ui.S(34)), Tag = "autoheight", Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Bg,
                     Text = "仅基于单零件自身几何与孔特征自动补充公差及第 2 页详图/盲孔视图，取消勾选即跳过对应规则："
                 };
                 stack.Add(note);
 
                 Func<string, bool, CheckBox> mk = (txt, on) => new CheckBox {
-                    Text = txt, Checked = on, AutoSize = false, Height = Ui.S(24), Font = Ui.F9, ForeColor = Ui.Text, BackColor = Ui.Bg
+                    Text = txt, Checked = on, AutoSize = false, Height = Ui.S(26), Font = Ui.F9, ForeColor = Ui.Text, BackColor = Ui.Bg
                 };
                 var cPin = mk("定位销孔自动加 H7 + 位置度 Ø0.03（含成对 Ø10 销孔）", tolPinHoles);
                 var cBear = mk("轴承座孔 H7 / 轴承轴颈 k6 / 定位销外径 g6", tolBearings);

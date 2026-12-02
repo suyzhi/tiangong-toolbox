@@ -316,8 +316,11 @@ namespace TianGongCadSuite {
             g.FillEllipse(Ui.CachedBrush(HaloColor), Ui.S(14), cy - hs / 2, hs, hs);
             g.FillEllipse(Ui.CachedBrush(Ui.Accent), Ui.S(18), cy - ds / 2, ds, ds);
             g.SmoothingMode = SmoothingMode.Default;
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(Ui.S(40), r.Y, Width - Ui.S(50), r.Height), Ui.Muted,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            var textRect = new Rectangle(Ui.S(40), r.Y + Ui.S(2), Math.Max(10, Width - Ui.S(50)), Math.Max(10, r.Height - Ui.S(4)));
+            var single = TextRenderer.MeasureText(g, Text ?? "", Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix);
+            var flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            if (single.Width > textRect.Width) flags |= TextFormatFlags.WordBreak;
+            TextRenderer.DrawText(g, Text, Font, textRect, Ui.Muted, flags);
         }
     }
 

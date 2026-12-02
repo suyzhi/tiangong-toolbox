@@ -28,9 +28,10 @@ namespace TianGongCadSuite {
         public UpdateForm(UpdateManifest manifest) : this(manifest, null) { }
         public UpdateForm(UpdateManifest manifest, string stagedPkg){
             m = manifest;
-            Ui.Shell(this, "发现新版本", 660, 510, 600, 440);
+            Ui.Shell(this, "发现新版本", 680, 510, 640, 450);
             FormBorderStyle = FormBorderStyle.FixedToolWindow;
             Text = "天工工具箱 更新";
+            download.MinimumSize = new Size(Ui.S(96), 0);
 
             var body = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(24, 20, 24, 8), Gap = Ui.S(6), AutoScroll = false };
             body.Add(new Label { Text = "发现新版本 " + m.Version, AutoSize = false, Height = Ui.S(40), Font = Ui.Title, ForeColor = Ui.Text, BackColor = Ui.Bg });
@@ -164,11 +165,10 @@ namespace TianGongCadSuite {
             busy = false;
             if (downloaded != null && error == null) {
                 pkg = downloaded;
-                if (pendingForceUpdate) {
-                    pendingForceUpdate = false;
-                    if (!noScheduleForTest && RunForceSchedule()) return;
-                }
+                bool wantForce = pendingForceUpdate;
+                pendingForceUpdate = false;
                 ShowReady(false);
+                if (wantForce && !noScheduleForTest) RunForceSchedule();
                 return;
             }
             pendingForceUpdate = false;

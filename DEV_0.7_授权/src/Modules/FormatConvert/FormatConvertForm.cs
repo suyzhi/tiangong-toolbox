@@ -36,7 +36,7 @@ namespace TianGongCadSuite {
         readonly CheckBox autoWorkers=new CheckBox();
         readonly NumericUpDown workers=new NumericUpDown();
         readonly CheckBox keepPool=new CheckBox();
-        readonly FlatButton start=(FlatButton)Ui.Primary("开始转换",220,44);
+        readonly FlatButton start=(FlatButton)Ui.Primary("开始转换",168,44);
         readonly Button stop=Ui.Secondary("停止",72,38);
         readonly Button saveReport=Ui.Secondary("导出报告",96,38);
         readonly Button releasePool=Ui.Secondary("释放驻留",104,38);
@@ -45,9 +45,11 @@ namespace TianGongCadSuite {
         readonly TextBox logBox=new TextBox();
         readonly Timer timer=new Timer();
         readonly Timer poolWatch=new Timer();
+        readonly ToolTip tips=new ToolTip{ AutoPopDelay=15000,InitialDelay=350 };
         readonly Label estimate=new Label();
         readonly StringBuilder pendingLog=new StringBuilder();
         bool deferLog;
+        int lastHoverInput=-1,lastHoverPreview=-1;
 
         readonly List<ConvertItem> items=new List<ConvertItem>();
         // 用户加进来的文件 / 文件夹（列表扫描后显示的是扫到的文件，但扫描、转换永远从这里出发）。
@@ -70,14 +72,16 @@ namespace TianGongCadSuite {
         // 0.9.0「D · 侧栏向导」：① 输入（文件/文件夹 + 转哪几类）→ ② 输出设置 → ③ 转换（数字块 + 细进度条 + 日志）。
         // 「开始转换」在最后一步；转换中主按钮自己变成进度条（转换中 23 / 64）。
         readonly WizardShell shell=new WizardShell();
-        readonly FlatButton next=(FlatButton)Ui.Primary("下一步",200,44);
+        readonly FlatButton next=(FlatButton)Ui.Primary("下一步",168,44);
         readonly FlatButton back=(FlatButton)Ui.Secondary("上一步",84,38);
         readonly StatTile statDone=new StatTile("完成"),statOk=new StatTile("成功"),statFail=new StatTile("失败"),statSkip=new StatTile("已存在跳过");
         readonly EmptyHint inputEmpty=new EmptyHint("还没有输入：点右上角「添加文件…」「添加文件夹…」，或直接把文件 / 文件夹拖进窗口");
         readonly CadKeyShield keyShield;
 
         public FormatConvertForm(){
-            Ui.Shell(this,Product.Title("批量格式转换 SolidWorks / STEP"),1000,700,860,580);
+            Ui.Shell(this,Product.Title("批量格式转换 SolidWorks / STEP"),1000,700,960,580);
+            start.MinimumSize=new Size(Ui.S(148),0);
+            next.MinimumSize=new Size(Ui.S(120),0);
             FormBorderStyle=FormBorderStyle.Sizable;
             StartPosition=FormStartPosition.CenterScreen;
             ShowInTaskbar=true;
@@ -95,13 +99,19 @@ namespace TianGongCadSuite {
             var addFiles=Ui.Small("添加文件…");addFiles.Click+=delegate{ AddFiles();RefreshRail(); };
             var addFolder=Ui.Small("添加文件夹…");addFolder.Click+=delegate{ AddFolder();RefreshRail(); };
             var remove=Ui.Small("移除选中");((FlatButton)remove).SetFore(Ui.Text2);remove.Click+=delegate{ RemoveSelected();RefreshRail(); };
-            var clear=Ui.Small("清空");((FlatButton)clear).SetFore(Ui.Text2);clear.Click+=delegate{ if(timer.Enabled)return;sources.Clear();items.Clear();lastRunOutputDirs.Clear();scanned=false;AutoOutput();RefreshList();RefreshRail(); };
+            var clear=Ui.Small("清空");((FlatButton)clear).SetFore(Ui.Text2);clear.Click+=delegate{ if(timer.Enabled)return;sources.Clear();items.Clear();lastRunOutputDirs.Clear();scanned=false;AutoOutput();RefreshList();UpdateEstimate();RefreshRail(); };
             shell.AddHeader(pIn,addFiles);shell.AddHeader(pIn,addFolder);shell.AddHeader(pIn,remove);shell.AddHeader(pIn,clear);
             var inStack=new VerticalStack{ Dock=DockStyle.Fill,Padding=new Padding(0),Gap=Ui.S(10),AutoScroll=false };
             pIn.Body.Controls.Add(inStack);
             var frame=Ui.Card("",0,"");frame.Padding=Ui.SPad(6,8,6,8);
-            inputs.Dock=DockStyle.Fill;inputs.SelectionMode=SelectionMode.MultiExtended;inputs.BorderStyle=BorderStyle.None;inputs.IntegralHeight=false;inputs.Font=Ui.F9;inputs.ItemHeight=Ui.S(26);
+            inputs.Dock=DockStyle.Fill;inputs.SelectionMode=SelectionMode.MultiExtended;inputs.BorderStyle=BorderStyle.None;inputs.IntegralHeight=false;inputs.HorizontalScrollbar=true;inputs.Font=Ui.F9;inputs.ItemHeight=Ui.S(26);
             Ui.EnableDoubleBuffer(inputs);
+            inputs.MouseMove+=delegate(object sender,MouseEventArgs e){
+                int idx=inputs.IndexFromPoint(e.Location);
+                if(idx==lastHoverInput)return;
+                lastHoverInput=idx;
+                tips.SetToolTip(inputs,idx>=0&&idx<inputs.Items.Count?Convert.ToString(inputs.Items[idx]):"");
+            };
             inputEmpty.Dock=DockStyle.Top;
             frame.Controls.Add(inputs);frame.Controls.Add(inputEmpty);inputEmpty.BringToFront();
             var kinds=new FlowLayoutPanel{ Height=Ui.S(92),BackColor=Ui.Bg,FlowDirection=FlowDirection.LeftToRight,WrapContents=true,Padding=new Padding(0) };
@@ -151,12 +161,17 @@ namespace TianGongCadSuite {
             subRow=new Panel{ Height=Ui.S(36),BackColor=Ui.Bg };
             var subLabel=new Label{ Text="子文件夹",AutoSize=false,Font=Ui.F9B,ForeColor=Ui.Text2,BackColor=Ui.Bg,TextAlign=ContentAlignment.MiddleLeft,Bounds=new Rectangle(0,Ui.S(3),labelW,Ui.S(30)) };
             subfolderBox.BorderStyle=BorderStyle.FixedSingle;subfolderBox.Font=Ui.F9;subfolderBox.Text=ConvertOptions.DefaultOutputSubfolder;
-            var subHint=new Label{ Text="建在每个输入文件夹内（源目录 0 残留）",AutoSize=true,Font=Ui.F8,ForeColor=Ui.Muted,BackColor=Ui.Bg };
+            var subHint=new Label{ Text="建在每个输入文件夹内（源目录 0 残留）",AutoSize=false,AutoEllipsis=true,Height=Ui.S(24),TextAlign=ContentAlignment.MiddleLeft,Font=Ui.F8,ForeColor=Ui.Muted,BackColor=Ui.Bg };
+            tips.SetToolTip(subHint,subHint.Text);
             subRow.Controls.AddRange(new Control[]{ subLabel,subfolderBox,subHint });
             subRow.Resize+=delegate{
-                int boxW=Math.Min(Ui.S(220),Math.Max(Ui.S(100),subRow.Width-labelW-Ui.S(12)));
+                int avail=Math.Max(0,subRow.ClientSize.Width-labelW);
+                int hintNeed=TextRenderer.MeasureText(subHint.Text,subHint.Font,new Size(int.MaxValue,int.MaxValue),TextFormatFlags.NoPrefix).Width+Ui.S(4);
+                int gap=Ui.S(10),minBox=Ui.S(120);
+                int boxW=Math.Min(Ui.S(200),Math.Max(minBox,avail-hintNeed-gap));
                 subfolderBox.SetBounds(labelW,Ui.S(3),boxW,Ui.S(30));
-                subHint.Location=new Point(subfolderBox.Right+Ui.S(10),Math.Max(0,(subRow.Height-subHint.Height)/2));
+                int hintX=subfolderBox.Right+gap;
+                subHint.SetBounds(hintX,Ui.S(6),Math.Max(0,subRow.ClientSize.Width-hintX),Ui.S(24));
             };
             subfolderBox.TextChanged+=delegate{
                 if(initializingMode)return;
@@ -186,9 +201,15 @@ namespace TianGongCadSuite {
             var previewCard=Ui.Card("输出位置预览（双击打开目录）",0,"");
             previewCard.Padding=Ui.SPad(10,36,8,8);
             previewCard.MinimumSize=new Size(0,Ui.S(86));
-            outputPreview.Dock=DockStyle.Fill;outputPreview.BorderStyle=BorderStyle.None;outputPreview.IntegralHeight=false;
+            outputPreview.Dock=DockStyle.Fill;outputPreview.BorderStyle=BorderStyle.None;outputPreview.IntegralHeight=false;outputPreview.HorizontalScrollbar=true;
             outputPreview.Font=Ui.F8;outputPreview.ForeColor=Ui.Text2;outputPreview.BackColor=Color.White;outputPreview.ItemHeight=Ui.S(22);
             Ui.EnableDoubleBuffer(outputPreview);
+            outputPreview.MouseMove+=delegate(object sender,MouseEventArgs e){
+                int idx=outputPreview.IndexFromPoint(e.Location);
+                if(idx==lastHoverPreview)return;
+                lastHoverPreview=idx;
+                tips.SetToolTip(outputPreview,idx>=0&&idx<outputPreview.Items.Count?Convert.ToString(outputPreview.Items[idx]):"");
+            };
             outputPreview.DoubleClick+=delegate{ OpenPreviewSelection(); };
             previewCard.Controls.Add(outputPreview);
 
@@ -226,6 +247,7 @@ namespace TianGongCadSuite {
             shell.Footer.AddLeft(back);shell.Footer.AddLeft(stop);shell.Footer.AddLeft(saveReport);shell.Footer.AddLeft(releasePool);
             shell.Footer.AddRight(start);shell.Footer.AddRight(next);
             shell.Footer.Status=status;status.ForeColor=Ui.Muted;
+            status.TextChanged+=delegate{ tips.SetToolTip(status,status.Text); };
             status.Text="就绪。";
             shell.PageChanged+=delegate{ UpdatePrimary(); };
 
@@ -352,8 +374,12 @@ namespace TianGongCadSuite {
                 shell.Rail.Set(1,dirs.Count>1?("各自源文件夹 · "+dirs.Count+" 处"):"各自源文件夹（原地）",true,false);
             }else if(options.OutputMode==ConvertOutputMode.PerInputSubfolder){
                 bool ok=options.HasOutputTarget();
-                shell.Rail.Set(1,ok?("各自子文件夹 · "+options.EffectiveSubfolder()):"请填合法子文件夹名",ok,false);
+                string rawSub=subfolderBox.Text.Trim();
+                bool badSub=rawSub.Length>0&&!ConvertOptions.IsValidSubfolderName(rawSub);
+                shell.Rail.Set(1,ok?("各自子文件夹 · "+options.EffectiveSubfolder()):"请填合法子文件夹名",ok,badSub);
+                tips.SetToolTip(subfolderBox,badSub?"子文件夹名不能包含 \\ / : * ? \" < > |":"");
             }else{
+                tips.SetToolTip(subfolderBox,"");
                 string o=output.Text.Trim();
                 string prefix=mirror.Checked?(dirs.Count>1?"按站位分目录 · ":"镜像目录 · "):"";
                 shell.Rail.Set(1,o.Length==0?"选输出目录":(prefix+ConvertPlanner.FolderDisplayName(o)),o.Length>0,false);
@@ -462,6 +488,8 @@ namespace TianGongCadSuite {
                 lastRunOutputDirs.Clear();
                 AutoOutput();
             }
+            UpdateEstimate();
+            RefreshRail();
         }
         void BrowseOutput(){
             string dir=FolderPicker.Pick(this,"选择转换结果的输出目录",output.Text,"convert.output");
@@ -562,6 +590,7 @@ namespace TianGongCadSuite {
                     ?"独立子目录输出：各站位分别写入各自「"+previewOpts.EffectiveSubfolder()+"」并保持源目录 0 残留"
                     :"统一目录输出：源目录 0 残留自动清理，多站位勾选镜像时自动按站位分目录");
             estimate.Text=mode+"\r\n"+outNote+"；"+poolNote+"。\r\n输出格式：装配 .asm、零件 .par、钣金 .psm、工程图 .dft；由天工CAD自带转换器完成。";
+            if(outStack!=null&&estimate.Width>Ui.S(40))outStack.PerformLayout();
         }
         static ulong AvailableMemoryMb(){
             try{
@@ -754,7 +783,10 @@ namespace TianGongCadSuite {
             int alive=warmPool.AliveCount;
             releasePool.Visible=alive>0&&!timer.Enabled;
             releasePool.Enabled=alive>0&&!timer.Enabled;
-            if(alive>0)releasePool.Text="释放驻留 ("+alive+")";
+            if(alive>0){
+                releasePool.Text="释放驻留 ("+alive+")";
+                Ui.FitButton(releasePool);
+            }
             shell.Footer.PerformLayout();
         }
         void Poll(){
@@ -951,6 +983,7 @@ namespace TianGongCadSuite {
             timer.Dispose();
             poolWatch.Stop();
             poolWatch.Dispose();
+            tips.Dispose();
             processes.Clear();
             warmPool.Dispose();
             base.OnFormClosed(e);

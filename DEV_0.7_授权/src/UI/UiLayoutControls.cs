@@ -305,15 +305,20 @@ namespace TianGongCadSuite {
             Ui.FillRound(g, r, rad, Fill ? Ui.Rail : Ui.CardBg);
             if (!Fill) Ui.DrawRound(g, r, rad, Ui.Line, 1);
             if (Title.Length > 0) {
-                int tx = Ui.S(14), ty = Ui.S(10);
-                TextRenderer.DrawText(g, Title, Ui.F9B, new Point(tx, ty), Ui.Text);
+                int tx = Ui.S(14);
+                int maxHeader = Math.Max(0, HeaderLeft - tx - Ui.S(4));
+                var sz = TextRenderer.MeasureText(g, Title, Ui.F9B, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix);
+                int titleW = Hint.Length > 0 ? Math.Min(sz.Width, maxHeader) : maxHeader;
+                var tr = new Rectangle(tx, Ui.S(9), titleW, Ui.S(24));
+                TextRenderer.DrawText(g, Title, Ui.F9B, tr, Ui.Text,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 if (Hint.Length > 0) {
                     // 说明文字只能画到标题行按钮的左边，放不下就省略号 —— 不能糊到按钮底下
-                    var sz = TextRenderer.MeasureText(g, Title, Ui.F9B);
-                    int hx = tx + sz.Width + Ui.S(6);
+                    int hx = tx + titleW + Ui.S(6);
                     var hr = new Rectangle(hx, Ui.S(9), Math.Max(0, HeaderLeft - hx - Ui.S(4)), Ui.S(24));
-                    TextRenderer.DrawText(g, Hint, Ui.F8, hr, Ui.Muted,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    if (hr.Width > 0)
+                        TextRenderer.DrawText(g, Hint, Ui.F8, hr, Ui.Muted,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 }
             }
         }

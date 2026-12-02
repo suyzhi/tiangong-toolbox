@@ -49,6 +49,7 @@ namespace PanelTests {
                     check("乱码应答不认", AutoUpdate.Parse("<html>", out error) == null);
 
                     if (shotDir != null) Shots(m, shotDir, check);
+                    UiLayoutChecks(m, check);
                 } finally { LicenseTestHooks.ServerKeyOverride = null; }
             }
         }
@@ -102,6 +103,39 @@ namespace PanelTests {
             Console.WriteLine("SHOT " + path);
         }
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+        static void UiLayoutChecks(UpdateManifest m, Action<string, bool> check){
+            // 1. UpdateForm 最小尺寸与按钮无重叠/无截断
+            using (var f = new UpdateForm(m)) {
+                f.ShowInTaskbar = false;
+                f.StartPosition = FormStartPosition.Manual;
+                f.Location = new Point(-20000, -20000);
+                f.Show();
+                f.Size = f.MinimumSize;
+                Application.DoEvents();
+                f.FinishForTest(null, "超时测试");
+                Application.DoEvents();
+                Button retry = FindButton(f, "重试");
+                Button force = FindButton(f, "强制关闭天工进程并更新");
+                Button later = FindButton(f, "关闭天工时再装") ?? FindButton(f, "稍后提醒");
+                check("UpdateForm 最小尺寸按钮不重叠", retry != null && force != null && later != null && retry.Left >= force.Right && force.Left >= later.Right);
+                f.Close();
+            }
+            // 2. WizardShell 未显示状态下 StepRail 尺寸预先算好（不因 Visible==false 被误置为 0）
+            var shell = new WizardShell();
+            shell.Size = new Size(920, 580);
+            shell.AddPage("一", "页一", "说明");
+            shell.AddPage("二", "页二", "说明");
+            shell.PerformLayout();
+            check("WizardShell Show 前 StepRail 已分配正高度", shell.Rail.Height > 0 && shell.Rail.Width > 0);
+            shell.Dispose();
+            // 3. DrawingMaker.HasCompanionMountingHoles 空 Leader 容错
+            var pinOnly = new List<HoleGroup> { new HoleGroup { DiameterMm = 6.0, Leader = null } };
+            var mntHole = new List<HoleGroup> { new HoleGroup { DiameterMm = 5.5, Leader = null } };
+            check("HasCompanionMountingHoles 对 null Leader 安全",
+                !DrawingMaker.HasCompanionMountingHoles(pinOnly, new Dictionary<DwgEdge, ModelHole>(), new List<DwgEdge>())
+                && DrawingMaker.HasCompanionMountingHoles(mntHole, new Dictionary<DwgEdge, ModelHole>(), new List<DwgEdge>()));
+        }
 
         // ---------- 「立即更新」：请天工关闭 → 装 → 重新打开（用假天工，不碰真的天工） ----------
         // --update-restart <TianGongFake.exe>

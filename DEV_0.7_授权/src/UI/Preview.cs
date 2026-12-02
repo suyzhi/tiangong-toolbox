@@ -24,9 +24,10 @@ namespace TianGongCadSuite {
         protected override void OnMouseWheel(MouseEventArgs e){base.OnMouseWheel(e);zoom=Math.Max(.2,Math.Min(8,zoom*Math.Pow(1.1,e.Delta/120.0)));Invalidate();}
         protected override void OnDoubleClick(EventArgs e){base.OnDoubleClick(e);ResetView();}
         protected override void OnPaint(PaintEventArgs e){base.OnPaint(e);var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
-            g.DrawString("位置预览",TitleFont,Brushes.DimGray,16,16);
-            g.DrawString("拖动旋转 · 滚轮缩放 · 双击复位",Font,Brushes.Gray,16,42);
-            if(Spec==null){g.DrawString(EmptyText,Font,Brushes.Gray,16,90);return;}
+            float maxW=Math.Max(40f,Width-32f);
+            g.DrawString("位置预览",TitleFont,Brushes.DimGray,new RectangleF(16,16,maxW,26));
+            g.DrawString("拖动旋转 · 滚轮缩放 · 双击复位",Font,Brushes.Gray,new RectangleF(16,42,maxW,42));
+            if(Spec==null){g.DrawString(EmptyText,Font,Brushes.Gray,new RectangleF(16,90,maxW,Math.Max(40f,Height-106)));return;}
             DrawCount++;
             // 无 LINQ 堆分配直接单遍扫包围盒，拖动旋转与滚轮缩放流畅不卡顿
             double minX=double.MaxValue,maxX=double.MinValue,minY=double.MaxValue,maxY=double.MinValue,minZ=double.MaxValue,maxZ=double.MinValue;
@@ -69,8 +70,14 @@ namespace TianGongCadSuite {
             g.FillPolygon(PanelFill,pTop);
             for(int i=0;i<4;i++){int j=(i+1)%4;g.DrawLine(BluePen,pBot[i],pBot[j]);g.DrawLine(BluePen,pTop[i],pTop[j]);g.DrawLine(BluePen,pBot[i],pTop[i]);g.DrawLine(OrangeDashPen,pMid[i],pMid[j]);}
             var picked=project(PickedPoint);if(ClientRectangle.Contains(Point.Round(picked))){g.FillEllipse(Brushes.DarkOrange,picked.X-4,picked.Y-4,8,8);g.DrawString("定位点",Font,Brushes.DarkOrange,picked.X+6,picked.Y+4);}
-            g.DrawString("灰：所选面边界   蓝：板子   橙：中面 / 定位点",Font,Brushes.DimGray,16,Height-64);
-            g.DrawString("按真实比例显示；不代表已检查与其他零件的干涉。",Font,Brushes.Gray,16,Height-40);
+            string l1="灰：所选面边界   蓝：板子   橙：中面 / 定位点";
+            string l2="按真实比例显示；不代表已检查与其他零件的干涉。";
+            float h2=(float)Math.Ceiling(g.MeasureString(l2,Font,(int)maxW).Height);
+            float h1=(float)Math.Ceiling(g.MeasureString(l1,Font,(int)maxW).Height);
+            float y2=Math.Max(80f,Height-10f-h2);
+            float y1=Math.Max(60f,y2-4f-h1);
+            g.DrawString(l1,Font,Brushes.DimGray,new RectangleF(16,y1,maxW,h1+2));
+            g.DrawString(l2,Font,Brushes.Gray,new RectangleF(16,y2,maxW,h2+2));
         }
     }
 }

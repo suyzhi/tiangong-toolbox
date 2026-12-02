@@ -316,12 +316,7 @@ namespace TianGongCadSuite {
                 if (hgs.Count > 12) { o.Notes.Add("孔的规格太多（" + hgs.Count + " 种），只标了 12 种，请人工补"); hgs = hgs.Take(12).ToList(); }
                 bool extra = kv.Key == DwgViewRole.Left || kv.Key == DwgViewRole.Back;
                 var drawnPcds = new HashSet<PcdPattern>();
-                bool hasCompanionMounting = hgs.Any(hg => {
-                    ModelHole cmh; map.TryGetValue(hg.Leader, out cmh);
-                    if (cmh != null && (cmh.CbRadius > 0 || cmh.CsRadius > 0 || (cmh.Spec != null && cmh.Spec.Kind == HoleKind.Tapped))) return true;
-                    if (DrawingPlan.ThreadFromEdges(hg.Leader, threads).Length > 0) return true;
-                    return hg.DiameterMm >= 3.2 && hg.DiameterMm <= 14.0 && !DrawingTolerance.IsPinHole(hg.DiameterMm, true, false, false);
-                });
+                bool hasCompanionMounting = HasCompanionMountingHoles(hgs, map, threads);
                 foreach (var g in hgs) {
                     if (kv.Key == DwgViewRole.Main && holeTableCircles.Count > 0 && g.Circles.All(holeTableCircles.Contains)) continue;
                     var picked = DrawingPlan.PickSeparatedLeader(g.Circles, box, preferRight, usedLeaderY, toAnchorSheet, 0.008);
@@ -1041,6 +1036,19 @@ namespace TianGongCadSuite {
                 if (lockSheetStyle) DwgWriter.ApplySheetStyle(dft, sheet, restoreStyle);
                 else if (!string.IsNullOrEmpty(restoreStyle)) DwgWriter.SetActiveStyle(dft, restoreStyle);
             }
+        }
+
+        internal static bool HasCompanionMountingHoles(IEnumerable<HoleGroup> groups, Dictionary<DwgEdge, ModelHole> map, List<DwgEdge> threads) {
+            if (groups == null) return false;
+            foreach (var hg in groups) {
+                if (hg == null) continue;
+                ModelHole cmh = null;
+                if (map != null && hg.Leader != null) map.TryGetValue(hg.Leader, out cmh);
+                if (cmh != null && (cmh.CbRadius > 0 || cmh.CsRadius > 0 || (cmh.Spec != null && cmh.Spec.Kind == HoleKind.Tapped))) return true;
+                if (hg.Leader != null && DrawingPlan.ThreadFromEdges(hg.Leader, threads).Length > 0) return true;
+                if (hg.DiameterMm >= 3.2 && hg.DiameterMm <= 14.0 && !DrawingTolerance.IsPinHole(hg.DiameterMm, true, false, false)) return true;
+            }
+            return false;
         }
     }
 }

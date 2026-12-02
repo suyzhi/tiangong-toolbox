@@ -18,7 +18,7 @@ namespace TianGongCadSuite {
                 var fitted = Fit(saved, form);
                 form.StartPosition = FormStartPosition.Manual;
                 form.Bounds = new Rectangle(fitted.X, fitted.Y, fitted.W, fitted.H);
-                bool wantMax = saved.Maximized && form.MaximizeBox && form.FormBorderStyle == FormBorderStyle.Sizable;
+                bool wantMax = saved.Maximized && form.MaximizeBox && (form.FormBorderStyle == FormBorderStyle.Sizable || form.FormBorderStyle == FormBorderStyle.SizableToolWindow);
                 form.Load += (s, e) => {
                     try {
                         // 再校验一次位置（部分宿主下 Show(owner) 会在构造后微调），并按需恢复最大化

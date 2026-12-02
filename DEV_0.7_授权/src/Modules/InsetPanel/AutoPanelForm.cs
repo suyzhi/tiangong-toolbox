@@ -73,6 +73,7 @@ namespace TianGongCadSuite {
         readonly HashSet<string> generated = new HashSet<string>();   // 生成过的框口（按中心点）
         string outputDir = "";
         bool busy, loading, batchChecking;
+        int lastHoverOpening = -1;
 
         internal int OpeningCount { get { return specs.Count; } }
         internal string StatusText { get { return status.Text; } }
@@ -160,16 +161,15 @@ namespace TianGongCadSuite {
             };
 
             // ---- ② 板子 ----
-            var grid = new FieldGrid { LabelWidth = Ui.S(84), BackColor = Ui.Bg };
+            var grid = new FieldGrid { LabelWidth = Ui.S(84), BackColor = Ui.Bg, Tag = "autoheight" };
             grid.Add("总厚度", thickness, FieldGrid.Unit("mm"));
             grid.Add("每边间隙", gap, FieldGrid.Unit("mm"), FieldGrid.Space(8), Ui.Muted8("板边离型材槽底的距离"));
-            material.FlatStyle = FlatStyle.Flat; material.Width = Ui.S(170);
+            material.Width = Ui.S(170);
             grid.Add("材质", material, FieldGrid.Space(8), Ui.Muted8("写进零件属性，可留空"));
             tips.SetToolTip(material, "写进零件的自定义属性「材质」，并尝试套用天工材料库里同名的材料。可以直接输入别的名字。");
-            var pb = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg };
-            var pHint = new Label { Text = "改了数字停一下就会重新识别框口。", AutoSize = false, ForeColor = Ui.Muted, Font = Ui.F8, BackColor = Ui.Bg };
-            pb.Controls.Add(grid); pb.Controls.Add(pHint);
-            pb.Layout += (s, e) => { grid.SetBounds(0, 0, pb.ClientSize.Width, grid.PreferredHeight); pHint.SetBounds(0, grid.PreferredHeight + Ui.S(6), pb.ClientSize.Width, Ui.S(24)); };
+            var pb = new VerticalStack { Dock = DockStyle.Fill, Padding = new Padding(0), Gap = Ui.S(8), BackColor = Ui.Bg, AutoScroll = false };
+            var pHint = new Label { Text = "改了数字停一下就会重新识别框口。", AutoSize = false, ForeColor = Ui.Muted, Font = Ui.F8, BackColor = Ui.Bg, Height = Ui.S(24) };
+            pb.Add(grid); pb.Add(pHint);
             pP.Body.Controls.Add(pb);
 
             // ---- ③ 框口：左列表，右位置预览 ----
@@ -182,8 +182,14 @@ namespace TianGongCadSuite {
             var listFrame = Ui.Card("", 0, "");
             listFrame.Padding = Ui.SPad(8, 8, 4, 8);
             openings.Dock = DockStyle.Fill; openings.BorderStyle = BorderStyle.None; openings.IntegralHeight = false;
-            openings.CheckOnClick = true; openings.BackColor = Color.White; openings.Font = Ui.F9;
+            openings.CheckOnClick = true; openings.HorizontalScrollbar = true; openings.BackColor = Color.White; openings.Font = Ui.F9;
             Ui.EnableDoubleBuffer(openings);
+            openings.MouseMove += (s, e) => {
+                int idx = openings.IndexFromPoint(e.Location);
+                if (idx == lastHoverOpening) return;
+                lastHoverOpening = idx;
+                tips.SetToolTip(openings, idx >= 0 && idx < openings.Items.Count ? openings.Items[idx].ToString() : "");
+            };
             openings.SelectedIndexChanged += (s, e) => ShowPreview();
             // ItemCheck 触发时勾选状态还没改，所以延后刷新按钮；批量全选/全不选或忙态时屏蔽逐项 BeginInvoke 风暴与重入。
             openings.ItemCheck += (s, e) => {
@@ -221,7 +227,13 @@ namespace TianGongCadSuite {
             shell.Footer.AddRight(generate); shell.Footer.AddRight(nextButton);
             shell.Footer.Status = status;
             status.TextChanged += (s, e) => tips.SetToolTip(status, status.Text);
-            shell.PageChanged += (s, e) => UpdateGenerateButton();
+            shell.PageChanged += (s, e) => {
+                if (shell.Current == PageOpenings && debounce.Enabled && !busy) {
+                    debounce.Stop();
+                    Recompute();
+                }
+                UpdateGenerateButton();
+            };
         }
 
         public void GoPageForTest(int i){ shell.Go(i, false); }
@@ -287,6 +299,8 @@ namespace TianGongCadSuite {
 
         // ---------------- 读型材 / 识别框口 ----------------
         void Context(){
+            if (app == null || assembly == null)
+                throw new InvalidOperationException("请先在天工里打开一个可编辑的装配文档，再选中型材并点「读取当前选择」。");
             if (!ReferenceEquals(app.ActiveDocument, assembly) || assembly.ReadOnly || assembly.InPlaceActivated)
                 throw new InvalidOperationException("请保持目标装配处于活动、可编辑的顶层状态。");
         }
@@ -458,10 +472,16 @@ namespace TianGongCadSuite {
         void UpdateGenerateButton(){
             int n = openings.CheckedIndices.Count;
             generate.Text = n > 0 ? "生成 " + n + " 块板子" : "生成选中的框口";
+            generate.MinimumSize = new Size(Ui.S(160), 0);
+            Ui.FitButton(generate);
             generate.Enabled = n > 0 && !busy;
             bool showGen = busy || n > 0 || shell.Current == PageOpenings;
             generate.Visible = showGen; nextButton.Visible = !showGen;
-            if (!showGen) nextButton.Text = "下一步：" + shell.Pages[Math.Min(shell.Current + 1, shell.Pages.Count - 1)].Title;
+            if (!showGen) {
+                nextButton.Text = "下一步：" + shell.Pages[Math.Min(shell.Current + 1, shell.Pages.Count - 1)].Title;
+                nextButton.MinimumSize = new Size(Ui.S(120), 0);
+                Ui.FitButton(nextButton);
+            }
             backButton.Enabled = shell.Current > 0 && !busy;
             shell.Footer.PerformLayout();
             RefreshRail();

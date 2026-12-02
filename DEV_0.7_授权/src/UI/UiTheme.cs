@@ -406,12 +406,16 @@ namespace TianGongCadSuite {
         // 一行文字输入的小对话框（WinForms 没有现成的 InputBox；VB 的那个要多引一个程序集）。取消返回 null。
         public static string Prompt(IWin32Window owner, string title, string label, string initial){
             using (var f = new Form()) {
-                Shell(f, title, 400, 150, 320, 150);
+                Shell(f, title, 400, 156, 320, 156);
                 f.FormBorderStyle = FormBorderStyle.FixedToolWindow;
-                var l = new Label { Text = label, AutoSize = false, Bounds = new Rectangle(S(18), S(14), S(364), S(24)), ForeColor = Text2, BackColor = Color.Transparent };
-                var t = new TextBox { Text = initial ?? "", Bounds = new Rectangle(S(18), S(42), S(364), S(28)), BorderStyle = BorderStyle.FixedSingle };
-                var ok = Primary("确定", 88, 36); ok.Location = new Point(f.ClientSize.Width - S(18) - ok.Width, S(96)); ok.DialogResult = DialogResult.OK;
-                var cancel = Secondary("取消", 80, 34); cancel.Location = new Point(ok.Left - S(10) - cancel.Width, S(97)); cancel.DialogResult = DialogResult.Cancel;
+                int cw = Math.Max(S(160), f.ClientSize.Width - S(36));
+                var l = new Label { Text = label, AutoSize = false, AutoEllipsis = true, Bounds = new Rectangle(S(18), S(12), cw, S(34)), ForeColor = Text2, BackColor = Color.Transparent };
+                var t = new TextBox { Text = initial ?? "", Bounds = new Rectangle(S(18), S(50), cw, S(28)), BorderStyle = BorderStyle.FixedSingle };
+                var ok = Primary("确定", 88, 36);
+                var cancel = Secondary("取消", 80, 34);
+                int by = Math.Max(S(88), f.ClientSize.Height - S(14) - ok.Height);
+                ok.Location = new Point(f.ClientSize.Width - S(18) - ok.Width, by); ok.DialogResult = DialogResult.OK;
+                cancel.Location = new Point(ok.Left - S(10) - cancel.Width, by + (ok.Height - cancel.Height) / 2); cancel.DialogResult = DialogResult.Cancel;
                 f.Controls.Add(l); f.Controls.Add(t); f.Controls.Add(ok); f.Controls.Add(cancel);
                 f.AcceptButton = ok; f.CancelButton = cancel;
                 f.Shown += (s, e) => { t.SelectAll(); t.Focus(); };
