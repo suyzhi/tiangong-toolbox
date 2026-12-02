@@ -145,12 +145,16 @@ namespace TianGongCadSuite {
             lateral.Enabled = latMode.SelectedIndex == 1;
             specGrid.Show(threadRow, KindNow == HoleKind.Tapped && !SlotMode);
             specGrid.Show(slotRow, k != HolePatternKind.Circular);
-            depthNum.Enabled = blindRadio.Checked;
-            threadNum.Enabled = threadPartRadio.Checked;
             slotLen.Enabled = slotWidth.Enabled = slotCheck.Checked;
             kindSeg.Enabled = sizeBox.Enabled = !SlotMode;
             asPattern.Enabled = !SlotMode;
             throughRadio.Enabled = blindRadio.Enabled = !SlotMode && KindNow != HoleKind.Countersink;
+            if (!throughRadio.Enabled && blindRadio.Checked) {
+                bool was = loading; loading = true;
+                try { throughRadio.Checked = true; blindRadio.Checked = false; } finally { loading = was; }
+            }
+            depthNum.Enabled = blindRadio.Checked && blindRadio.Enabled;
+            threadNum.Enabled = threadPartRadio.Checked && KindNow == HoleKind.Tapped && !SlotMode;
             FitCards();
 
             var hs = HoleSpecNow();
@@ -300,12 +304,17 @@ namespace TianGongCadSuite {
                     float over = Ui.S(6);
                     if (Math.Abs(spec.LateralMm) > 1e-9) g.DrawLine(dash, cx - w / 2, cy, cx + w / 2, cy);   // 面的中线（虚线）
                     g.DrawLine(accent, cx - w / 2 - over, ly, cx + w / 2 + over, ly);                       // 孔心所在的线
-                    TextRenderer.DrawText(g, "起端", Ui.F8, new Point((int)(cx - w / 2), (int)(cy + h / 2 + Ui.S(2))), Ui.Muted);
+                    var startSz = TextRenderer.MeasureText(g, "起端", Ui.F8);
+                    int sx = Math.Max(area.Left + 2, Math.Min((int)(cx - w / 2), area.Right - startSz.Width - 2));
+                    int sy = Math.Max(area.Top + 2, Math.Min((int)(cy + h / 2 + Ui.S(2)), area.Bottom - startSz.Height - 2));
+                    TextRenderer.DrawText(g, "起端", Ui.F8, new Point(sx, sy), Ui.Muted);
                     // 方向边（量「离方向边」的那条）：画成粗线
                     float ey = cy - (float)(frame.EdgeLateralMm * scale);
                     using (var edgePen = new Pen(Ui.Warn, 2.4f)) g.DrawLine(edgePen, cx - w / 2, ey, cx + w / 2, ey);
                     var dirSz = TextRenderer.MeasureText(g, "方向边", Ui.F8);
-                    TextRenderer.DrawText(g, "方向边", Ui.F8, new Point((int)(cx + w / 2 - dirSz.Width), (int)(ey + (ey < cy ? Ui.S(2) : -(dirSz.Height + Ui.S(2))))), Ui.Warn);
+                    int dx = Math.Max(area.Left + 2, Math.Min((int)(cx + w / 2 - dirSz.Width), area.Right - dirSz.Width - 2));
+                    int dy = Math.Max(area.Top + 2, Math.Min((int)(ey + (ey < cy ? Ui.S(2) : -(dirSz.Height + Ui.S(2)))), area.Bottom - dirSz.Height - 2));
+                    TextRenderer.DrawText(g, "方向边", Ui.F8, new Point(dx, dy), Ui.Warn);
                 }
             }
         }

@@ -207,6 +207,10 @@ namespace TianGongCadSuite {
                 s.Problem = "沉孔直径 Φ" + F(s.CounterboreDiaMm) + " 必须大于孔径 Φ" + F(s.HoleDiameterMm);
             if (s.Kind == HoleKind.Countersink && s.CountersinkDiaMm <= s.HoleDiameterMm + 1e-9)
                 s.Problem = "锥孔直径 Φ" + F(s.CountersinkDiaMm) + " 必须大于孔径 Φ" + F(s.HoleDiameterMm);
+            if (s.Problem.Length == 0) {
+                string specErr = spec.SpecProblem;
+                if (specErr.Length > 0) s.Problem = specErr;
+            }
 
             if (!s.Through && s.Bottom == HoleBottom.VBottom)
                 s.TipHeightMm = Math.Min(TipHeightMm(r, s.BottomAngleDeg), s.DepthMm);

@@ -150,7 +150,7 @@ namespace TianGongCadSuite {
                     shape != null && shape.Problem.Length > 0 ? shape.Problem : "点一个参考孔，或直接改下面的孔参数");
                 return;
             }
-            float ml = Ui.S(46), mr = Ui.S(48), mt = Ui.S(40), mb = Ui.S(26);
+            float ml = Ui.S(52), mr = Ui.S(52), mt = Ui.S(40), mb = Ui.S(42);
             var box = new RectangleF(ml, mt, Math.Max(20, Width - ml - mr), Math.Max(20, Height - mt - mb));
             double worldW = Math.Max(0.2, shape.MouthDiameterMm);
             double worldH = Math.Max(0.2, shape.ThicknessMm);
@@ -215,8 +215,8 @@ namespace TianGongCadSuite {
                 }
                 string tt = shape.ThreadFull ? (shape.ThreadSize + " 螺纹全长") : (shape.ThreadSize + " 螺纹深 " + Draw2.N(shape.ThreadDepthMm));
                 var tsz = Draw2.Measure(g, tt, Ui.F8);
-                float ty = Y(Math.Min(shape.ThreadDepthMm, shape.VoidDepthMm) / 2.0) - tsz.Height / 2f;
-                Draw2.Halo(g, tt, Ui.F8, Ui.Accent, Math.Max(2f, tl - tsz.Width - 10), ty);
+                float tx = Math.Max(4f, Math.Min(Width - tsz.Width - 4f, axisX - tsz.Width / 2f));
+                Draw2.Halo(g, tt, Ui.F8, Ui.Accent, tx, plateB + Ui.S(4));
             }
 
             // 5) 中心线
@@ -242,33 +242,39 @@ namespace TianGongCadSuite {
                     : halfMouth;
                 Draw2.DimH(g, dimPen, dimBrush, f, Ui.Accent, axisX - dimHalf, axisX + dimHalf, dimY, mouthText, true, false);
 
-                // 主孔直径：孔口那个尺寸标的不是主孔时（沉孔/锥沉），在孔内再标一个。
+                // 主孔直径：孔口那个尺寸标的不是主孔时（沉孔/锥沉），标在板底外侧（不和孔腔里的沉孔深度 / 118° V 底文字打架）。
                 // 通孔/螺纹孔即使带了孔口倒角，上面标的也已经是主孔直径，不能再标一遍。
                 bool mouthIsMain = shape.Kind == HoleKind.Through || shape.Kind == HoleKind.Tapped;
                 if (!mouthIsMain) {
-                    double z = shape.Kind == HoleKind.Counterbore ? shape.CounterboreDepMm
-                             : (shape.Kind == HoleKind.Countersink ? shape.CountersinkDepMm : shape.ChamferDepMm);
-                    float y = Y(z + Math.Min(shape.ThicknessMm * 0.12, 2.5));
-                    if (y < plateB - 12) {
-                        float h = X(shape.HoleRadiusMm) - axisX;
+                    float h = X(shape.HoleRadiusMm) - axisX;
+                    if (h >= 4f) {
+                        float y = plateB + Ui.S(4);
+                        if (!shape.Through) {
+                            double zBot = Math.Max(0, shape.DepthMm - (shape.Bottom == HoleBottom.VBottom ? shape.TipHeightMm : 0));
+                            float yFrom = Y(Math.Min(zBot, shape.ThicknessMm));
+                            using (var ext = new Pen(Color.FromArgb(140, Ui.Accent), 1f) { DashStyle = DashStyle.Dot }) {
+                                g.DrawLine(ext, axisX - h, yFrom, axisX - h, y + 3);
+                                g.DrawLine(ext, axisX + h, yFrom, axisX + h, y + 3);
+                            }
+                        }
                         Draw2.DimH(g, dimPen, dimBrush, f, Ui.Accent, axisX - h, axisX + h, y,
-                                   "Φ" + Draw2.N(shape.HoleDiameterMm), false, true);
+                                   "Φ" + Draw2.N(shape.HoleDiameterMm), false, false);
                     }
                 }
 
-                // 沉孔深度：画在孔腔里（那里是空的，不挡任何东西）
+                // 沉孔深度：画在孔腔里（主孔直径已移到板底外侧，不会重叠）
                 if (shape.Kind == HoleKind.Counterbore && shape.CounterboreDepMm > 0.05) {
-                    float x = X(-shape.CounterboreDiaMm / 2.0) + 13;
+                    float x = X(-shape.CounterboreDiaMm / 2.0) + Ui.S(8);
                     Draw2.DimV(g, dimPen, dimBrush, f, Ui.Accent, plateT, Y(Math.Min(shape.CounterboreDepMm, shape.ThicknessMm)), x,
                                "深 " + Draw2.N(shape.CounterboreDepMm), false);
                 }
-                // 深度：盲孔标在主孔左侧，贯通孔标"贯通"
+                // 深度：盲孔标在板左外侧，不和板边/孔壁文字挤压
                 if (!shape.Through) {
-                    float x = plateL + 14;
+                    float x = Math.Max(Ui.S(38), plateL - Ui.S(6));
                     Draw2.DimV(g, dimPen, dimBrush, f, Ui.Accent, plateT, Y(shape.DepthMm), x, "深 " + Draw2.N(shape.DepthMm), true);
                 }
-                // 板厚（示意）：右侧
-                Draw2.DimV(g, dimPen, dimBrush, f, Ui.Accent, plateT, plateB, plateR - 14, "t " + Draw2.N(shape.ThicknessMm), false);
+                // 板厚（示意）：右外侧
+                Draw2.DimV(g, dimPen, dimBrush, f, Ui.Accent, plateT, plateB, plateR + Ui.S(6), "t " + Draw2.N(shape.ThicknessMm), false);
 
                 // 倒角引线：按可用宽度钳制文字坐标，防止窄视图下右侧裁切
                 if (shape.Chamfer) {
@@ -286,11 +292,11 @@ namespace TianGongCadSuite {
                 // V 型底角度
                 if (!shape.Through && shape.Bottom == HoleBottom.VBottom && shape.TipHeightMm > 0.05) {
                     var apex = new PointF(axisX, Y(shape.DepthMm));
-                    float rr = Math.Min(18, Math.Max(9, (X(shape.HoleRadiusMm) - axisX) * 0.45f));
+                    float rr = Math.Min(14, Math.Max(8, (X(shape.HoleRadiusMm) - axisX) * 0.45f));
                     double a1 = Math.Atan2(Y(shape.DepthMm - shape.TipHeightMm) - apex.Y, X(shape.HoleRadiusMm) - apex.X);
                     double a2 = Math.Atan2(Y(shape.DepthMm - shape.TipHeightMm) - apex.Y, X(-shape.HoleRadiusMm) - apex.X);
                     using (var p = new Pen(Ui.Accent, 1f)) g.DrawLines(p, Draw2.Arc(apex.X, apex.Y, rr, a1, a2, 24));
-                    Draw2.HaloCenter(g, Draw2.N(shape.BottomAngleDeg) + "°", f, Ui.Accent, apex.X, apex.Y - rr - 12);
+                    Draw2.HaloCenter(g, Draw2.N(shape.BottomAngleDeg) + "°", f, Ui.Accent, apex.X, apex.Y - rr - 9);
                 }
                 // 锥沉角度
                 if (shape.Kind == HoleKind.Countersink) {
@@ -428,20 +434,21 @@ namespace TianGongCadSuite {
                 using (var p = new Pen(Ui.Muted, 1f)) { p.DashStyle = DashStyle.Dash; g.DrawLines(p, pts); }
             }
 
-            // 6) 标注：只标最容易看错的那个特征
+            // 6) 标注：只标最容易看错的那个特征（多个标注同时存在时自动避让，绝不叠字或出边界）
             var f = Ui.F8;
+            var placed = new List<RectangleF>();
             if (shape.Kind == HoleKind.Counterbore)
                 Leader(g, f, P(cx + shape.CounterboreDiaMm / 2.0, cy - shape.CounterboreDiaMm / 2.0 * 0.5, shape.CounterboreDepMm * 0.5),
-                       "沉孔 Φ" + Draw2.N(shape.CounterboreDiaMm) + " 深 " + Draw2.N(shape.CounterboreDepMm));
+                       "沉孔 Φ" + Draw2.N(shape.CounterboreDiaMm) + " 深 " + Draw2.N(shape.CounterboreDepMm), placed);
             else if (shape.Kind == HoleKind.Countersink)
                 Leader(g, f, P(cx + shape.CountersinkDiaMm / 2.0, cy - shape.CountersinkDiaMm / 2.0 * 0.5, shape.CountersinkDepMm * 0.5),
-                       "锥孔 Φ" + Draw2.N(shape.CountersinkDiaMm) + " " + Draw2.N(shape.CountersinkAngleDeg) + "°");
+                       "锥孔 Φ" + Draw2.N(shape.CountersinkDiaMm) + " " + Draw2.N(shape.CountersinkAngleDeg) + "°", placed);
             else if (shape.Chamfer)
                 Leader(g, f, P(cx + shape.MouthRadiusMm, cy - shape.MouthRadiusMm * 0.5, shape.ChamferDepMm * 0.5),
-                       "孔口倒角 " + Draw2.N(shape.ChamferSetbackMm) + "×" + Draw2.N(shape.ChamferAngleDeg) + "°");
+                       "孔口倒角 " + Draw2.N(shape.ChamferSetbackMm) + "×" + Draw2.N(shape.ChamferAngleDeg) + "°", placed);
             if (shape.CosmeticThread)
                 Leader(g, f, P(cx + shape.ThreadMajorMm / 2.0, cy - shape.ThreadMajorMm / 2.0 * 0.55, 0),
-                       shape.ThreadSize + " 装饰螺纹 " + (shape.ThreadFull ? "全长" : "深 " + Draw2.N(shape.ThreadDepthMm)));
+                       shape.ThreadSize + " 装饰螺纹 " + (shape.ThreadFull ? "全长" : "深 " + Draw2.N(shape.ThreadDepthMm)), placed);
 
             // 卡片标题已经写了"打完后的样子"，这里只留孔型和深度；太窄放不下就再短一点，别两头被切
             string cap = "半剖轴测　·　" + shape.KindName + (shape.Through ? " 贯通" : " 深 " + Draw2.N(shape.DepthMm))
@@ -540,7 +547,7 @@ namespace TianGongCadSuite {
             }
         }
 
-        void Leader(Graphics g, Font f, PointF at, string text){
+        void Leader(Graphics g, Font f, PointF at, string text, List<RectangleF> placed){
             var sz = Draw2.Measure(g, text, f);
             float x = at.X + 20, y = at.Y - sz.Height - 6;
             if (x + sz.Width > Width - 4) x = Width - 4 - sz.Width;
@@ -548,11 +555,29 @@ namespace TianGongCadSuite {
             if (y < 4) y = at.Y + 10;
             float maxY = Math.Max(4f, Height - sz.Height - Ui.S(22));
             if (y > maxY) y = maxY;
-            using (var p = new Pen(Ui.Accent, 1f)) {
-                g.DrawLine(p, at, new PointF(x - 3, y + sz.Height / 2f));
-                using (var b = new SolidBrush(Ui.Accent)) Draw2.Arrow(g, b, at, new PointF(x, y + sz.Height / 2f), 7);
+            if (placed != null) {
+                for (int pass = 0; pass < 4; pass++) {
+                    var box = new RectangleF(x - 2f, y - 2f, sz.Width + 4f, sz.Height + 4f);
+                    bool hit = false;
+                    foreach (var p in placed) {
+                        if (!p.IntersectsWith(box)) continue;
+                        float below = p.Bottom + Ui.S(4);
+                        if (below <= maxY) y = below;
+                        else y = Math.Max(4f, p.Top - sz.Height - Ui.S(4));
+                        hit = true;
+                        break;
+                    }
+                    if (!hit) break;
+                }
+                placed.Add(new RectangleF(x - 2f, y - 2f, sz.Width + 4f, sz.Height + 4f));
             }
-            Draw2.Halo(g, text, f, Ui.Accent, x, y);
+            float anchorX = at.X < x ? x - 3 : (at.X > x + sz.Width ? x + sz.Width + 3 : x + sz.Width / 2f);
+            float anchorY = y + sz.Height / 2f;
+            using (var p = new Pen(Ui.Accent, 1f)) {
+                g.DrawLine(p, at, new PointF(anchorX, anchorY));
+                using (var b = new SolidBrush(Ui.Accent)) Draw2.Arrow(g, b, at, new PointF(anchorX, anchorY), 7);
+            }
+            Draw2.HaloClamped(g, text, f, Ui.Accent, x, y, Width, Height);
         }
     }
 }

@@ -12,13 +12,15 @@ namespace TianGongCadSuite {
         readonly DataGridView grid = new DataGridView();
         readonly Label nameLabel = new Label();
         readonly Label status = new Label();
+        readonly Button delBtn = Ui.Small("删除选中行");
+        readonly ToolTip tips = new ToolTip { AutoPopDelay = 15000, InitialDelay = 400 };
         readonly HoleRuleSet[] presets = HoleRuleBook.Presets;
         bool loading;
 
         public HoleRuleSet Result { get; private set; }
 
         public HoleRulesForm(HoleRuleSet current){
-            Ui.Shell(this, "配做规则", 660, 520, 600, 460);
+            Ui.Shell(this, "配做规则", 700, 560, 640, 510);
             FormBorderStyle = FormBorderStyle.SizableToolWindow;
             var names = new string[presets.Length];
             for (int i = 0; i < presets.Length; i++) names[i] = presets[i].Name;
@@ -26,24 +28,32 @@ namespace TianGongCadSuite {
             presetSeg.SelectedIndex = -1;
 
             // 0.9.0「D」对话框：预设（分段按钮）→ 规则表 → 说明，底部操作栏
-            var presetCard = new Panel { Height = Ui.S(112), BackColor = Ui.Bg };
+            var presetCard = new Panel { Height = Ui.S(116), BackColor = Ui.Bg };
             var ptitle = new Label { Text = "点一套常用的，下面的表会照它填好", AutoSize = false, Font = Ui.F9B, ForeColor = Ui.Text2, BackColor = Ui.Bg };
             nameLabel.AutoSize = false; nameLabel.Font = Ui.F8; nameLabel.ForeColor = Ui.Muted; nameLabel.BackColor = Ui.Bg; nameLabel.AutoEllipsis = true;
+            nameLabel.TextChanged += (s, e) => tips.SetToolTip(nameLabel, nameLabel.Text);
             presetCard.Controls.Add(ptitle); presetCard.Controls.Add(presetSeg); presetCard.Controls.Add(nameLabel);
             presetCard.Resize += (s, e) => {
                 int w = Math.Max(Ui.S(200), presetCard.Width);
                 ptitle.SetBounds(0, 0, w, Ui.S(24));
                 presetSeg.SetBounds(0, Ui.S(28), Math.Min(w, Math.Max(Ui.S(500), presetSeg.PreferredWidth)), Ui.S(34));
-                nameLabel.SetBounds(0, Ui.S(70), w, Ui.S(24));
+                nameLabel.SetBounds(0, Ui.S(68), w, Ui.S(40));
             };
             presetSeg.SelectedIndexChanged += (s, e) => { if (!loading && presetSeg.SelectedIndex >= 0) Fill(presets[presetSeg.SelectedIndex]); };
 
             var tableCard = Ui.Card("规则表", 0, "先找这个规格专门的一行，没有再用「全部规格」");
-            tableCard.MinimumSize = new Size(0, Ui.S(160));
-            var add = Ui.Small("添加一行"); var del = Ui.Small("删除选中行");
+            tableCard.MinimumSize = new Size(0, Ui.S(165));
+            var add = Ui.Small("添加一行"); var del = delBtn;
             ((FlatButton)del).SetFore(Ui.Text2);
             add.Click += (s, e) => { grid.Rows.Add("M8", HoleRuleBook.RoleName(HoleRefRole.Clearance), HoleSpec.KindName(HoleKind.Through), HoleStandards.Normal); Changed(); };
-            del.Click += (s, e) => { foreach (DataGridViewRow r in grid.SelectedRows) if (!r.IsNewRow) grid.Rows.Remove(r); Changed(); };
+            del.Click += (s, e) => {
+                var toRemove = new System.Collections.Generic.List<DataGridViewRow>();
+                foreach (DataGridViewRow r in grid.SelectedRows) if (!r.IsNewRow) toRemove.Add(r);
+                if (toRemove.Count == 0 && grid.CurrentRow != null && !grid.CurrentRow.IsNewRow) toRemove.Add(grid.CurrentRow);
+                if (toRemove.Count == 0) { status.Text = "先在规则表里选中要删除的行。"; return; }
+                foreach (DataGridViewRow r in toRemove) grid.Rows.Remove(r);
+                Changed();
+            };
             tableCard.AddHeader(add); tableCard.AddHeader(del);
             BuildGrid();
             tableCard.Controls.Add(grid);
@@ -58,6 +68,7 @@ namespace TianGongCadSuite {
             cancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
             actions.AddRight(cancel); actions.AddRight(ok);
             actions.Status = status; status.ForeColor = Ui.Bad;
+            status.TextChanged += (s, e) => tips.SetToolTip(status, status.Text);
             CancelButton = cancel;
 
             var stack = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(20, 16, 20, 4), AutoScroll = true };
@@ -92,10 +103,21 @@ namespace TianGongCadSuite {
             foreach (var f in HoleRuleBook.Fits) fit.Items.Add(f);
             grid.Columns.Add(size); grid.Columns.Add(role); grid.Columns.Add(target); grid.Columns.Add(fit);
             Ui.FitGrid(grid);
+            foreach (DataGridViewColumn col in grid.Columns) {
+                var cb = col as DataGridViewComboBoxColumn;
+                if (cb == null) continue;
+                int maxW = col.MinimumWidth;
+                foreach (var it in cb.Items) {
+                    int w = TextRenderer.MeasureText(Convert.ToString(it) ?? "", Ui.F9).Width + Ui.S(38);
+                    if (w > maxW) maxW = w;
+                }
+                col.MinimumWidth = Math.Min(maxW, Ui.S(240));
+            }
             grid.CellValueChanged += (s, e) => { if (!loading) Changed(); };
             grid.CurrentCellDirtyStateChanged += (s, e) => { if (grid.IsCurrentCellDirty) grid.CommitEdit(DataGridViewDataErrorContexts.Commit); };
             grid.DataError += (s, e) => { e.ThrowException = false; };
         }
+        protected override void Dispose(bool disposing){ if (disposing) tips.Dispose(); base.Dispose(disposing); }
         static DataGridViewComboBoxColumn Combo(string header, int weight){
             return new DataGridViewComboBoxColumn { HeaderText = header, FillWeight = weight, FlatStyle = FlatStyle.Flat, DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton };
         }
@@ -141,6 +163,7 @@ namespace TianGongCadSuite {
             } finally { loading = false; }
             nameLabel.Text = problem.Length > 0 ? "" : "现在是：" + set.Name + "　·　" + set.Describe();
             status.Text = problem;
+            delBtn.Enabled = grid.Rows.Count > 0;
         }
 
         void Save(){

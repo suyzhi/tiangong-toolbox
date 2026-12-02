@@ -362,6 +362,10 @@ namespace TianGongCadSuite {
             var badCs = new HoleSpec { Kind = HoleKind.Countersink, HoleDiameter = 12, CountersinkDiameter = 5, CountersinkAngle = 90, Depth = 0 };
             Assert(HoleShapeBuilder.Build(badCs, 0).Problem.Length > 0, "锥孔直径小于孔径时要报错");
             Assert(HoleShapeBuilder.Build(cbSpec, 12).Problem.Length == 0, "正常的沉孔不报错");
+            var badBlindCb = new HoleSpec { Kind = HoleKind.Counterbore, HoleDiameter = 6.6, CounterboreDiameter = 11, CounterboreDepth = 6.8, Depth = 5 };
+            Assert(HoleShapeBuilder.Build(badBlindCb, 12).Problem.Length > 0, "盲孔沉孔深度>=盲孔总深时形状预览也要报错");
+            var badChamfer = new HoleSpec { Kind = HoleKind.Through, HoleDiameter = 6.6, Depth = 0, Chamfer = true, ChamferSetback = 0, ChamferAngle = 45 };
+            Assert(HoleShapeBuilder.Build(badChamfer, 12).Problem.Length > 0, "非法倒角尺寸时形状预览报错");
             Assert(HoleShapeBuilder.Build(csSpec, 10).Problem.Length == 0, "正常的锥形沉孔不报错");
             Assert(HoleShapeBuilder.Build(th, 10).Problem.Length == 0, "通孔不报错");
 

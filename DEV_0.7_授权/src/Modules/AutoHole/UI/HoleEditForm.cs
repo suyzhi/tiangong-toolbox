@@ -90,6 +90,7 @@ namespace TianGongCadSuite {
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData){
             if (keyData == Keys.Escape) { if (ConfirmQuickClose("Esc")) Close(); return true; }
             if (keyData == (Keys.Control | Keys.Enter)) { EditCommit.All(this); Apply(); return true; }
+            if (keyData == Keys.Delete && ActiveControl == list && !busy) { RemoveSelected(); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
@@ -139,7 +140,7 @@ namespace TianGongCadSuite {
             // ---- ② 改成 ----
             var st = rootStack = new VerticalStack { Dock = DockStyle.Fill, Padding = new Padding(0), Gap = Ui.S(12), AutoScroll = true };
             pSpec.Body.Controls.Add(st);
-            previewBox = new RoundBox { Height = Ui.S(74), Fill = Ui.AccentSoft, Padding = Ui.SPad(14, 8, 14, 6) };
+            previewBox = new RoundBox { Height = Ui.S(88), Fill = Ui.AccentSoft, Padding = Ui.SPad(14, 8, 14, 6) };
             preview.AutoSize = false; preview.Font = Ui.F9B; preview.AutoEllipsis = true; preview.BackColor = Ui.AccentSoft;
             preview.Dock = DockStyle.Fill;
             previewBox.Controls.Add(preview);
@@ -147,7 +148,7 @@ namespace TianGongCadSuite {
             specGrid.BackColor = Ui.Bg;
             specGrid.Tag = "autoheight";
             stdInfo.AutoSize = false; stdInfo.Font = Ui.F8; stdInfo.ForeColor = Ui.Muted; stdInfo.AutoEllipsis = true; stdInfo.BackColor = Ui.Bg;
-            stdInfo.Tag = "autoheight"; stdInfo.MinimumSize = new Size(0, Ui.S(22)); stdInfo.MaximumSize = new Size(0, Ui.S(48));
+            stdInfo.Tag = "autoheight"; stdInfo.MinimumSize = new Size(0, Ui.S(22)); stdInfo.MaximumSize = new Size(0, Ui.S(68));
             kindSeg.Width = Math.Max(Ui.S(340), kindSeg.PreferredWidth);
             specGrid.Add("孔型", kindSeg);
             specGrid.Add("规格", sizeBox, FieldGrid.Space(10), Ui.Caption("孔径"), diaNum, FieldGrid.Unit("mm"));
@@ -262,7 +263,7 @@ namespace TianGongCadSuite {
         HoleSpec SpecNow(){
             var sp = HoleMatcher.FromRow(RowNow, KindNow);
             sp.HoleDiameter = (double)diaNum.Value;
-            sp.Depth = throughRadio.Checked ? 0 : (double)depthNum.Value;
+            sp.Depth = (!throughRadio.Enabled || throughRadio.Checked) ? 0 : (double)depthNum.Value;
             sp.ThreadFull = threadFullRadio.Checked;
             sp.ThreadDepth = (double)threadNum.Value;
             sp.Note = "";
@@ -289,9 +290,13 @@ namespace TianGongCadSuite {
 
         void RefreshAll(bool picksChanged = true){
             specGrid.Show(threadRow, KindNow == HoleKind.Tapped);
-            depthNum.Enabled = blindRadio.Checked;
-            threadNum.Enabled = threadPartRadio.Checked;
             throughRadio.Enabled = blindRadio.Enabled = KindNow != HoleKind.Countersink;
+            if (!throughRadio.Enabled && blindRadio.Checked) {
+                bool was = loading; loading = true;
+                try { throughRadio.Checked = true; blindRadio.Checked = false; } finally { loading = was; }
+            }
+            depthNum.Enabled = blindRadio.Checked && blindRadio.Enabled;
+            threadNum.Enabled = threadPartRadio.Checked && KindNow == HoleKind.Tapped;
             var hs = SpecNow();
             stdInfo.Text = HoleStandards.Describe(hs);
             stdInfo.ForeColor = HoleStandards.Resolve(hs) != null ? Ui.Muted : Ui.Warn;
@@ -344,6 +349,7 @@ namespace TianGongCadSuite {
                     preview.ForeColor = Ui.Ok; ok = true; lastN = n;
                 }
             }
+            if (!ok) lastN = 0;
             tips.SetToolTip(preview, preview.Text);
             apply.Enabled = ok && !busy;
             undoButton.Enabled = lastUndo != null && !lastUndo.IsEmpty && !busy;
@@ -402,7 +408,7 @@ namespace TianGongCadSuite {
             ApplySize();
             loading = true;
             try {
-                if (depthMm > 0) { blindRadio.Checked = true; depthNum.Value = Ui.Clamp((decimal)depthMm, depthNum.Minimum, depthNum.Maximum); }
+                if (kind != HoleKind.Countersink && depthMm > 0) { blindRadio.Checked = true; depthNum.Value = Ui.Clamp((decimal)depthMm, depthNum.Minimum, depthNum.Maximum); }
                 else throughRadio.Checked = true;
             } finally { loading = false; }
             RefreshAll(false);
@@ -495,6 +501,8 @@ namespace TianGongCadSuite {
                 lastUndo = null;
                 var items = new List<ResultList.Item>();
                 foreach (var n in r.Notes) items.Add(new ResultList.Item(ResultList.Kind.Info, n));
+                if (items.Count == 0 && r.Summary.Length > 0)
+                    items.Add(new ResultList.Item(r.Failed > 0 ? ResultList.Kind.Warn : ResultList.Kind.Done, r.Summary));
                 results.SetResult(r.Summary, r.Failed > 0 ? Ui.Warn : Ui.Ok, items);
                 resultCard.Visible = true; rootStack.Relayout();
                 LastResult = r.Summary;

@@ -29,7 +29,7 @@ namespace TianGongCadSuite {
             linkLabel.ForeColor = report.Misplaced > 0 ? Ui.Warn : (report.Broken > 0 ? Ui.Warn : Ui.Text);
             syncButton.Enabled = assembly != null && !busy;
             syncButton.Text = report.Misplaced > 0 ? "同步孔位 (" + report.Misplaced + ")" : "同步孔位";
-            rescanButton.Enabled = !busy;
+            rescanButton.Enabled = assembly != null && !busy;
             var detail = new List<string>();
             foreach (var it in report.Items) {
                 if (it.NeedsMove) detail.Add(it.Label + "：偏了 " + it.OffsetMm.ToString("0.###", CultureInfo.InvariantCulture) + "mm");

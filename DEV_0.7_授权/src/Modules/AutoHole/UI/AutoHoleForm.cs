@@ -104,7 +104,6 @@ namespace TianGongCadSuite {
         readonly Label editNote = new Label();
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 15000, InitialDelay = 400 };
         ContextMenuStrip moreMenu;
-        Card refsCard;
 
         // 孔形状参考：左 2D 剖面（带尺寸），右 3D 半剖轴测
         readonly HoleSectionView sectionView = new HoleSectionView();

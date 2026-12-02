@@ -13,10 +13,11 @@ namespace TianGongCadSuite {
         readonly NumericUpDown gap = Ui.Num(0M, 200M, 3M, 1, 0.5M, 72);
         readonly TextBox skip = new TextBox { AutoSize = false, Width = Ui.S(340), Height = Ui.S(30), BorderStyle = BorderStyle.FixedSingle };   // AutoSize 的话 FieldGrid 按 PreferredSize 排，只剩两百像素宽
         readonly Label status = new Label();
+        readonly ToolTip tips = new ToolTip { AutoPopDelay = 15000, InitialDelay = 400 };
         public HoleCheckOptions Result { get; private set; }
 
         public HoleCheckOptionsForm(HoleCheckOptions current){
-            Ui.Shell(this, "配孔检查 · 判定口径", 560, 500, 520, 490);
+            Ui.Shell(this, "配孔检查 · 判定口径", 560, 500, 540, 500);
             FormBorderStyle = FormBorderStyle.FixedToolWindow;
             // 0.9.0「D」对话框：上面标题 + 一行说明，中间参数，底部操作栏（左：恢复默认；右：取消、保存）
             var body = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(24, 20, 24, 8), Gap = Ui.S(6), AutoScroll = true };
@@ -43,10 +44,12 @@ namespace TianGongCadSuite {
             cancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
             actions.AddLeft(reset); actions.AddRight(cancel); actions.AddRight(save);
             actions.Status = status; status.ForeColor = Ui.Bad;
+            status.TextChanged += (s, e) => tips.SetToolTip(status, status.Text);
             CancelButton = cancel;
             Controls.Add(body); Controls.Add(actions);
             Fill(current ?? new HoleCheckOptions());
         }
+        protected override void Dispose(bool disposing){ if (disposing) tips.Dispose(); base.Dispose(disposing); }
 
         void Fill(HoleCheckOptions o){
             minDia.Value = Ui.Clamp((decimal)o.MinDiameterMm, minDia.Minimum, minDia.Maximum);

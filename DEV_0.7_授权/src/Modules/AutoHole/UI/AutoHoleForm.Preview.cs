@@ -136,12 +136,20 @@ namespace TianGongCadSuite {
             sizeBox.Enabled = k != HoleKind.Through;            // 通孔不需要螺纹规格
             throughRadio.Enabled = k != HoleKind.Countersink;   // 锥形沉孔本身就是贯通的定位
             blindRadio.Enabled = throughRadio.Enabled;
+            if (!throughRadio.Enabled && blindRadio.Checked) {
+                bool was = loading; loading = true;
+                try { throughRadio.Checked = true; blindRadio.Checked = false; } finally { loading = was; }
+            }
             depthNum.Enabled = blindRadio.Checked && blindRadio.Enabled;
-            bottomBox.Enabled = blindRadio.Checked;
+            bottomBox.Enabled = blindRadio.Checked && blindRadio.Enabled;
             bottomCaption.Enabled = bottomBox.Enabled;
-            bottomAngNum.Enabled = blindRadio.Checked && bottomBox.SelectedIndex == 1;
-            threadNum.Enabled = threadPartRadio.Checked;
+            bottomAngNum.Enabled = bottomBox.Enabled && bottomBox.SelectedIndex == 1;
+            threadNum.Enabled = threadPartRadio.Checked && k == HoleKind.Tapped;
             chamferCheck.Enabled = k != HoleKind.Countersink;
+            if (!chamferCheck.Enabled && chamferCheck.Checked) {
+                bool was = loading; loading = true;
+                try { chamferCheck.Checked = false; } finally { loading = was; }
+            }
             chamferSetNum.Enabled = chamferAngNum.Enabled = chamferCheck.Enabled && chamferCheck.Checked;
             // 行数变了：网格跟着变高/变矮（下面的行自动顶上来，不留空带）；窄窗上下堆叠时同步重排外层滚动区
             int ph = grid.PreferredHeight;
@@ -166,10 +174,10 @@ namespace TianGongCadSuite {
         // 用户手改过的那几项要跟着走：孔型/规格一换就把"贯通改盲孔、加了倒角、螺纹只攻 10mm"全冲掉，是不能接受的。
         // 例外：螺纹深度只有"用户指定过"才带过去；还是全长时，指定深度跟着新规格的默认值走（M6→12、M8→16）。
         static void CopyUserEdits(HoleSpec from, HoleSpec to){
-            to.Depth = from.Depth;
+            to.Depth = to.Kind == HoleKind.Countersink ? 0 : from.Depth;
             to.Bottom = from.Bottom;
             to.BottomAngle = from.BottomAngle;
-            to.Chamfer = from.Chamfer;
+            to.Chamfer = to.Kind != HoleKind.Countersink && from.Chamfer;
             to.ChamferSetback = from.ChamferSetback;
             to.ChamferAngle = from.ChamferAngle;
             to.ThreadFull = from.ThreadFull;

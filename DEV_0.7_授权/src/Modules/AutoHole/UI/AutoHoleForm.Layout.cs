@@ -126,7 +126,7 @@ namespace TianGongCadSuite {
             prev.Add(previewArea); prev.Add(resultCard, true);
 
             // ---- 侧栏底部：关联孔位 ----
-            var linkCard = new RailCard("关联孔位", 136);
+            var linkCard = new RailCard("关联孔位", 144);
             linkLabel.AutoSize = false; linkLabel.TextAlign = ContentAlignment.TopLeft; linkLabel.AutoEllipsis = true;
             linkLabel.ForeColor = Ui.Muted; linkLabel.BackColor = Color.White; linkLabel.Font = Ui.F8;
             syncButton.Click += (s, e) => SyncLinks();
@@ -219,9 +219,9 @@ namespace TianGongCadSuite {
             groupTabs.Tag = "autoheight";
             groupTabs.SelectedChanged += (s, e) => { if (!busy && !closing && !IsDisposed && groupTabs.Selected >= 0 && groupTabs.Selected < refList.Items.Count) refList.SelectedIndex = groupTabs.Selected; };
             editWho.AutoSize = false; editWho.Font = Ui.F9B; editWho.ForeColor = Ui.Text; editWho.AutoEllipsis = true;
-            editWho.Tag = "autoheight"; editWho.MinimumSize = new Size(0, Ui.S(22)); editWho.MaximumSize = new Size(0, Ui.S(46)); editWho.Height = Ui.S(24); editWho.BackColor = Ui.Bg;
+            editWho.Tag = "autoheight"; editWho.MinimumSize = new Size(0, Ui.S(22)); editWho.MaximumSize = new Size(0, Ui.S(68)); editWho.Height = Ui.S(24); editWho.BackColor = Ui.Bg;
             editNote.AutoSize = false; editNote.Font = Ui.F8; editNote.ForeColor = Ui.Muted; editNote.AutoEllipsis = true;
-            editNote.Tag = "autoheight"; editNote.MinimumSize = new Size(0, Ui.S(20)); editNote.MaximumSize = new Size(0, Ui.S(44)); editNote.Height = Ui.S(22); editNote.BackColor = Ui.Bg;
+            editNote.Tag = "autoheight"; editNote.MinimumSize = new Size(0, Ui.S(20)); editNote.MaximumSize = new Size(0, Ui.S(66)); editNote.Height = Ui.S(22); editNote.BackColor = Ui.Bg;
 
             kindSeg.Width = Math.Max(Ui.S(340), kindSeg.PreferredWidth);
             grid.BackColor = Ui.Bg;
@@ -355,14 +355,14 @@ namespace TianGongCadSuite {
             var sp = new HoleSpec();
             sp.Kind = (HoleKind)Math.Max(0, kindSeg.SelectedIndex);
             sp.HoleDiameter = (double)diaNum.Value;
-            sp.Depth = throughRadio.Checked ? 0 : (double)depthNum.Value;
+            sp.Depth = (!throughRadio.Enabled || throughRadio.Checked) ? 0 : (double)depthNum.Value;
             sp.Bottom = bottomBox.SelectedIndex == 1 ? HoleBottom.VBottom : HoleBottom.Flat;
             sp.BottomAngle = (double)bottomAngNum.Value;
             sp.CounterboreDiameter = (double)cboreDiaNum.Value;
             sp.CounterboreDepth = (double)cboreDepNum.Value;
             sp.CountersinkDiameter = (double)csinkDiaNum.Value;
             sp.CountersinkAngle = (double)csinkAngNum.Value;
-            sp.Chamfer = chamferCheck.Checked;
+            sp.Chamfer = chamferCheck.Enabled && chamferCheck.Checked;
             sp.ChamferSetback = (double)chamferSetNum.Value;
             sp.ChamferAngle = (double)chamferAngNum.Value;
             sp.ThreadFull = threadFullRadio.Checked;

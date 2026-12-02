@@ -283,6 +283,8 @@ namespace TianGongCadSuite {
                 foreach (var part in outcome.Parts) { try { HoleScanCad.Invalidate(part); } catch { } }
                 var items = new List<ResultList.Item>();
                 foreach (var n in outcome.Notes) items.Add(new ResultList.Item(ResultList.Kind.Info, n));
+                if (items.Count == 0 && outcome.Summary.Length > 0)
+                    items.Add(new ResultList.Item(outcome.Failed > 0 ? ResultList.Kind.Warn : ResultList.Kind.Done, outcome.Summary));
                 results.SetResult(outcome.Summary, outcome.Failed > 0 ? Ui.Warn : Ui.Ok, items);
                 resultCard.Visible = true; rootStack.Relayout();
                 LastResult = outcome.Summary;

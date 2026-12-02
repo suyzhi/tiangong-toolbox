@@ -70,7 +70,7 @@ namespace TianGongCadSuite {
 
         public AutoHoleCheckForm(F.Application application, A.AssemblyDocument document){
             app = application; assembly = document;
-            Ui.Shell(this, "配孔检查", 900, 680, 760, 560);
+            Ui.Shell(this, "配孔检查", 900, 680, 800, 580);
             keyShield = new CadKeyShield(this, () => busy);
             WindowStateStore.Bind(this, "holecheck");
             // 用户改过判定口径就按他的来（读不到就是默认值）
@@ -158,7 +158,7 @@ namespace TianGongCadSuite {
             var stack = bodyStack = new VerticalStack { Dock = DockStyle.Fill, Padding = new Padding(0), Gap = Ui.S(10), AutoScroll = true };
             page.Body.Controls.Add(stack);
             summary.AutoSize = false; summary.TextAlign = ContentAlignment.MiddleLeft; summary.AutoEllipsis = true;
-            summary.Tag = "autoheight"; summary.MinimumSize = new Size(0, Ui.S(24)); summary.MaximumSize = new Size(0, Ui.S(58));
+            summary.Tag = "autoheight"; summary.MinimumSize = new Size(0, Ui.S(24)); summary.MaximumSize = new Size(0, Ui.S(84));
             summary.ForeColor = Ui.Muted; summary.BackColor = Ui.Bg; summary.Font = Ui.F9; summary.Height = Ui.S(24);
             summary.Text = "还没检查";
             summary.TextChanged += (s, e) => { if (!closing && !IsDisposed) tips.SetToolTip(summary, summary.Text); };
@@ -471,7 +471,11 @@ namespace TianGongCadSuite {
                 // 合并过的一条可能带几百个孔（同一个外购件用了 64 次 × 3 个孔）：每个孔建高亮引用都是 COM 调用，
                 // 全高亮的话每点一下卡好几秒。高亮前 60 个就够看清是哪一处了
                 int lit = 0;
-                foreach (var h in shown[idx].Holes) { if (lit >= 60) break; if (h.Selection != null) { highlights.AddItem(h.Selection); lit++; } }
+                foreach (var h in shown[idx].Holes) {
+                    if (lit >= 60) break;
+                    if (h.Selection == null) continue;
+                    try { highlights.AddItem(h.Selection); lit++; } catch { }
+                }
                 highlights.Draw();
             } catch (Exception e) { Log.Write("AutoHoleCheckHighlight", e); }
         }

@@ -20,6 +20,8 @@ namespace TianGongCadSuite {
         readonly FlatButton nextButton = (FlatButton)Ui.Primary("下一步", 136, 44);
         readonly FlatButton backButton = (FlatButton)Ui.Secondary("上一步", 84, 38);
         readonly FlatButton moreButton = (FlatButton)Ui.Secondary("更多 ▾", 84, 38);
+        readonly Button savePresetButton = Ui.Small("存为预设");
+        readonly Button delPresetButton = Ui.Small("删除");
         readonly EmptyHint faceEmpty = new EmptyHint("正在等你在模型里点要排孔的平面…");
         VerticalStack layoutPageStack, layoutLeftStack, specPageStack;
         SplitColumns layoutCols;
@@ -43,7 +45,7 @@ namespace TianGongCadSuite {
             pFace.Body.Controls.Add(fstack);
             fstack.Add(new Label { Text = "点要排孔的那个零件平面。圆周均布时再点一条圆形边线定圆心和半径；沿线排布时可以再点一条直线边指定方向。", AutoSize = false, Height = Ui.S(46), MinimumSize = new Size(0, Ui.S(24)), Tag = "autoheight", ForeColor = Ui.Text2, BackColor = Ui.Bg });
             fstack.Add(faceEmpty);
-            var faceCard = faceCardD = Ui.Card("", 86, "");
+            var faceCard = faceCardD = Ui.Card("", 104, "");
             faceCard.Padding = Ui.SPad(16, 12, 16, 12);
             faceInfo.Dock = DockStyle.Fill; faceInfo.AutoSize = false; faceInfo.ForeColor = Ui.Text; faceInfo.BackColor = Color.White;
             faceInfo.AutoEllipsis = true;
@@ -97,7 +99,7 @@ namespace TianGongCadSuite {
             specGrid.BackColor = Ui.Bg;
             specGrid.Tag = "autoheight";
             stdInfo.AutoSize = false; stdInfo.Font = Ui.F8; stdInfo.ForeColor = Ui.Muted; stdInfo.AutoEllipsis = true; stdInfo.BackColor = Ui.Bg;
-            stdInfo.Tag = "autoheight"; stdInfo.MinimumSize = new Size(0, Ui.S(22)); stdInfo.MaximumSize = new Size(0, Ui.S(48));
+            stdInfo.Tag = "autoheight"; stdInfo.MinimumSize = new Size(0, Ui.S(22)); stdInfo.MaximumSize = new Size(0, Ui.S(68));
             kindSeg.Width = Math.Max(Ui.S(340), kindSeg.PreferredWidth);
             specGrid.Add("孔型", kindSeg);
             specGrid.Add("规格", sizeBox, FieldGrid.Space(10), Ui.Caption("孔径"), diaNum, FieldGrid.Unit("mm"));
@@ -146,12 +148,16 @@ namespace TianGongCadSuite {
 
             // ---- 侧栏底部：预设 ----
             var presetCard = new RailCard("预设", 120);
-            var savePreset = Ui.Small("存为预设"); var delPreset = Ui.Small("删除");
+            var savePreset = savePresetButton; var delPreset = delPresetButton;
             ((FlatButton)delPreset).SetFore(Ui.Muted);
+            delPreset.Enabled = false;
             presetBox.Font = Ui.F8;
             savePreset.Click += (s, e) => SavePreset();
             delPreset.Click += (s, e) => DeletePreset();
-            presetBox.SelectedIndexChanged += (s, e) => { if (!loading && presetBox.SelectedIndex > 0) ApplyPreset(presetBox.SelectedItem.ToString()); };
+            presetBox.SelectedIndexChanged += (s, e) => {
+                delPresetButton.Enabled = presetBox.SelectedIndex > 0;
+                if (!loading && presetBox.SelectedIndex > 0) ApplyPreset(presetBox.SelectedItem.ToString());
+            };
             tips.SetToolTip(savePreset, "把现在这套排布 + 孔规格存个名字，下次在下拉里一点就填好。");
             presetCard.Controls.Add(presetBox); presetCard.Controls.Add(savePreset); presetCard.Controls.Add(delPreset);
             presetCard.Resize += (s, e) => {
@@ -316,6 +322,7 @@ namespace TianGongCadSuite {
                 if (presets != null) foreach (var p in presets.Items) presetBox.Items.Add(p.Name);
                 int at = select == null ? -1 : presetBox.Items.IndexOf(select);
                 presetBox.SelectedIndex = at > 0 ? at : 0;
+                delPresetButton.Enabled = presetBox.SelectedIndex > 0;
             } finally { loading = was; }
         }
 
@@ -341,7 +348,7 @@ namespace TianGongCadSuite {
         void DeletePreset(){
             if (presetBox.SelectedIndex <= 0 || presets == null) { SetStatus("先在下拉里选一个预设。", Ui.Warn); return; }
             string name = presetBox.SelectedItem.ToString();
-            if (MessageBox.Show(this, "删除预设「" + name + "」？", "批量排孔", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            if (!SuppressDialogs && MessageBox.Show(this, "删除预设「" + name + "」？", "批量排孔", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             try { presets.Remove(name); presets.Save(); LoadPresets(null); SetStatus("已删除预设「" + name + "」。", Ui.Ok); }
             catch (Exception e) { Log.Write("PatternPresetDelete", e); SetStatus("删除失败：" + e.Message, Ui.Bad); }
         }
@@ -423,7 +430,7 @@ namespace TianGongCadSuite {
         HoleSpec HoleSpecNow(){
             var sp = HoleMatcher.FromRow(RowNow, KindNow);
             sp.HoleDiameter = (double)diaNum.Value;
-            sp.Depth = throughRadio.Checked ? 0 : (double)depthNum.Value;
+            sp.Depth = (!throughRadio.Enabled || throughRadio.Checked) ? 0 : (double)depthNum.Value;
             sp.ThreadFull = threadFullRadio.Checked;
             sp.ThreadDepth = (double)threadNum.Value;
             sp.Note = "";

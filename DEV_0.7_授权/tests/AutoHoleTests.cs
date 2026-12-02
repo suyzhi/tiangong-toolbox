@@ -157,6 +157,14 @@ namespace TianGongCadSuite {
                 Assert(sec.Shape.MouthDiameterMm > sec.Shape.HoleDiameterMm, "沉孔的孔口比主孔大");
                 dia.Value = 3.2M;
                 Assert(Math.Abs(sec.Shape.HoleDiameterMm - 3.2) < 0.01, "改孔径后剖面立刻跟着变，实得 " + sec.Shape.HoleDiameterMm);
+                blind.Checked = true;
+                bottom.SelectedIndex = 1;
+                chamfer.Checked = true;
+                kind.SelectedIndex = 3;
+                Assert(through.Checked && !blind.Checked && !through.Enabled && !blind.Enabled, "盲孔切到锥形沉孔：自动恢复贯通并禁用深度单选");
+                Assert(!depth.Enabled && !bottom.Enabled && !ang.Enabled && !chamfer.Enabled && !chamfer.Checked,
+                    "切到锥形沉孔：深度/孔底/孔底角/倒角全部同步禁用并清除");
+                Assert(sec.Shape != null && sec.Shape.Through && !sec.Shape.Chamfer, "切到锥形沉孔后剖面变为贯通无倒角");
                 kind.SelectedIndex = 0;
 
                 // ⑩ 0.9.1：点平面的意思按页面定（参考孔页 = 认面上的孔，打孔面页 = 打孔面），不再有开关
@@ -277,6 +285,11 @@ namespace TianGongCadSuite {
                 form.ShowInTaskbar = false; form.StartPosition = W.FormStartPosition.Manual; form.Location = new System.Drawing.Point(-20000, -20000);
                 form.Show(); W.Application.DoEvents();
                 AssertNoOverlapOrGridClip("HoleRules default", form);
+                form.Size = form.MinimumSize; W.Application.DoEvents();
+                AssertNoOverlapOrGridClip("HoleRules min", form);
+                var dgv = FindControl<W.DataGridView>(form);
+                Assert(dgv != null && dgv.Columns.Count > 0 && dgv.Columns[0].Width >= W.TextRenderer.MeasureText("全部规格", Ui.F9).Width + Ui.S(24),
+                    "HoleRules 最小尺寸下「规格」列足够宽，不裁成「全部规...」：" + (dgv != null && dgv.Columns.Count > 0 ? dgv.Columns[0].Width.ToString() : "null"));
                 form.Close();
             }
             using (var form = new HoleCheckOptionsForm(new HoleCheckOptions())) {
@@ -389,6 +402,27 @@ namespace TianGongCadSuite {
                 dia.Value = 6.33M;
                 Assert(FindLabelPrefix(form, "非标孔") != null, "改成表里没有的孔径：提示非标孔（天工里会显示 *）");
                 Assert(FindButton(form, "开始打孔") != null && !FindButton(form, "开始打孔").Enabled, "还没选面时开始打孔不可用");
+                var pThrough = Radio(all, "贯通"); var pBlind = Radio(all, "盲孔");
+                var pDepth = all.OfType<W.NumericUpDown>().FirstOrDefault(n => n.Minimum == 0.5M && n.Maximum == 2000M && n != tdepth);
+                if (pThrough != null && pBlind != null && pDepth != null) {
+                    pBlind.Checked = true;
+                    Assert(pDepth.Enabled, "批量排孔：盲孔下深度框可用");
+                    kind.SelectedIndex = 3;
+                    Assert(pThrough.Checked && !pBlind.Checked && !pDepth.Enabled, "批量排孔：盲孔切到锥形沉孔自动恢复贯通并禁用深度框");
+                    kind.SelectedIndex = 0;
+                    pBlind.Checked = true;
+                    form.SlotForTest = true;
+                    Assert(pThrough.Checked && !pBlind.Enabled && !pDepth.Enabled, "批量排孔：勾上腰孔自动禁用盲孔和深度框");
+                    form.SlotForTest = false;
+                }
+            }
+            using (var edit = new HoleEditForm(null, (SolidEdgeAssembly.AssemblyDocument)null)) {
+                edit.SuppressDialogs = true;
+                edit.CreateControl();
+                edit.SetSpecForTest(HoleKind.Counterbore, "M8", 16);
+                Assert(!edit.CurrentSpecForTest.Through, "改孔型：设置盲孔 M8 沉孔成功");
+                edit.SetSpecForTest(HoleKind.Countersink, "M8", 16);
+                Assert(edit.CurrentSpecForTest.Through, "改孔型：切到锥形沉孔强制恢复贯通");
             }
         }
 

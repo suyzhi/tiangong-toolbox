@@ -113,7 +113,7 @@ namespace TianGongCadSuite {
                     // 一张面一张面地报进度、泵一次消息：十几张面要打一两分钟，原来整段不泵消息，Windows 把天工判成"未响应"
                     // （打孔中窗口不能关、列表不能改，见 IBusyTool / RemoveSelected，所以这里泵消息是安全的）
                     run.Progress = (float)oi / Math.Max(1, order.Count);
-                    if (targets.Count > 1) { run.Text = "打孔中 " + (oi + 1) + " / " + order.Count + " 个面"; SetStatus("正在打第 " + (oi + 1) + " / " + targets.Count + " 个面：" + targetLabels[ti] + " …", Ui.Accent); try { status.Update(); System.Windows.Forms.Application.DoEvents(); } catch { } }
+                    if (targets.Count > 1) { run.Text = "打孔中 " + (oi + 1) + " / " + order.Count + " 个面"; Ui.FitButton(run); shell.Footer.PerformLayout(); SetStatus("正在打第 " + (oi + 1) + " / " + targets.Count + " 个面：" + targetLabels[ti] + " …", Ui.Accent); try { status.Update(); System.Windows.Forms.Application.DoEvents(); } catch { } }
                     if (closing) break;
                     drilledLabels.Add(targetLabels[ti]);
                     TargetFace t;
@@ -183,7 +183,7 @@ namespace TianGongCadSuite {
                 // 打完孔模型变了：面扫描的圆缓存要作废，下一张面重新读一遍。
                 foreach (var t in y.Parts) if (t != null && t.Part != null) HoleScanCad.Invalidate(t.Part);
                 if (closing || IsDisposed) return;
-                busy = false; run.Text = "开始打孔"; run.Progress = -1; UseWaitCursor = false;
+                busy = false; run.Text = "开始打孔"; run.Progress = -1; Ui.FitButton(run); shell.Footer.PerformLayout(); UseWaitCursor = false;
                 drilledOnce = drilledOnce || y.Made > 0;
                 if (hadCommand) { try { StartPicking(); } catch (Exception ex) { SetStatus(AutoHoleWriter.Friendly(ex), Ui.Warn); } }
                 if (y.Made > 0 && lastLinks != null) ShowLinkReport(null, NotScanned);
@@ -202,7 +202,7 @@ namespace TianGongCadSuite {
                 busy = false;
                 LastResult = "打孔中断：" + e.Message;
                 if (closing || IsDisposed) return;
-                run.Text = "开始打孔"; run.Progress = -1; UseWaitCursor = false;
+                run.Text = "开始打孔"; run.Progress = -1; Ui.FitButton(run); shell.Footer.PerformLayout(); UseWaitCursor = false;
                 try { if (hadCommand && command == null) StartPicking(); } catch { }
                 SetStatus(AutoHoleWriter.Friendly(e), Ui.Bad);
                 if (!SuppressDialogs) MessageBox.Show(this, AutoHoleWriter.Friendly(e), "自动打孔", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -481,6 +481,8 @@ namespace TianGongCadSuite {
                 resolved.Clear();
                 var items = new List<ResultList.Item>();
                 foreach (var n in outcome.Notes) items.Add(new ResultList.Item(ResultList.Kind.Info, n));
+                if (items.Count == 0 && outcome.Summary.Length > 0)
+                    items.Add(new ResultList.Item(outcome.Failed > 0 ? ResultList.Kind.Warn : ResultList.Kind.Done, outcome.Summary));
                 results.SetResult(outcome.Summary, outcome.Failed > 0 ? Ui.Warn : Ui.Ok, items);
                 ShowResults(true);
                 LastResult = outcome.Summary + (outcome.Notes.Count > 0 ? "\r\n· " + string.Join("\r\n· ", outcome.Notes.ToArray()) : "");
