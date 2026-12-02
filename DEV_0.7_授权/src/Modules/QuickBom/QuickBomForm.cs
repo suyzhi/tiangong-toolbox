@@ -113,8 +113,19 @@ namespace TianGongCadSuite {
         Label legendLabel;
         FlatButton clearFiltersBtn;
 
+        sealed class DrawerPanel : Panel {
+            public Func<int, Size> MeasurePreferred;
+            public override Size GetPreferredSize(Size proposedSize) {
+                if (MeasurePreferred != null) {
+                    int w = proposedSize.Width > 0 ? proposedSize.Width : Width;
+                    return MeasurePreferred(w);
+                }
+                return base.GetPreferredSize(proposedSize);
+            }
+        }
+
         // 顶部可切换面板（清单表头 / 批量改名 / 收起）
-        readonly Panel topDrawer = new Panel();
+        readonly DrawerPanel topDrawer = new DrawerPanel();
         Panel headerPanel;
         Panel renamePanel;
         Panel railTopPanel;
@@ -453,6 +464,7 @@ namespace TianGongCadSuite {
             int rowH = Ui.S(36);
             int cardH = rowH * 3 + Ui.S(18);
             topDrawer.Height = cardH;
+            topDrawer.Tag = "autoheight";
             topDrawer.BackColor = Ui.Rail;
             topDrawer.Paint += (s, e) => {
                 using (var p = new Pen(Ui.Line)) e.Graphics.DrawRectangle(p, 0, 0, topDrawer.Width - 1, topDrawer.Height - 1);
@@ -460,13 +472,24 @@ namespace TianGongCadSuite {
 
             Action<bool> applyHeaderLayout;
             headerPanel = BuildHeaderCardContent(rowH, out applyHeaderLayout);
-            Func<int, int> measureRenameHeight;
+            Func<int, bool, int> measureRenameHeight;
             renamePanel = BuildRenameCardContent(rowH, out measureRenameHeight);
             topDrawer.Controls.Add(headerPanel);
             topDrawer.Controls.Add(renamePanel);
             Ui.EnableDoubleBuffer(topDrawer);
             Ui.EnableDoubleBuffer(headerPanel);
             Ui.EnableDoubleBuffer(renamePanel);
+
+            // 让 VerticalStack.OnLayout 在单次布局内拿到折行后的精确高度，避免挂起期修改 Height 被 Relayout() 吞掉
+            topDrawer.MeasurePreferred = availW => {
+                if (availW <= 0) availW = topDrawer.Width;
+                if (drawerMode == 2 || !topDrawer.Visible) return new Size(Math.Max(0, availW), 0);
+                if (drawerMode == 0) {
+                    bool compact = availW < Ui.S(860);
+                    return new Size(availW, (compact ? 4 : 3) * rowH + Ui.S(18));
+                }
+                return new Size(availW, measureRenameHeight(availW, false));
+            };
 
             syncTopDrawerLayout = relayout => {
                 if (drawerLayoutBusy || drawerMode == 2) return;
@@ -483,18 +506,18 @@ namespace TianGongCadSuite {
                         }
                         wantH = (headerCompact ? 4 : 3) * rowH + Ui.S(18);
                     } else if (drawerMode == 1) {
-                        wantH = measureRenameHeight(availW);
+                        wantH = measureRenameHeight(availW, true);
                     }
-                    if (topDrawer.Height != wantH) {
+                    if (topDrawer.Height != wantH && relayout) {
                         topDrawer.Height = wantH;
-                        if (relayout && mainStack != null) mainStack.Relayout();
+                        if (mainStack != null) mainStack.Relayout();
                     }
                 } finally {
                     drawerLayoutBusy = false;
                 }
             };
             topDrawer.SizeChanged += (s, e) => {
-                if (syncTopDrawerLayout != null && topDrawer.Visible) syncTopDrawerLayout(true);
+                if (syncTopDrawerLayout != null && topDrawer.Visible) syncTopDrawerLayout(false);
             };
         }
 
@@ -608,7 +631,8 @@ namespace TianGongCadSuite {
                         tbl.SetColumnSpan(outWrap, 7);
                     }
                 } finally {
-                    tbl.ResumeLayout();
+                    tbl.ResumeLayout(true);
+                    tbl.PerformLayout();
                 }
             };
             applyLayout(false);
@@ -617,7 +641,7 @@ namespace TianGongCadSuite {
             return p;
         }
 
-        Panel BuildRenameCardContent(int rowH, out Func<int, int> measureHeight) {
+        Panel BuildRenameCardContent(int rowH, out Func<int, bool, int> measureHeight) {
             var p = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Rail, Padding = Ui.SPad(10, 6, 10, 6) };
             var rowsBox = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Ui.Rail, Margin = new Padding(0) };
             rowsBox.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
@@ -697,14 +721,22 @@ namespace TianGongCadSuite {
             rowsBox.Controls.Add(r3, 0, 2);
             p.Controls.Add(rowsBox);
 
-            measureHeight = availW => {
+            measureHeight = (availW, applyRowStyles) => {
                 int innerW = Math.Max(Ui.S(200), availW - p.Padding.Horizontal);
                 int h1 = Math.Max(rowH, r1.GetPreferredSize(new Size(innerW, 0)).Height);
                 int h2 = rowH;
                 int h3 = Math.Max(rowH, r3.GetPreferredSize(new Size(innerW, 0)).Height);
-                rowsBox.RowStyles[0].Height = h1;
-                rowsBox.RowStyles[1].Height = h2;
-                rowsBox.RowStyles[2].Height = h3;
+                if (applyRowStyles) {
+                    bool changed = Math.Abs(rowsBox.RowStyles[0].Height - h1) > 0.5f
+                        || Math.Abs(rowsBox.RowStyles[1].Height - h2) > 0.5f
+                        || Math.Abs(rowsBox.RowStyles[2].Height - h3) > 0.5f;
+                    if (changed) {
+                        rowsBox.RowStyles[0].Height = h1;
+                        rowsBox.RowStyles[1].Height = h2;
+                        rowsBox.RowStyles[2].Height = h3;
+                        rowsBox.PerformLayout();
+                    }
+                }
                 return h1 + h2 + h3 + p.Padding.Vertical + Ui.S(4);
             };
             return p;
@@ -823,6 +855,7 @@ namespace TianGongCadSuite {
                 }
                 if (persist) Choices.Set("quickbom.drawer", mode.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 if (mainStack != null) mainStack.Relayout();
+                if (mode != 2 && syncTopDrawerLayout != null) syncTopDrawerLayout(false);
             } finally {
                 if (freeze) Ui.EndRedrawFreeze(mainStack);
             }
