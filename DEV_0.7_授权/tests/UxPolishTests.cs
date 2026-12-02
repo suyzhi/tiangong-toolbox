@@ -1,6 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Text;
 using System.Windows.Forms;
+using System.Xml;
 
 namespace TianGongCadSuite {
     // 0.13.3 交互与便利性优化离线验证（不启动天工 CAD）：
@@ -53,6 +58,12 @@ namespace TianGongCadSuite {
                     qb.TestForceClose();
                 }
 
+                // 2b. QuickBom 数量留空导出 + 非法数量拦阻 + Undo 还原
+                VerifyQuickBomBlankQuantity(tmpDir, f1, d1);
+
+                // 2c. QuickBom 预览默认关闭（即使 choices.tsv 已持久化 quickbom.preview = 1）
+                VerifyQuickBomPreviewDefaultsOff();
+
                 // 3. DrawingForm：添加文件、关键词过滤、只选缺图、复用
                 using (var df = new DrawingForm(null)) {
                     int added = df.TestAddFiles(new[] { f1, f2, f3, f4 }, false);
@@ -92,6 +103,7 @@ namespace TianGongCadSuite {
                 Directory.CreateDirectory(outAll);
                 File.WriteAllText(Path.Combine(stA, "a.SLDASM"), "dummy");
                 File.WriteAllText(Path.Combine(stB, "b.SLDASM"), "dummy");
+                int prevGate = TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride;
                 TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride = 0;
                 try {
                     using (var fc = new FormatConvertForm()) {
@@ -126,12 +138,194 @@ namespace TianGongCadSuite {
                         fc.Close();
                     }
                 } finally {
-                    TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride = -1;
+                    TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride = prevGate;
                 }
             } finally {
                 try { Directory.Delete(tmpDir, true); } catch { }
             }
             Console.WriteLine("UX POLISH TESTS PASSED " + passed);
+        }
+
+        static void VerifyQuickBomBlankQuantity(string modelDir, string targetModelPath, string targetDraftPath) {
+            using (var qb = new QuickBomForm(null)) {
+                qb.LoadFolder(modelDir, true);
+                var gridField = typeof(QuickBomForm).GetField("grid", BindingFlags.Instance | BindingFlags.NonPublic);
+                var undoMethod = typeof(QuickBomForm).GetMethod("PerformUndo", BindingFlags.Instance | BindingFlags.NonPublic);
+                var colQtyField = typeof(QuickBomForm).GetField("ColQty", BindingFlags.Static | BindingFlags.NonPublic);
+                var grid = (DataGridView)gridField.GetValue(qb);
+                int colQty = (int)colQtyField.GetRawConstantValue();
+                Check(grid.Columns[colQty].HeaderText != null && grid.Columns[colQty].HeaderText.Contains("数量"),
+                    "QuickBomForm ColQty column header contains 数量");
+
+                DataGridViewRow targetGridRow = null;
+                WorkbenchRow targetRow = null;
+                foreach (DataGridViewRow gr in grid.Rows) {
+                    var rr = gr.Tag as WorkbenchRow;
+                    if (rr != null && string.Equals(rr.Bom.ModelPath, targetModelPath, StringComparison.OrdinalIgnoreCase)) {
+                        targetGridRow = gr;
+                        targetRow = rr;
+                        break;
+                    }
+                }
+                Check(targetGridRow != null && targetRow != null, "QuickBomForm located target row for blank quantity regression");
+
+                // 补齐必填图号/名称/材料/类别/工程图路径，确保后续 Validate 仅检验数量字段且完全无阻塞、无警告
+                targetRow.Bom.Selected = true;
+                targetRow.Bom.DraftPath = targetDraftPath;
+                targetRow.SetPropValue("图号", "SK26.01-SD-10-001");
+                targetRow.SetPropValue("零件名称", "底座垫片");
+                targetRow.SetMaterial("Q235");
+                targetRow.Bom.Category = 4;
+
+                string origQty = targetRow.GetPropValue("数量");
+                Check(origQty == "1", "QuickBomForm initial quantity before blanking is 1 (got " + origQty + ")");
+
+                // 1. 清空数量 -> GetPropValue("") + BomRules.Validate 无任何阻塞或警告 + OpenXML E 格为空 + Undo 恢复
+                targetGridRow.Cells[colQty].Value = "";
+                Check(targetRow.GetPropValue("数量") == "", "QuickBomForm GetPropValue returns empty string after clearing quantity");
+                Check(targetRow.Bom.QuantityBlank && targetRow.Bom.Quantity == 0 && string.IsNullOrEmpty(targetRow.Bom.QuantityInvalid),
+                    "QuickBomForm blanking quantity sets QuantityBlank=true and Quantity=0");
+
+                var cleanIssues = BomRules.Validate(new[] { targetRow.Bom }, new BomOptions());
+                Check(cleanIssues.Count == 0,
+                    "BomRules.Validate passes with 0 blocking and 0 warning issues when quantity is blank (got " + cleanIssues.Count + ")");
+
+                string xlsxPath = Path.Combine(modelDir, "blank-qty-processing-list.xlsx");
+                var header = new BomHeader { Customer = "测试", ProjectCode = "SK26.01", ProjectName = "底座垫片", ListTitle = "加工件清单" };
+                BomXlsxWriter.WriteProcessingList(xlsxPath, header, new[] { targetRow.Bom }, new BomOptions());
+                Check(File.Exists(xlsxPath), "BomXlsxWriter wrote blank-quantity xlsx");
+
+                using (var za = ZipFile.OpenRead(xlsxPath)) {
+                    var entry = za.GetEntry("xl/worksheets/sheet1.xml");
+                    Check(entry != null, "Exported xlsx contains xl/worksheets/sheet1.xml");
+                    using (var sr = new StreamReader(entry.Open(), Encoding.UTF8)) {
+                        var doc = new XmlDocument();
+                        doc.LoadXml(sr.ReadToEnd());
+                        var ns = new XmlNamespaceManager(doc.NameTable);
+                        ns.AddNamespace("m", "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
+                        XmlNode cellE5 = doc.SelectSingleNode("//m:c[@r='E5']", ns);
+                        Check(cellE5 != null, "Exported sheet1.xml contains E5 quantity cell");
+                        XmlNode vNode = cellE5.SelectSingleNode("m:v", ns);
+                        string cellText = (cellE5.InnerText ?? "").Trim();
+                        Check(vNode == null && cellText.Length == 0,
+                            "Exported E5 cell is empty rather than defaulting to 1 (inner=" + cellText + ")");
+                    }
+                }
+
+                // Undo 恢复原数量
+                undoMethod.Invoke(qb, null);
+                Check(targetRow.GetPropValue("数量") == origQty && !targetRow.Bom.QuantityBlank && targetRow.Bom.Quantity == 1,
+                    "QuickBomForm Undo restores original quantity (" + targetRow.GetPropValue("数量") + ")");
+
+                // 2. 非法非数字字符串必须阻断导出
+                targetGridRow.Cells[colQty].Value = "abc";
+                Check(targetRow.GetPropValue("数量") == "abc" && targetRow.Bom.QuantityInvalid == "abc",
+                    "QuickBomForm invalid non-numeric quantity preserved as QuantityInvalid='abc'");
+                var badIssues = BomRules.Validate(new[] { targetRow.Bom }, new BomOptions());
+                bool hasBlockingInvalidQty = false;
+                for (int i = 0; i < badIssues.Count; i++) {
+                    if (badIssues[i].Blocking && badIssues[i].Message != null && badIssues[i].Message.Contains("abc")) {
+                        hasBlockingInvalidQty = true;
+                        break;
+                    }
+                }
+                Check(hasBlockingInvalidQty, "BomRules.Validate emits Blocking error for invalid non-numeric quantity 'abc'");
+
+                qb.TestForceClose();
+            }
+        }
+
+        static void VerifyQuickBomPreviewDefaultsOff() {
+            string choicesPath = SettingsFile.PathOf("choices.tsv");
+            string choicesDir = Path.GetDirectoryName(choicesPath);
+            bool hadChoices = File.Exists(choicesPath);
+            byte[] origChoicesBytes = hadChoices ? File.ReadAllBytes(choicesPath) : null;
+            int prevGate = TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride;
+
+            Type ct = typeof(Choices);
+            object syncObj = ct.GetField("sync", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            object writeSyncObj = ct.GetField("writeSync", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            FieldInfo fCache = ct.GetField("cache", BindingFlags.Static | BindingFlags.NonPublic);
+            FieldInfo fDirty = ct.GetField("dirty", BindingFlags.Static | BindingFlags.NonPublic);
+            FieldInfo fTimer = ct.GetField("flushTimer", BindingFlags.Static | BindingFlags.NonPublic);
+
+            Action resetChoicesCache = delegate() {
+                lock (syncObj) {
+                    var tm = fTimer.GetValue(null) as System.Threading.Timer;
+                    if (tm != null) {
+                        try { tm.Dispose(); } catch { }
+                        fTimer.SetValue(null, null);
+                    }
+                    fDirty.SetValue(null, false);
+                    fCache.SetValue(null, null);
+                }
+            };
+
+            try {
+                lock (writeSyncObj) {
+                    resetChoicesCache();
+                    if (!string.IsNullOrEmpty(choicesDir) && !Directory.Exists(choicesDir)) Directory.CreateDirectory(choicesDir);
+                    File.WriteAllText(choicesPath, "quickbom.preview\t1\r\n", new UTF8Encoding(false));
+                    SettingsFile.ClearUnreadable(choicesPath);
+                }
+
+                // 临时切回真实 Choices 读写状态，证明 choices.tsv 中已写有 quickbom.preview=1 时快速出清单预览仍默认关闭
+                TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride = -1;
+                Check(string.Equals(Choices.Get("quickbom.preview", "0"), "1", StringComparison.Ordinal),
+                    "Choices.Get reads quickbom.preview=1 from temporary choices.tsv");
+
+                using (var qb = new QuickBomForm(null)) {
+                    qb.ShowInTaskbar = false;
+                    qb.StartPosition = FormStartPosition.Manual;
+                    qb.Location = new System.Drawing.Point(-20000, -20000);
+
+                    var previewField = typeof(QuickBomForm).GetField("preview", BindingFlags.Instance | BindingFlags.NonPublic);
+                    var previewCtrl = (PartPreview)previewField.GetValue(qb);
+                    Button toggleBtn = FindControlByText(qb, "显示预览", "隐藏预览") as Button;
+                    Check(toggleBtn != null, "QuickBomForm exposes PartPreview toggle button");
+                    Check(!previewCtrl.Visible && toggleBtn.Text == "显示预览",
+                        "QuickBomForm preview defaults to OFF before Show() even when choices.tsv has quickbom.preview=1");
+
+                    qb.Show();
+                    Application.DoEvents();
+                    Check(!previewCtrl.Visible && toggleBtn.Text == "显示预览",
+                        "QuickBomForm preview stays OFF after Show() even when choices.tsv has quickbom.preview=1");
+
+                    toggleBtn.PerformClick();
+                    Application.DoEvents();
+                    Check(previewCtrl.Visible && toggleBtn.Text == "隐藏预览",
+                        "QuickBomForm preview toggle opens preview when explicitly clicked");
+
+                    toggleBtn.PerformClick();
+                    Application.DoEvents();
+                    Check(!previewCtrl.Visible && toggleBtn.Text == "显示预览",
+                        "QuickBomForm preview toggle closes preview again on second click");
+
+                    qb.TestForceClose();
+                }
+            } finally {
+                TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride = prevGate;
+                lock (writeSyncObj) {
+                    resetChoicesCache();
+                    if (hadChoices) {
+                        if (!string.IsNullOrEmpty(choicesDir) && !Directory.Exists(choicesDir)) Directory.CreateDirectory(choicesDir);
+                        File.WriteAllBytes(choicesPath, origChoicesBytes);
+                    } else {
+                        if (File.Exists(choicesPath)) File.Delete(choicesPath);
+                    }
+                    SettingsFile.ClearUnreadable(choicesPath);
+                }
+            }
+        }
+
+        static Control FindControlByText(Control root, string textA, string textB) {
+            if (root == null) return null;
+            if (root.Text == textA || root.Text == textB) return root;
+            foreach (Control child in root.Controls) {
+                Control hit = FindControlByText(child, textA, textB);
+                if (hit != null) return hit;
+            }
+            return null;
         }
     }
 }
