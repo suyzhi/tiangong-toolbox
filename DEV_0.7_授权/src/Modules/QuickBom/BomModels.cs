@@ -29,6 +29,8 @@ namespace TianGongCadSuite {
         public string DrawingNo = "";           // 图号（C 列，也是导出的 6 种格式文件名）
         public string Material = "";            // 材料（D 列）
         public int Quantity = 1;                // 数量（E 列）
+        public bool QuantityBlank;              // 用户主动清空数量（允许留空导出）
+        public string QuantityInvalid = "";     // 用户输入的非法数量文本（如 0 / -1 / 非整数）
         public int OccCount = 1;                // 装配里出现的实例数
         public int PropQuantity;                // 属性卡里的「数量」（0 表示未填）
         public int Category = 4;                // 八大类类别 1..8（F 列）

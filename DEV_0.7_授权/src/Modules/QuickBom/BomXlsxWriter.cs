@@ -240,7 +240,8 @@ namespace TianGongCadSuite {
                     AppendStrCell(doc, rowEl, "B" + r, "39", it.PartName, sst);
                     AppendStrCell(doc, rowEl, "C" + r, "39", it.DrawingNo, sst);
                     AppendStrCell(doc, rowEl, "D" + r, "39", it.Material, sst);
-                    AppendNumCell(doc, rowEl, "E" + r, "40", Math.Max(1, it.Quantity).ToString(CultureInfo.InvariantCulture));
+                    if (it.QuantityBlank || it.Quantity <= 0) AppendEmptyCell(doc, rowEl, "E" + r, "40");
+                    else AppendNumCell(doc, rowEl, "E" + r, "40", it.Quantity.ToString(CultureInfo.InvariantCulture));
                     AppendNumCell(doc, rowEl, "F" + r, "41", (it.Category >= 1 && it.Category <= 8 ? it.Category : 4).ToString(CultureInfo.InvariantCulture));
                     AppendStrCell(doc, rowEl, "G" + r, "39", it.SurfaceTreatment, sst);
                     AppendStrCell(doc, rowEl, "H" + r, "41", it.Batch, sst);

@@ -27,6 +27,8 @@ namespace TianGongCadSuite {
         readonly Label status = new Label();
         readonly Button write;
         readonly Timer filterDebounce = new Timer { Interval = 140 };
+        readonly ToolTip tips = new ToolTip { AutoPopDelay = 16000, InitialDelay = 300 };
+        readonly CadKeyShield keyShield;
         bool loading, busy, columnsBuilt;
         public bool Busy { get { return busy; } }
         public string BusyWhat { get { return "读写属性"; } }
@@ -49,6 +51,7 @@ namespace TianGongCadSuite {
             fields = PropCardFields.Load(SettingsFile.PathOf(PropCardFields.FileName));
             Ui.Shell(this, Product.Title("属性卡填写"), 1440, 700, 860, 480);
             FormBorderStyle = FormBorderStyle.Sizable;
+            keyShield = new CadKeyShield(this, () => busy, ResolveShieldShortcut);
 
             // ---- 0.9.0「D」：侧栏放文件来源、筛选；正文上面一行"把选中的格子填成"，下面表格；底部写入 ----
             Controls.Add(shell);
@@ -93,7 +96,7 @@ namespace TianGongCadSuite {
             // 撤销修改 = 丢掉全部没写入的格子：手一滑点到就几十格白填，先问一句
             var revert = Ui.Small("撤销修改"); revert.Click += (s, e) => {
                 int dirty = rows.Count(r => r.Dirty);
-                if (dirty == 0) return;
+                if (dirty == 0) { status.Text = "没有未写入的修改。"; status.ForeColor = Ui.Muted; return; }
                 if (MessageBox.Show(this, "丢掉 " + dirty + " 个文件里还没写入的修改？", "属性卡填写", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 foreach (var r in rows) r.Edited.Clear(); Rebuild();
             };
@@ -104,11 +107,18 @@ namespace TianGongCadSuite {
             var bar = new Panel { Height = Ui.S(62), BackColor = Ui.Bg };
             var lv = new Label { Text = "把选中的格子填成", AutoSize = false, Font = Ui.F8, ForeColor = Ui.Text2, BackColor = Ui.Bg };
             var fill = Ui.Secondary("填入", 72, 30);
-            var tip = Ui.Muted8("Ctrl+V 粘贴（可从 Excel 整块复制）· Delete 清空 · 双击改单格"); tip.BackColor = Ui.Bg;
+            string tipText = "Ctrl+V 粘贴（可从 Excel 整块复制）· Delete 清空 · 双击改单格";
+            var tip = Ui.Muted8(tipText);
+            tip.AutoSize = false; tip.AutoEllipsis = true; tip.TextAlign = ContentAlignment.MiddleLeft; tip.BackColor = Ui.Bg;
+            tips.SetToolTip(tip, tipText);
             fillBox.BorderStyle = BorderStyle.FixedSingle; fillBox.Font = Ui.F9;
             lv.SetBounds(0, 0, Ui.S(220), Ui.S(22)); fillBox.SetBounds(0, Ui.S(26), Ui.S(240), Ui.S(30));
-            fill.Location = new Point(fillBox.Right + Ui.S(10), Ui.S(25)); tip.Location = new Point(fill.Right + Ui.S(14), Ui.S(32));
+            fill.Location = new Point(fillBox.Right + Ui.S(10), Ui.S(25));
             bar.Controls.AddRange(new Control[] { lv, fillBox, fill, tip });
+            bar.Resize += (s, e) => {
+                int x = fill.Right + Ui.S(14);
+                tip.SetBounds(x, Ui.S(26), Math.Max(Ui.S(40), bar.Width - x), Ui.S(28));
+            };
             fill.Click += (s, e) => SetSelected(fillBox.Text);
             fillBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { SetSelected(fillBox.Text); e.SuppressKeyPress = true; } };
             var gridFrame = Ui.Card("", 0, "");
@@ -129,8 +139,27 @@ namespace TianGongCadSuite {
             shell.Footer.Status = status;
             status.ForeColor = Ui.Muted;
             FormClosing += OnClosing;
-            FormClosed += (s, e) => { filterDebounce.Stop(); filterDebounce.Dispose(); };
+            FormClosed += (s, e) => { keyShield.Dispose(); filterDebounce.Stop(); filterDebounce.Dispose(); tips.Dispose(); };
             UpdateStatus();
+        }
+        Action ResolveShieldShortcut(Keys keyData){
+            if (keyData == (Keys.Control | Keys.F)) return () => { if (!IsDisposed) { try { filter.Focus(); filter.SelectAll(); } catch { } } };
+            if (grid.IsCurrentCellInEditMode) return null;
+            if (keyData == (Keys.Control | Keys.V)) return Paste;
+            if (keyData == (Keys.Control | Keys.C)) return CopySelectedCells;
+            if (keyData == (Keys.Control | Keys.A)) return () => { if (!IsDisposed) grid.SelectAll(); };
+            if (keyData == Keys.Delete) return () => SetSelected("");
+            return null;
+        }
+        void CopySelectedCells(){
+            if (busy || grid.SelectedCells.Count == 0) return;
+            try {
+                var data = grid.GetClipboardContent();
+                if (data != null) {
+                    string text = data.GetText();
+                    if (!string.IsNullOrEmpty(text)) ClipboardUtil.SetText(text);
+                }
+            } catch { }
         }
         readonly WizardShell shell = new WizardShell { StepCaption = false };
         readonly PartPreview preview = new PartPreview();
@@ -163,9 +192,10 @@ namespace TianGongCadSuite {
             grid.DefaultCellStyle.SelectionForeColor = Ui.Text;
             grid.ShowCellToolTips = true;
             grid.CellBeginEdit += (s, e) => {
+                if (busy) { e.Cancel = true; return; }
                 var r = e.RowIndex >= 0 ? grid.Rows[e.RowIndex].Tag as PropCardRow : null;
-                if (r != null && r.Problem.Length > 0) { e.Cancel = true; status.Text = "这个文件读取失败，不能改（" + r.Problem + "）"; }
-                else if (r != null && r.Locked.Length > 0) { e.Cancel = true; status.Text = r.FileName + "：" + r.Locked; }
+                if (r != null && r.Problem.Length > 0) { e.Cancel = true; status.ForeColor = Ui.Warn; status.Text = "这个文件读取失败，不能改（" + r.Problem + "）"; }
+                else if (r != null && r.Locked.Length > 0) { e.Cancel = true; status.ForeColor = Ui.Warn; status.Text = r.FileName + "：" + r.Locked; }
             };
             grid.CellValueChanged += (s, e) => {
                 if (loading || e.RowIndex < 0 || e.ColumnIndex < FixedColumns) return;
@@ -180,8 +210,10 @@ namespace TianGongCadSuite {
             grid.CellClick += (s, e) => { if (e.RowIndex >= 0) ShowPreview(); };
             grid.KeyDown += (s, e) => {
                 if (e.Control && e.KeyCode == Keys.V) { Paste(); e.Handled = true; }
+                else if (e.Control && e.KeyCode == Keys.C) { CopySelectedCells(); e.Handled = true; }
                 else if (e.KeyCode == Keys.Delete) { SetSelected(""); e.Handled = true; }
             };
+            grid.SizeChanged += (s, e) => { if (!loading && columnsBuilt) ApplyFreezePane(); };
             grid.DataError += (s, e) => { e.ThrowException = false; };
             RebuildColumns();
         }
@@ -245,6 +277,7 @@ namespace TianGongCadSuite {
         void RemoveSelectedRows(){
             var drop = new HashSet<PropCardRow>();
             foreach (DataGridViewCell c in grid.SelectedCells) drop.Add((PropCardRow)grid.Rows[c.RowIndex].Tag);
+            if (drop.Count == 0) return;
             // 移掉的行里有改过没写入的：原来一声不响就丢了
             int dirty = drop.Count(r => r.Dirty);
             if (dirty > 0 && MessageBox.Show(this, "要移除的行里有 " + dirty + " 个文件改过还没写入，移除就丢掉这些修改。继续吗？", "属性卡填写",
@@ -286,16 +319,24 @@ namespace TianGongCadSuite {
                 if (firstRow >= 0 && grid.Rows.Count > 0) grid.FirstDisplayedScrollingRowIndex = Math.Min(firstRow, grid.Rows.Count - 1);
             } catch (Exception e) { Log.Write("PropCardRestoreView", e.Message); }
         }
+        void ApplyFreezePane(){
+            if (grid.Columns.Count == 0) return;
+            try {
+                bool want = !(grid.ClientSize.Width > Ui.S(200) && grid.Columns[0].Width > grid.ClientSize.Width * 0.55);
+                if (grid.Columns[0].Frozen != want) grid.Columns[0].Frozen = want;
+            } catch { }
+        }
         void RebuildColumns(){
             loading = true;
             grid.SuspendLayout();
             try {
                 grid.Rows.Clear();
                 grid.Columns.Clear();
-                AddColumn("文件", null, 230, true).Frozen = true;
+                AddColumn("文件", null, 230, true);
                 AddColumn("材料", null, 90, true);
                 foreach (var f in fields) AddColumn(f, f, 80, false);
                 Ui.FitGrid(grid);
+                ApplyFreezePane();
                 columnsBuilt = true;
             } finally { grid.ResumeLayout(); loading = false; }
         }
@@ -362,16 +403,17 @@ namespace TianGongCadSuite {
             else e.ToolTipText = "";
         }
 
-        void SetCell(DataGridViewRow gridRow, int column, string value, bool invalidate = true){
-            if (column < FixedColumns) return;
+        bool SetCell(DataGridViewRow gridRow, int column, string value, bool invalidate = true){
+            if (column < FixedColumns) return false;
             var r = (PropCardRow)gridRow.Tag;
-            if (r.Problem.Length > 0) return;   // 读失败的文件不改（见 WriteAll）
-            if (r.Locked.Length > 0) return;    // 标准件库里的共用件：整列填值、粘贴都跳过
+            if (r.Problem.Length > 0) return false;   // 读失败的文件不改（见 WriteAll）
+            if (r.Locked.Length > 0) return false;    // 标准件库里的共用件：整列填值、粘贴都跳过
             string field = (string)grid.Columns[column].Tag;
             r.Set(field, value);
             loading = true;
             try { gridRow.Cells[column].Value = r.Value(field); } finally { loading = false; }
             if (invalidate) grid.InvalidateCell(column, gridRow.Index);
+            return true;
         }
 
         void SetSelected(string value){
@@ -381,19 +423,25 @@ namespace TianGongCadSuite {
             try {
                 foreach (DataGridViewCell c in grid.SelectedCells) {
                     if (c.ColumnIndex < FixedColumns) continue;
-                    SetCell(grid.Rows[c.RowIndex], c.ColumnIndex, value, false); n++;
+                    if (SetCell(grid.Rows[c.RowIndex], c.ColumnIndex, value, false)) n++;
                 }
             } finally { grid.ResumeLayout(); }
-            if (n == 0) status.Text = "先在表里选中要填的格子（文件名、材料两列不能改）";
-            else { grid.Invalidate(); UpdateStatus(); }
+            if (n == 0) {
+                status.ForeColor = Ui.Warn;
+                status.Text = "先在表里选中可修改的格子（文件名、材料列及锁定/读取失败行不能改）";
+            } else { grid.Invalidate(); UpdateStatus(); }
         }
 
         // 一个值：填满所有选中的格子；一块值：从选区左上角开始照搬
         void Paste(){
-            string text = "";
-            try { if (Clipboard.ContainsText()) text = Clipboard.GetText(); } catch { }
+            if (busy || grid.IsCurrentCellInEditMode) return;
+            bool clipBusy;
+            string text = ClipboardUtil.GetText(out clipBusy);
             var block = PropCardFields.ParseClipboard(text);
-            if (block.Count == 0) return;
+            if (block.Count == 0) {
+                if (clipBusy) { status.ForeColor = Ui.Warn; status.Text = "剪贴板正被其他程序占用，请重试一次 Ctrl+V。"; }
+                return;
+            }
             if (block.Count == 1 && block[0].Length == 1) { SetSelected(block[0][0]); return; }
             int top = int.MaxValue, left = int.MaxValue;
             foreach (DataGridViewCell c in grid.SelectedCells) { top = Math.Min(top, c.RowIndex); left = Math.Min(left, c.ColumnIndex); }

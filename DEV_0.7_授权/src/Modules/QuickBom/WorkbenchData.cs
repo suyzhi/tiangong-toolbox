@@ -92,7 +92,11 @@ namespace TianGongCadSuite {
             if (!CanWriteProps) {
                 if (canonicalField == "零件名称") return Bom.PartName ?? "";
                 if (canonicalField == "图号") return Bom.DrawingNo ?? "";
-                if (canonicalField == "数量") return Bom.Quantity.ToString();
+                if (canonicalField == "数量") {
+                    if (!string.IsNullOrEmpty(Bom.QuantityInvalid)) return Bom.QuantityInvalid;
+                    if (Bom.QuantityBlank) return "";
+                    return Bom.Quantity > 0 ? Bom.Quantity.ToString() : "";
+                }
                 if (canonicalField == "表面处理") return Bom.SurfaceTreatment ?? "";
                 if (canonicalField == "批次") return Bom.Batch ?? "";
                 if (canonicalField == "优先等级" || canonicalField == "加工优先等级") return Bom.Priority ?? "";
@@ -101,7 +105,12 @@ namespace TianGongCadSuite {
             string v = Prop.Value(key);
             if (canonicalField == "零件名称") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.PartName;
             if (canonicalField == "图号") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.DrawingNo;
-            if (canonicalField == "数量") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.Quantity.ToString();
+            if (canonicalField == "数量") {
+                if (!string.IsNullOrEmpty(Bom.QuantityInvalid)) return Bom.QuantityInvalid;
+                if (Bom.QuantityBlank) return "";
+                if (v.Length > 0 || Prop.IsEdited(key)) return v;
+                return Bom.Quantity > 0 ? Bom.Quantity.ToString() : "";
+            }
             if (canonicalField == "表面处理") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.SurfaceTreatment;
             if (canonicalField == "批次") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.Batch;
             if (canonicalField == "优先等级" || canonicalField == "加工优先等级") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.Priority;
@@ -121,7 +130,19 @@ namespace TianGongCadSuite {
                 Bom.DrawingNo = clean;
             } else if (canonicalField == "数量") {
                 int q;
-                Bom.Quantity = int.TryParse(clean, out q) ? q : 0;
+                if (clean.Length == 0) {
+                    Bom.Quantity = 0;
+                    Bom.QuantityBlank = true;
+                    Bom.QuantityInvalid = "";
+                } else if (int.TryParse(clean, out q) && q > 0) {
+                    Bom.Quantity = q;
+                    Bom.QuantityBlank = false;
+                    Bom.QuantityInvalid = "";
+                } else {
+                    Bom.Quantity = 0;
+                    Bom.QuantityBlank = false;
+                    Bom.QuantityInvalid = clean;
+                }
             } else if (canonicalField == "表面处理") {
                 Bom.SurfaceTreatment = clean;
                 ReclassifyIfAuto();
@@ -162,7 +183,8 @@ namespace TianGongCadSuite {
             PutIfNonEmpty(d, "表面处理", GetPropValue("表面处理"));
             PutIfNonEmpty(d, "批次", GetPropValue("批次"));
             PutIfNonEmpty(d, "优先等级", GetPropValue("优先等级"));
-            if (Bom.Quantity > 0) d["数量"] = Bom.Quantity.ToString();
+            if (Bom.QuantityBlank || !string.IsNullOrEmpty(Bom.QuantityInvalid) || Bom.Quantity <= 0) d.Remove("数量");
+            else d["数量"] = Bom.Quantity.ToString();
             return d;
         }
 
@@ -179,19 +201,29 @@ namespace TianGongCadSuite {
             }
         }
 
+        string OrigPropValue(string canonicalField) {
+            string key = PropKeyFor(canonicalField);
+            string v;
+            if (Prop.Original.TryGetValue(key, out v)) return v ?? "";
+            if (Prop.Original.TryGetValue(canonicalField, out v)) return v ?? "";
+            return "";
+        }
+
         public void SyncBomFromPropOriginal() {
-            string pName = Prop.Value(PropKeyFor("零件名称"));
+            string pName = OrigPropValue("零件名称");
             if (pName.Length > 0) Bom.PartName = pName;
-            string dno = Prop.Value(PropKeyFor("图号"));
+            string dno = OrigPropValue("图号");
             Bom.DrawingNo = dno.Length > 0 ? dno : Path.GetFileNameWithoutExtension(Bom.ModelPath ?? "");
-            string qty = Prop.Value("数量");
+            Bom.QuantityBlank = false;
+            Bom.QuantityInvalid = "";
+            string qty = OrigPropValue("数量");
             int q;
             if (int.TryParse(qty, out q) && q > 0) Bom.Quantity = q;
             else Bom.Quantity = Math.Max(1, Bom.OccCount);
-            Bom.SurfaceTreatment = Prop.Value(PropKeyFor("表面处理"));
-            string batch = Prop.Value("批次");
+            Bom.SurfaceTreatment = OrigPropValue("表面处理");
+            string batch = OrigPropValue("批次");
             Bom.Batch = batch.Length > 0 ? batch : "第一批";
-            string prio = Prop.Value(PropKeyFor("优先等级"));
+            string prio = OrigPropValue("优先等级");
             Bom.Priority = prio.Length > 0 ? prio : "A";
             ReclassifyIfAuto();
         }
@@ -228,6 +260,8 @@ namespace TianGongCadSuite {
                 DrawingNo = Bom.DrawingNo,
                 Material = Bom.Material,
                 Quantity = Bom.Quantity,
+                QuantityBlank = Bom.QuantityBlank,
+                QuantityInvalid = Bom.QuantityInvalid ?? "",
                 SurfaceTreatment = Bom.SurfaceTreatment,
                 Batch = Bom.Batch,
                 Priority = Bom.Priority,
@@ -256,6 +290,8 @@ namespace TianGongCadSuite {
             Bom.DrawingNo = s.DrawingNo;
             Bom.Material = s.Material;
             Bom.Quantity = s.Quantity;
+            Bom.QuantityBlank = s.QuantityBlank;
+            Bom.QuantityInvalid = s.QuantityInvalid ?? "";
             Bom.SurfaceTreatment = s.SurfaceTreatment;
             Bom.Batch = s.Batch;
             Bom.Priority = s.Priority;
@@ -280,6 +316,8 @@ namespace TianGongCadSuite {
         public string DrawingNo = "";
         public string Material = "";
         public int Quantity;
+        public bool QuantityBlank;
+        public string QuantityInvalid = "";
         public string SurfaceTreatment = "";
         public string Batch = "";
         public string Priority = "";
@@ -640,6 +678,11 @@ namespace TianGongCadSuite {
                 return sortDir > 0 ? c : -c;
             }
             if (colKey == "prop:数量") {
+                bool qtyEmptyA = a.Bom.QuantityBlank || a.Bom.Quantity <= 0;
+                bool qtyEmptyB = b.Bom.QuantityBlank || b.Bom.Quantity <= 0;
+                if (qtyEmptyA && qtyEmptyB) return 0;
+                if (qtyEmptyA) return 1;
+                if (qtyEmptyB) return -1;
                 int c = a.Bom.Quantity.CompareTo(b.Bom.Quantity);
                 return sortDir > 0 ? c : -c;
             }

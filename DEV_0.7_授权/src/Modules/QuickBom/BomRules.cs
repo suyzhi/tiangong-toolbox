@@ -534,8 +534,10 @@ namespace TianGongCadSuite {
                 if (string.IsNullOrWhiteSpace(item.Material)) {
                     issues.Add(new BomIssue { Blocking = false, Item = item, Message = (dno.Length > 0 ? dno : item.ModelFileName) + "：材料为空" });
                 }
-                if (item.Quantity <= 0) {
-                    issues.Add(new BomIssue { Blocking = true, Item = item, Message = (dno.Length > 0 ? dno : item.ModelFileName) + "：数量必须大于 0" });
+                if (!string.IsNullOrEmpty(item.QuantityInvalid)) {
+                    issues.Add(new BomIssue { Blocking = true, Item = item, Message = (dno.Length > 0 ? dno : item.ModelFileName) + "：数量「" + item.QuantityInvalid + "」无效（请填大于 0 的整数，或直接留空）" });
+                } else if (!item.QuantityBlank && item.Quantity <= 0) {
+                    issues.Add(new BomIssue { Blocking = true, Item = item, Message = (dno.Length > 0 ? dno : item.ModelFileName) + "：数量必须大于 0（如需留空请清空单元格）" });
                 }
                 if (item.Category < 1 || item.Category > 8) {
                     issues.Add(new BomIssue { Blocking = true, Item = item, Message = (dno.Length > 0 ? dno : item.ModelFileName) + "：八大类类别必须是 1～8" });

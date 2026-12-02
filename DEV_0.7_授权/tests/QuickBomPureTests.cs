@@ -25,6 +25,7 @@ namespace TianGongCadSuite {
             TestValidation();
             TestWorkbenchSyncAndRename();
             TestWorkbenchSortFilterAndUndo();
+            TestBlankQuantity();
             TestWindowBoundsAndUxRules();
             TestProcessingListXlsx();
             TestCodeRequestXlsxAndDictionaries();
@@ -381,6 +382,123 @@ namespace TianGongCadSuite {
             var parsed = PropCardFields.ParseClipboard(tsv);
             Check(parsed.Count == 2 && parsed[0].Length == 2 && parsed[0][0] == "零件A" && parsed[0][1] == "SK-01 带Tab" && parsed[1][0] == "零件B 换行" && parsed[1][1] == "SK-02",
                 "FormatClipboardBlock + ParseClipboard roundtrips cleanly: " + tsv);
+        }
+
+        static void TestBlankQuantity() {
+            Func<string, bool> noExist = p => false;
+            var opt = new BomOptions { IncludeDraft = false, IncludeDwg = false, IncludeJpg = false, IncludePdf = false };
+
+            // 1. 清空数量 -> Blank（非 "0"、不污染 EffectiveTemplateProps、支持 Original["数量"]=="" 与缺失两种初始态）
+            var bomWithOrig = new BomItem { ModelPath = @"D:\p\B1.par", PartName = "垫片", DrawingNo = "SK-001", Material = "Q235-B", Quantity = 5, OccCount = 2, Selected = true };
+            bomWithOrig.RawCustomProps["数量"] = "5";
+            var row1 = WorkbenchRules.CreateRow(bomWithOrig, noExist);
+            row1.SetPropValue("数量", "   ");
+            Check(row1.Bom.QuantityBlank && row1.Bom.Quantity == 0 && row1.Bom.QuantityInvalid == "", "clearing 数量 sets QuantityBlank=true and Quantity=0");
+            Check(row1.GetPropValue("数量") == "", "GetPropValue(数量) returns empty string when blank");
+            Check(!row1.EffectiveTemplateProps().ContainsKey("数量"), "EffectiveTemplateProps strips stale Original[数量] when blank");
+
+            var bomEmptyOrig = new BomItem { ModelPath = @"D:\p\B2.par", PartName = "挡板", DrawingNo = "SK-002", Material = "45#", Quantity = 2, OccCount = 2, Selected = true };
+            bomEmptyOrig.RawCustomProps["数量"] = "";
+            var row2 = WorkbenchRules.CreateRow(bomEmptyOrig, noExist);
+            Check(row2.GetPropValue("数量") == "2", "explicit empty Original[数量] falls back to positive OccCount before user clears");
+            row2.SetPropValue("数量", "");
+            Check(row2.Bom.QuantityBlank && row2.GetPropValue("数量") == "", "explicit empty Original[数量] stays blank after user clears");
+
+            // 锁定行（!CanWriteProps）同样允许在表里清空和输入非法数量并正确回显
+            var lockedBom = new BomItem { ModelPath = @"C:\Program Files\NDS\Std\Pin.par", PartName = "销", DrawingNo = "PIN-01", Material = "45#", Quantity = 4, Selected = true };
+            var lockedRow = WorkbenchRules.CreateRow(lockedBom, noExist);
+            Check(!lockedRow.CanWriteProps, "Program Files row has CanWriteProps=false");
+            lockedRow.SetPropValue("数量", "");
+            Check(lockedRow.GetPropValue("数量") == "" && lockedRow.Bom.QuantityBlank, "!CanWriteProps blank quantity returns empty");
+            lockedRow.SetPropValue("数量", "bad");
+            Check(lockedRow.GetPropValue("数量") == "bad" && lockedRow.Bom.QuantityInvalid == "bad", "!CanWriteProps invalid quantity preserves input text");
+
+            // 2. 非法输入校验与恢复正常整数
+            row1.SetPropValue("数量", "0");
+            Check(!row1.Bom.QuantityBlank && row1.Bom.Quantity == 0 && row1.Bom.QuantityInvalid == "0", "0 marks QuantityInvalid='0'");
+            Check(row1.GetPropValue("数量") == "0", "GetPropValue returns invalid input text '0'");
+            row1.SetPropValue("数量", "abc");
+            Check(!row1.Bom.QuantityBlank && row1.Bom.QuantityInvalid == "abc", "'abc' marks QuantityInvalid='abc'");
+            Check(!row1.EffectiveTemplateProps().ContainsKey("数量"), "EffectiveTemplateProps strips invalid 数量");
+
+            // 3. Undo / Redo 快照（有效 <-> 留空 <-> 非法）
+            row1.SetPropValue("数量", "12");
+            Check(!row1.Bom.QuantityBlank && row1.Bom.Quantity == 12 && row1.Bom.QuantityInvalid == "", "positive int restores valid quantity");
+            var snapValid = row1.CaptureSnapshot();
+            row1.SetPropValue("数量", "");
+            var snapBlank = row1.CaptureSnapshot();
+            row1.SetPropValue("数量", "-3");
+            var snapInvalid = row1.CaptureSnapshot();
+            row1.RestoreSnapshot(snapBlank);
+            Check(row1.Bom.QuantityBlank && row1.Bom.QuantityInvalid == "" && row1.GetPropValue("数量") == "", "Undo restores blank quantity state");
+            row1.RestoreSnapshot(snapValid);
+            Check(!row1.Bom.QuantityBlank && row1.Bom.Quantity == 12 && row1.GetPropValue("数量") == "12", "Undo restores valid quantity state");
+            row1.RestoreSnapshot(snapBlank);
+            Check(row1.Bom.QuantityBlank && row1.GetPropValue("数量") == "", "Redo restores blank quantity state");
+            row1.RestoreSnapshot(snapInvalid);
+            Check(!row1.Bom.QuantityBlank && row1.Bom.QuantityInvalid == "-3" && row1.GetPropValue("数量") == "-3", "Redo restores invalid quantity state");
+
+            // SyncBomFromPropOriginal 与 RevertAllEdits 重置留空与非法状态
+            row1.SyncBomFromPropOriginal();
+            Check(!row1.Bom.QuantityBlank && row1.Bom.QuantityInvalid == "" && row1.Bom.Quantity == 5, "SyncBomFromPropOriginal resets QuantityBlank/QuantityInvalid and restores Original[数量]");
+            row1.SetPropValue("数量", "");
+            row1.RevertAllEdits();
+            Check(!row1.Bom.QuantityBlank && row1.Bom.QuantityInvalid == "" && row1.Bom.Quantity == 5 && row1.GetPropValue("数量") == "5", "RevertAllEdits clears Edited and restores Original[数量]");
+
+            // 4. 排序：空白与非法数量无论升序/降序均置底
+            var sA = WorkbenchRules.CreateRow(new BomItem { ModelPath = @"D:\p\1.par", DrawingNo = "S-1", Quantity = 10, Selected = true }, noExist);
+            var sBlank = WorkbenchRules.CreateRow(new BomItem { ModelPath = @"D:\p\2.par", DrawingNo = "S-2", Quantity = 1, Selected = true }, noExist);
+            sBlank.SetPropValue("数量", "");
+            var sB = WorkbenchRules.CreateRow(new BomItem { ModelPath = @"D:\p\3.par", DrawingNo = "S-3", Quantity = 2, Selected = true }, noExist);
+            var sInvalid = WorkbenchRules.CreateRow(new BomItem { ModelPath = @"D:\p\4.par", DrawingNo = "S-4", Quantity = 1, Selected = true }, noExist);
+            sInvalid.SetPropValue("数量", "xyz");
+            var sC = WorkbenchRules.CreateRow(new BomItem { ModelPath = @"D:\p\5.par", DrawingNo = "S-5", Quantity = 5, Selected = true }, noExist);
+            var sortList = new List<WorkbenchRow> { sA, sBlank, sB, sInvalid, sC };
+            WorkbenchRules.SortRows(sortList, "prop:数量", 1, r => "");
+            Check(sortList[0] == sB && sortList[1] == sC && sortList[2] == sA && sortList[3] == sBlank && sortList[4] == sInvalid, "prop:数量 asc sorts 2,5,10 then blank/invalid at bottom");
+            WorkbenchRules.SortRows(sortList, "prop:数量", -1, r => "");
+            Check(sortList[0] == sA && sortList[1] == sC && sortList[2] == sB && sortList[3] == sBlank && sortList[4] == sInvalid, "prop:数量 desc sorts 10,5,2 then blank/invalid at bottom");
+            var distinctQty = WorkbenchRules.DistinctColumnValues(sortList, "prop:数量", r => "");
+            Check(distinctQty.Count > 0 && distinctQty[0].Key == WorkbenchRules.BlankToken && distinctQty[0].Value == 1, "DistinctColumnValues includes blank quantity as (空白)");
+
+            // 5. 校验：留空通过（0阻塞 0警告），非法字符串 / 非正非留空阻塞
+            var blankBom = new BomItem { Selected = true, PartName = "底板", DrawingNo = "SK-100", Material = "Q235-B", Quantity = 0, QuantityBlank = true, Category = 4 };
+            var blankIssues = BomRules.Validate(new List<BomItem> { blankBom }, opt);
+            Check(blankIssues.Count == 0, "QuantityBlank=true passes validation with 0 blocking and 0 warning issues");
+
+            var invalidBom = new BomItem { Selected = true, PartName = "底板", DrawingNo = "SK-101", Material = "Q235-B", Quantity = 0, QuantityBlank = false, QuantityInvalid = "abc", Category = 4 };
+            var invIssues = BomRules.Validate(new List<BomItem> { invalidBom }, opt);
+            Check(invIssues.Any(i => i.Blocking && i.Message.Contains("数量「abc」无效")), "QuantityInvalid blocks export with expected message");
+
+            var zeroBom = new BomItem { Selected = true, PartName = "底板", DrawingNo = "SK-102", Material = "Q235-B", Quantity = 0, QuantityBlank = false, Category = 4 };
+            var zeroIssues = BomRules.Validate(new List<BomItem> { zeroBom }, opt);
+            Check(zeroIssues.Any(i => i.Blocking && i.Message.Contains("数量必须大于 0")), "non-blank Quantity<=0 blocks export with expected message");
+
+            // 6. Excel 导出：留空数量写出空 E 单元格（无 <v> 节点，绝不写成 1）
+            string tmpDir = Path.Combine(Path.GetTempPath(), "tg-bom-blankqty-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try {
+                string outFile = Path.Combine(tmpDir, "blank_qty.xlsx");
+                var items = new List<BomItem> {
+                    new BomItem { PartName = "正常件", DrawingNo = "SK-201", Material = "45#", Quantity = 10, Category = 4 },
+                    new BomItem { PartName = "留空件", DrawingNo = "SK-202", Material = "Q235-B", Quantity = 0, QuantityBlank = true, Category = 4 }
+                };
+                BomXlsxWriter.WriteProcessingList(outFile, new BomHeader { ProjectCode = "SK26.01" }, items, new BomOptions());
+                using (var z = ZipFile.OpenRead(outFile)) {
+                    string sheetXml = ReadEntry(z, "xl/worksheets/sheet1.xml");
+                    var doc = new System.Xml.XmlDocument();
+                    doc.LoadXml(sheetXml);
+                    var nsm = new System.Xml.XmlNamespaceManager(doc.NameTable);
+                    nsm.AddNamespace("m", "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
+                    var e5 = doc.SelectSingleNode("//m:c[@r='E5']/m:v", nsm);
+                    var e6Cell = doc.SelectSingleNode("//m:c[@r='E6']", nsm);
+                    var e6Val = doc.SelectSingleNode("//m:c[@r='E6']/m:v", nsm);
+                    Check(e5 != null && e5.InnerText == "10", "Excel E5 writes 10 for normal item");
+                    Check(e6Cell != null && e6Val == null, "Excel E6 writes empty cell without <v> when QuantityBlank=true");
+                }
+            } finally {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
         }
 
         static void TestWindowBoundsAndUxRules() {

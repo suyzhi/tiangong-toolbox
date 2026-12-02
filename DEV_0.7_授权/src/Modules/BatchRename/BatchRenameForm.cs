@@ -34,6 +34,8 @@ namespace TianGongCadSuite {
         readonly Dictionary<string, string[]> folderFiles = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, HashSet<string>> folderFileSets = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         readonly Timer filterDebounce = new Timer { Interval = 140 };
+        readonly ToolTip tips = new ToolTip { AutoPopDelay = 16000, InitialDelay = 300 };
+        readonly CadKeyShield keyShield;
         readonly System.Diagnostics.Stopwatch pulse = new System.Diagnostics.Stopwatch();
         void Pulse(string text){
             if (pulse.IsRunning && pulse.ElapsedMilliseconds < 200) return;
@@ -49,8 +51,9 @@ namespace TianGongCadSuite {
             app = application;
             cad = new BatchRenameCad(application);
             preview.App = application;
-            Ui.Shell(this, Product.Title(Title), 1440, 700, 860, 480);
+            Ui.Shell(this, Product.Title(Title), 1440, 700, 860, 580);
             FormBorderStyle = FormBorderStyle.Sizable;
+            keyShield = new CadKeyShield(this, () => busy, ResolveShieldShortcut);
             Controls.Add(shell);
             var page = shell.AddPage(Title, Title, "");
 
@@ -90,7 +93,7 @@ namespace TianGongCadSuite {
             // ---- 正文：三种批量生成 + 表格 ----
             var remove = Ui.Small("移除选中行"); remove.Click += (s, e) => RemoveSelectedRows();
             var revert = Ui.Small("撤销修改"); revert.Click += (s, e) => {
-                if (!rows.Any(r => r.Changed)) return;
+                if (!rows.Any(r => r.Changed)) { status.Text = "没有需要撤销的改名。"; status.ForeColor = Ui.Muted; return; }
                 if (MessageBox.Show(this, "把所有新名字恢复成原来的名字？", Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 foreach (var r in rows) r.Revert(); Rebuild();
             };
@@ -98,11 +101,33 @@ namespace TianGongCadSuite {
             shell.AddHeader(page, remove); shell.AddHeader(page, revert);
             var stack = new VerticalStack { Dock = DockStyle.Fill, Padding = new Padding(0), Gap = Ui.S(8), AutoScroll = false };
             page.Body.Controls.Add(stack);
-            // 查找替换、前后加字各占一行：原来挤在一行、不换行，窗口窄一点（1366 宽的屏幕）「前面加 / 后面加 / 加上」就被截在外面点不到
-            stack.Add(ToolRow(Label("查找"), Box(findBox, 150), Label("替换成"), Box(replaceBox, 150), Act("替换", ApplyReplace)));
-            stack.Add(ToolRow(Label("前面加"), Box(prefixBox, 150), Label("后面加"), Box(suffixBox, 150), Act("加上", ApplyAffix)));
-            var tip = Ui.Muted8("{原名} 原文件名　{序号} 01、02…（{序号:3} 三位）　{属性名} 零件的自定义属性，比如 {图号}"); tip.BackColor = Ui.Bg; tip.AutoSize = true; tip.Margin = Ui.SPad(0, 8, 0, 0);
-            stack.Add(ToolRow(Label("按模板"), Box(templateBox, 260), Act("生成", ApplyTemplate), FieldGrid.Space(12), tip));
+            // 查找替换、前后加字各占一行；窄窗时按组自动换行，避免截断输入框和按钮
+            stack.Add(ToolRow(Label("查找"), Box(findBox, 140), Label("替换成"), Box(replaceBox, 140), Act("替换", ApplyReplace)));
+            stack.Add(ToolRow(Label("前面加"), Box(prefixBox, 140), Label("后面加"), Box(suffixBox, 140), Act("加上", ApplyAffix)));
+            string tplHint = "{原名} 原文件名　{序号} 01、02…（{序号:3} 三位）　{属性名} 零件的自定义属性，比如 {图号}";
+            var tplRow = new FlowLayoutPanel {
+                Height = Ui.S(36), MinimumSize = new Size(0, Ui.S(36)), Tag = "autoheight",
+                BackColor = Ui.Bg, WrapContents = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0), Margin = new Padding(0)
+            };
+            var tplMain = new FlowLayoutPanel {
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Ui.Bg, WrapContents = false, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0), Margin = Ui.SPad(0, 0, 12, 0)
+            };
+            tplMain.Controls.AddRange(new Control[] { Label("按模板"), Box(templateBox, 220), Act("生成", ApplyTemplate) });
+            var tip = Ui.Muted8(tplHint);
+            tip.BackColor = Ui.Bg; tip.AutoSize = false; tip.AutoEllipsis = true;
+            tip.Height = Ui.S(26); tip.TextAlign = ContentAlignment.MiddleLeft; tip.Margin = Ui.SPad(0, 4, 0, 0);
+            int tipPrefW = TextRenderer.MeasureText(tplHint, Ui.F8).Width + Ui.S(8);
+            tip.Width = tipPrefW;
+            tips.SetToolTip(tip, tplHint);
+            tplRow.Controls.Add(tplMain);
+            tplRow.Controls.Add(tip);
+            tplRow.Resize += (s, e) => {
+                int avail = Math.Max(Ui.S(120), tplRow.ClientSize.Width - Ui.S(4));
+                int wantW = Math.Min(tipPrefW, avail);
+                if (tip.Width != wantW) tip.Width = wantW;
+            };
+            stack.Add(tplRow);
             findBox.KeyDown += OnEnter(ApplyReplace); replaceBox.KeyDown += OnEnter(ApplyReplace);
             prefixBox.KeyDown += OnEnter(ApplyAffix); suffixBox.KeyDown += OnEnter(ApplyAffix);
             templateBox.KeyDown += OnEnter(ApplyTemplate);
@@ -111,7 +136,10 @@ namespace TianGongCadSuite {
             BuildGrid();
             gridFrame.Controls.Add(grid);
             shell.AddHeader(page, PartPreview.Attach(gridFrame, preview, "rename.preview"));
-            var legend = new Label { Text = "选中两行以上 = 只改选中的，否则改表里筛出来的全部　·　Ctrl+V 粘贴一列新名字（可从 Excel 复制）　·　Delete 恢复原名　·　黄底 = 要改名　灰字 = 跟着主文件改的同名工程图", AutoSize = false, Height = Ui.S(36), Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Bg };
+            var legend = new Label {
+                Text = "选中两行以上 = 只改选中的，否则改表里筛出来的全部　·　Ctrl+V 粘贴一列新名字（可从 Excel 复制）　·　Delete 恢复原名　·　黄底 = 要改名　灰字 = 跟着主文件改的同名工程图",
+                AutoSize = false, Tag = "autoheight", MinimumSize = new Size(0, Ui.S(22)), Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Bg
+            };
             stack.Add(gridFrame, true); stack.Add(legend);
 
             // ---- 底部 ----
@@ -128,8 +156,32 @@ namespace TianGongCadSuite {
                 // 填了一表新名字、手一滑点了关闭（或点了功能区别的命令）：原来一声不响全丢
                 if (!quiet && e.CloseReason == CloseReason.UserClosing && !ConfirmDiscard()) e.Cancel = true;
             };
-            FormClosed += (s, e) => { cad.CancelWarm(); filterDebounce.Stop(); filterDebounce.Dispose(); };
+            FormClosed += (s, e) => { keyShield.Dispose(); cad.CancelWarm(); filterDebounce.Stop(); filterDebounce.Dispose(); tips.Dispose(); };
             UpdateStatus();
+        }
+        Action ResolveShieldShortcut(Keys keyData){
+            if (keyData == (Keys.Control | Keys.F)) return () => { if (!IsDisposed) { try { filter.Focus(); filter.SelectAll(); } catch { } } };
+            if (grid.IsCurrentCellInEditMode) return null;
+            if (keyData == (Keys.Control | Keys.V)) return Paste;
+            if (keyData == (Keys.Control | Keys.C)) return CopySelectedCells;
+            if (keyData == (Keys.Control | Keys.A)) return () => { if (!IsDisposed) grid.SelectAll(); };
+            if (keyData == Keys.Delete) return RevertSelectedRows;
+            return null;
+        }
+        void CopySelectedCells(){
+            if (busy || grid.SelectedCells.Count == 0) return;
+            try {
+                var data = grid.GetClipboardContent();
+                if (data != null) {
+                    string text = data.GetText();
+                    if (!string.IsNullOrEmpty(text)) ClipboardUtil.SetText(text);
+                }
+            } catch { }
+        }
+        void RevertSelectedRows(){
+            if (busy) return;
+            foreach (var r in SelectedRows()) r.Revert();
+            Refresh2();
         }
 
         static Label Label(string text){ return new Label { Text = text, AutoSize = true, Font = Ui.F8, ForeColor = Ui.Text2, BackColor = Ui.Bg, Margin = Ui.SPad(0, 8, 6, 0) }; }
@@ -137,7 +189,7 @@ namespace TianGongCadSuite {
         static Control Act(string text, Action click){ var b = Ui.Secondary(text, 64, 30); b.Margin = new Padding(0, 0, 0, 0); b.Click += (s, e) => click(); return b; }
         static KeyEventHandler OnEnter(Action a){ return (s, e) => { if (e.KeyCode == Keys.Enter) { a(); e.SuppressKeyPress = true; } }; }
         static Control ToolRow(params Control[] items){
-            var row = new FlowLayoutPanel { Height = Ui.S(36), BackColor = Ui.Bg, WrapContents = false, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0), Margin = new Padding(0) };
+            var row = new FlowLayoutPanel { Height = Ui.S(36), MinimumSize = new Size(0, Ui.S(36)), Tag = "autoheight", BackColor = Ui.Bg, WrapContents = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0), Margin = new Padding(0) };
             row.Controls.AddRange(items);
             return row;
         }
@@ -188,7 +240,8 @@ namespace TianGongCadSuite {
             grid.CellClick += (s, e) => { if (e.RowIndex >= 0) ShowPreview(); };
             grid.KeyDown += (s, e) => {
                 if (e.Control && e.KeyCode == Keys.V) { Paste(); e.Handled = true; }
-                else if (e.KeyCode == Keys.Delete) { foreach (var r in SelectedRows()) r.Revert(); Refresh2(); e.Handled = true; }
+                else if (e.Control && e.KeyCode == Keys.C) { CopySelectedCells(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Delete) { RevertSelectedRows(); e.Handled = true; }
             };
             grid.DataError += (s, e) => { e.ThrowException = false; };
         }
@@ -321,6 +374,7 @@ namespace TianGongCadSuite {
 
         void RemoveSelectedRows(){
             var drop = new HashSet<RenameRow>(SelectedRows(true));
+            if (drop.Count == 0) return;
             // 主行移掉了，它的跟随行一起走
             foreach (var r in rows) if (r.Master != null && drop.Contains(r.Master)) drop.Add(r);
             rows.RemoveAll(r => drop.Contains(r));
@@ -392,11 +446,14 @@ namespace TianGongCadSuite {
 
         // Ctrl+V：一个值 = 填满选中的行；一列值 = 从当前行往下依次填
         void Paste(){
-            if (grid.IsCurrentCellInEditMode) return;
-            string text = "";
-            try { if (Clipboard.ContainsText()) text = Clipboard.GetText(); } catch { }
+            if (busy || grid.IsCurrentCellInEditMode) return;
+            bool clipBusy;
+            string text = ClipboardUtil.GetText(out clipBusy);
             var block = PropCardFields.ParseClipboard(text);
-            if (block.Count == 0) return;
+            if (block.Count == 0) {
+                if (clipBusy) { status.ForeColor = Ui.Warn; status.Text = "剪贴板正被其他程序占用，请重试一次 Ctrl+V。"; }
+                return;
+            }
             // 标准件库里的 / 只读的 / 不在了的文件（灰的「不改名」行）不填：原来照样填上新名字，整批被它们挡住、还得一行行按 Delete 恢复（0.10.3）
             if (block.Count == 1) { foreach (var r in SelectedRows()) if (r.Locked.Length == 0) r.SetNewBase(block[0][0]); Refresh2(); return; }
             int top = int.MaxValue;

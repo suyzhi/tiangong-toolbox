@@ -98,6 +98,10 @@ namespace TianGongCadSuite {
         int sortDir; // 0 默认 / 1 升序 / -1 降序
         int hoveredFilterCol = -1;
         string lastPreviewPath = "";
+        int drawerMode;
+        bool headerCompact;
+        bool drawerLayoutBusy;
+        Action<bool> syncTopDrawerLayout;
 
         readonly WizardShell shell = new WizardShell { StepCaption = false };
         readonly PartPreview preview = new PartPreview();
@@ -208,7 +212,7 @@ namespace TianGongCadSuite {
             extraPropFields = WorkbenchRules.ExtraPropFields(propFields);
             foreach (var kv in WindowBoundsRules.ParseWidths(Choices.Get("quickbom.colwidths", ""))) savedColWidths[kv.Key] = kv.Value;
 
-            Ui.Shell(this, Product.Title(Title), 1520, 780, 980, 580);
+            Ui.Shell(this, Product.Title(Title), 1520, 780, 980, 620);
             FormBorderStyle = FormBorderStyle.Sizable;
             AllowDrop = true;
             DragEnter += OnFormDragEnter;
@@ -247,7 +251,7 @@ namespace TianGongCadSuite {
             InitGrid();
             RebuildGridColumns();
             gridFrame.Controls.Add(grid);
-            shell.AddHeader(page, PartPreview.Attach(gridFrame, preview, "quickbom.preview"));
+            shell.AddHeader(page, PartPreview.Attach(gridFrame, preview, "quickbom.preview", false, false));
             mainStack.Add(gridFrame, true);
 
             legendLabel = new Label {
@@ -454,16 +458,47 @@ namespace TianGongCadSuite {
                 using (var p = new Pen(Ui.Line)) e.Graphics.DrawRectangle(p, 0, 0, topDrawer.Width - 1, topDrawer.Height - 1);
             };
 
-            headerPanel = BuildHeaderCardContent(rowH);
-            renamePanel = BuildRenameCardContent(rowH);
+            Action<bool> applyHeaderLayout;
+            headerPanel = BuildHeaderCardContent(rowH, out applyHeaderLayout);
+            Func<int, int> measureRenameHeight;
+            renamePanel = BuildRenameCardContent(rowH, out measureRenameHeight);
             topDrawer.Controls.Add(headerPanel);
             topDrawer.Controls.Add(renamePanel);
             Ui.EnableDoubleBuffer(topDrawer);
             Ui.EnableDoubleBuffer(headerPanel);
             Ui.EnableDoubleBuffer(renamePanel);
+
+            syncTopDrawerLayout = relayout => {
+                if (drawerLayoutBusy || drawerMode == 2) return;
+                int availW = topDrawer.Width;
+                if (availW <= 0) return;
+                drawerLayoutBusy = true;
+                try {
+                    int wantH = topDrawer.Height;
+                    if (drawerMode == 0) {
+                        bool wantCompact = availW < Ui.S(860);
+                        if (wantCompact != headerCompact) {
+                            headerCompact = wantCompact;
+                            applyHeaderLayout(wantCompact);
+                        }
+                        wantH = (headerCompact ? 4 : 3) * rowH + Ui.S(18);
+                    } else if (drawerMode == 1) {
+                        wantH = measureRenameHeight(availW);
+                    }
+                    if (topDrawer.Height != wantH) {
+                        topDrawer.Height = wantH;
+                        if (relayout && mainStack != null) mainStack.Relayout();
+                    }
+                } finally {
+                    drawerLayoutBusy = false;
+                }
+            };
+            topDrawer.SizeChanged += (s, e) => {
+                if (syncTopDrawerLayout != null && topDrawer.Visible) syncTopDrawerLayout(true);
+            };
         }
 
-        Panel BuildHeaderCardContent(int rowH) {
+        Panel BuildHeaderCardContent(int rowH, out Action<bool> applyLayout) {
             var p = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Rail, Padding = Ui.SPad(10, 8, 10, 8) };
             var tbl = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 12, RowCount = 3, BackColor = Ui.Rail, Margin = new Padding(0) };
             int wL0 = MeasureHeaderCol("输出目录", 68);
@@ -472,94 +507,180 @@ namespace TianGongCadSuite {
             int wL6 = MeasureHeaderCol("线体号", 54);
             int wL8 = MeasureHeaderCol("工位号", 54);
             int wL10 = MeasureHeaderCol("单号", 42);
-            float[] colWidths = { wL0, 96, wL2, 92, wL4, 140, wL6, 62, wL8, 118, wL10, 118 };
-            for (int c = 0; c < 12; c++) {
-                tbl.ColumnStyles.Add(c % 2 == 0
-                    ? new ColumnStyle(SizeType.Absolute, colWidths[c])
-                    : new ColumnStyle(SizeType.Percent, colWidths[c]));
-            }
-            for (int r = 0; r < 3; r++) tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, rowH));
 
             StyleBox(tbCustomer); StyleBox(tbProjectCode); StyleBox(tbProjectName);
             StyleBox(tbLineNo); StyleBox(tbStationNo); StyleBox(tbSeqNo);
             StyleBox(tbMechNo); StyleBox(tbListTitle); StyleBox(tbEngineer);
-            StyleBox(tbRegion); StyleBox(tbOutput);
+            StyleBox(tbRegion);
+            tbOutput.BorderStyle = BorderStyle.FixedSingle;
+            tbOutput.Font = Ui.F8;
             dpIssue.Format = DateTimePickerFormat.Custom; dpIssue.CustomFormat = "yyyy/MM/dd";
             dpDelivery.Format = DateTimePickerFormat.Custom; dpDelivery.CustomFormat = "yyyy/MM/dd";
             dpIssue.Font = Ui.F8; dpIssue.Margin = Ui.SPad(0, 3, 6, 3); dpIssue.Dock = DockStyle.Fill;
             dpDelivery.Font = Ui.F8; dpDelivery.Margin = Ui.SPad(0, 3, 2, 3); dpDelivery.Dock = DockStyle.Fill;
 
-            AddField(tbl, 0, 0, "客户", tbCustomer);
-            AddField(tbl, 2, 0, "项目编号", tbProjectCode);
-            AddField(tbl, 4, 0, "项目名称", tbProjectName);
-            AddField(tbl, 6, 0, "线体号", tbLineNo);
-            AddField(tbl, 8, 0, "工位号", tbStationNo);
-            AddField(tbl, 10, 0, "单号", tbSeqNo);
-
-            AddField(tbl, 0, 1, "机构号", tbMechNo);
-            AddField(tbl, 2, 1, "清单名称", tbListTitle);
-            AddField(tbl, 4, 1, "工程师", tbEngineer);
-            AddField(tbl, 6, 1, "地区", tbRegion);
-            AddField(tbl, 8, 1, "下发", dpIssue);
-            AddField(tbl, 10, 1, "交期", dpDelivery);
-
-            tbl.Controls.Add(HeaderLabel("输出目录"), 0, 2);
-            tbl.Controls.Add(tbOutput, 1, 2);
-            tbl.SetColumnSpan(tbOutput, 10);
             var btnBrowse = Ui.Small("浏览…");
-            btnBrowse.Dock = DockStyle.Fill;
-            btnBrowse.Margin = Ui.SPad(2, 2, 0, 2);
             btnBrowse.Click += (s, e) => BrowseOutput();
-            tbl.Controls.Add(btnBrowse, 11, 2);
+            var outWrap = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Rail, Margin = Ui.SPad(0, 2, 0, 2) };
+            outWrap.Controls.Add(tbOutput);
+            outWrap.Controls.Add(btnBrowse);
+            outWrap.Resize += (s, e) => {
+                int bw = btnBrowse.Width;
+                int th = tbOutput.PreferredHeight > 0 ? tbOutput.PreferredHeight : Ui.S(24);
+                tbOutput.SetBounds(0, Math.Max(0, (outWrap.Height - th) / 2), Math.Max(Ui.S(60), outWrap.Width - bw - Ui.S(6)), th);
+                btnBrowse.SetBounds(Math.Max(0, outWrap.Width - bw), Math.Max(0, (outWrap.Height - btnBrowse.Height) / 2), bw, btnBrowse.Height);
+            };
+
+            var lCustomer = HeaderLabel("客户");
+            var lProjectCode = HeaderLabel("项目编号");
+            var lProjectName = HeaderLabel("项目名称");
+            var lLineNo = HeaderLabel("线体号");
+            var lStationNo = HeaderLabel("工位号");
+            var lSeqNo = HeaderLabel("单号");
+            var lMechNo = HeaderLabel("机构号");
+            var lListTitle = HeaderLabel("清单名称");
+            var lEngineer = HeaderLabel("工程师");
+            var lRegion = HeaderLabel("地区");
+            var lIssue = HeaderLabel("下发");
+            var lDelivery = HeaderLabel("交期");
+            var lOutput = HeaderLabel("输出目录");
+
+            applyLayout = compact => {
+                tbl.SuspendLayout();
+                try {
+                    tbl.Controls.Clear();
+                    tbl.ColumnStyles.Clear();
+                    tbl.RowStyles.Clear();
+                    if (!compact) {
+                        tbl.ColumnCount = 12;
+                        tbl.RowCount = 3;
+                        float[] colWidths = { wL0, 92, wL2, 90, wL4, 134, wL6, 60, wL8, 136, wL10, 136 };
+                        for (int c = 0; c < 12; c++) {
+                            tbl.ColumnStyles.Add(c % 2 == 0
+                                ? new ColumnStyle(SizeType.Absolute, colWidths[c])
+                                : new ColumnStyle(SizeType.Percent, colWidths[c]));
+                        }
+                        for (int r = 0; r < 3; r++) tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, rowH));
+                        tbl.Controls.Add(lCustomer, 0, 0); tbl.Controls.Add(tbCustomer, 1, 0);
+                        tbl.Controls.Add(lProjectCode, 2, 0); tbl.Controls.Add(tbProjectCode, 3, 0);
+                        tbl.Controls.Add(lProjectName, 4, 0); tbl.Controls.Add(tbProjectName, 5, 0);
+                        tbl.Controls.Add(lLineNo, 6, 0); tbl.Controls.Add(tbLineNo, 7, 0);
+                        tbl.Controls.Add(lStationNo, 8, 0); tbl.Controls.Add(tbStationNo, 9, 0);
+                        tbl.Controls.Add(lSeqNo, 10, 0); tbl.Controls.Add(tbSeqNo, 11, 0);
+
+                        tbl.Controls.Add(lMechNo, 0, 1); tbl.Controls.Add(tbMechNo, 1, 1);
+                        tbl.Controls.Add(lListTitle, 2, 1); tbl.Controls.Add(tbListTitle, 3, 1);
+                        tbl.Controls.Add(lEngineer, 4, 1); tbl.Controls.Add(tbEngineer, 5, 1);
+                        tbl.Controls.Add(lRegion, 6, 1); tbl.Controls.Add(tbRegion, 7, 1);
+                        tbl.Controls.Add(lIssue, 8, 1); tbl.Controls.Add(dpIssue, 9, 1);
+                        tbl.Controls.Add(lDelivery, 10, 1); tbl.Controls.Add(dpDelivery, 11, 1);
+
+                        tbl.Controls.Add(lOutput, 0, 2);
+                        tbl.Controls.Add(outWrap, 1, 2);
+                        tbl.SetColumnSpan(outWrap, 11);
+                    } else {
+                        tbl.ColumnCount = 8;
+                        tbl.RowCount = 4;
+                        float[] colWidths = { wL0, 74, wL2, 74, wL4, 134, wL6, 134 };
+                        for (int c = 0; c < 8; c++) {
+                            tbl.ColumnStyles.Add(c % 2 == 0
+                                ? new ColumnStyle(SizeType.Absolute, colWidths[c])
+                                : new ColumnStyle(SizeType.Percent, colWidths[c]));
+                        }
+                        for (int r = 0; r < 4; r++) tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, rowH));
+                        tbl.Controls.Add(lCustomer, 0, 0); tbl.Controls.Add(tbCustomer, 1, 0);
+                        tbl.Controls.Add(lProjectCode, 2, 0); tbl.Controls.Add(tbProjectCode, 3, 0);
+                        tbl.Controls.Add(lProjectName, 4, 0); tbl.Controls.Add(tbProjectName, 5, 0);
+                        tbl.Controls.Add(lLineNo, 6, 0); tbl.Controls.Add(tbLineNo, 7, 0);
+
+                        tbl.Controls.Add(lMechNo, 0, 1); tbl.Controls.Add(tbMechNo, 1, 1);
+                        tbl.Controls.Add(lListTitle, 2, 1); tbl.Controls.Add(tbListTitle, 3, 1);
+                        tbl.Controls.Add(lEngineer, 4, 1); tbl.Controls.Add(tbEngineer, 5, 1);
+                        tbl.Controls.Add(lStationNo, 6, 1); tbl.Controls.Add(tbStationNo, 7, 1);
+
+                        tbl.Controls.Add(lRegion, 0, 2); tbl.Controls.Add(tbRegion, 1, 2);
+                        tbl.Controls.Add(lSeqNo, 2, 2); tbl.Controls.Add(tbSeqNo, 3, 2);
+                        tbl.Controls.Add(lIssue, 4, 2); tbl.Controls.Add(dpIssue, 5, 2);
+                        tbl.Controls.Add(lDelivery, 6, 2); tbl.Controls.Add(dpDelivery, 7, 2);
+
+                        tbl.Controls.Add(lOutput, 0, 3);
+                        tbl.Controls.Add(outWrap, 1, 3);
+                        tbl.SetColumnSpan(outWrap, 7);
+                    }
+                } finally {
+                    tbl.ResumeLayout();
+                }
+            };
+            applyLayout(false);
 
             p.Controls.Add(tbl);
             return p;
         }
 
-        Panel BuildRenameCardContent(int rowH) {
+        Panel BuildRenameCardContent(int rowH, out Func<int, int> measureHeight) {
             var p = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Rail, Padding = Ui.SPad(10, 6, 10, 6) };
             var rowsBox = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Ui.Rail, Margin = new Padding(0) };
+            rowsBox.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             for (int r = 0; r < 3; r++) rowsBox.RowStyles.Add(new RowStyle(SizeType.Absolute, rowH));
 
-            // 第 1 行：查找替换 + 前后加字
-            var r1 = MakeStrip();
-            r1.Controls.AddRange(new Control[] {
-                StripLabel("查找"), StripBox(findBox, 120),
-                StripLabel("替换成"), StripBox(replaceBox, 120),
-                StripAct("替换", ApplyRenameReplace),
-                FieldGrid.Space(16),
-                StripLabel("前面加"), StripBox(prefixBox, 110),
-                StripLabel("后面加"), StripBox(suffixBox, 110),
+            // 第 1 行：查找替换 + 前后加字（宽度不足时整组折行，不截断按钮）
+            var r1 = new FlowLayoutPanel { Dock = DockStyle.Fill, BackColor = Ui.Rail, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, Margin = new Padding(0), Padding = new Padding(0) };
+            var g1 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Ui.Rail, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = Ui.SPad(0, 0, 14, 0), Padding = new Padding(0) };
+            g1.Controls.AddRange(new Control[] {
+                StripLabel("查找"), StripBox(findBox, 116),
+                StripLabel("替换成"), StripBox(replaceBox, 116),
+                StripAct("替换", ApplyRenameReplace)
+            });
+            var g2 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Ui.Rail, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0), Padding = new Padding(0) };
+            g2.Controls.AddRange(new Control[] {
+                StripLabel("前面加"), StripBox(prefixBox, 106),
+                StripLabel("后面加"), StripBox(suffixBox, 106),
                 StripAct("加上", ApplyRenameAffix)
             });
+            r1.Controls.Add(g1);
+            r1.Controls.Add(g2);
 
-            // 第 2 行：按模板生成（支持实时未写入的属性卡值！）
-            var r2 = MakeStrip();
+            // 第 2 行：按模板生成（提示文字自适应剩余宽度并带省略号与完整悬浮提示）
+            var r2 = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Rail, Margin = new Padding(0), Padding = new Padding(0) };
+            var lblTpl = new Label { Text = "按模板", AutoSize = true, Font = Ui.F8, ForeColor = Ui.Text2, BackColor = Ui.Rail };
+            templateBox.BorderStyle = BorderStyle.FixedSingle; templateBox.Font = Ui.F8; templateBox.Width = Ui.S(210);
+            var btnTplGen = Ui.Secondary("生成", 58, 28);
+            btnTplGen.Click += (s, e) => ApplyRenameTemplate();
+            string tplHintText = "{原名} 原文件名 · {序号} 01,02…（{序号:3} 三位）· {图号} / {零件名称} / {任意属性名}（支持刚改完未落盘的值）";
             var tplTip = new Label {
-                Text = "{原名} 原文件名 · {序号} 01,02…（{序号:3} 三位）· {图号} / {零件名称} / {任意属性名}（支持刚改完未落盘的值）",
-                AutoSize = true, Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Rail, Margin = Ui.SPad(10, 7, 0, 0)
+                Text = tplHintText, AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft,
+                Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Rail
             };
-            r2.Controls.AddRange(new Control[] {
-                StripLabel("按模板"), StripBox(templateBox, 230),
-                StripAct("生成", ApplyRenameTemplate),
-                tplTip
-            });
+            tips.SetToolTip(tplTip, tplHintText);
+            r2.Controls.AddRange(new Control[] { lblTpl, templateBox, btnTplGen, tplTip });
+            r2.Resize += (s, e) => {
+                int x = 0;
+                int lblW = lblTpl.PreferredSize.Width;
+                lblTpl.SetBounds(x, 0, lblW, r2.Height);
+                x += lblW + Ui.S(6);
+                int bh = templateBox.PreferredHeight > 0 ? templateBox.PreferredHeight : Ui.S(22);
+                templateBox.SetBounds(x, Math.Max(0, (r2.Height - bh) / 2), templateBox.Width, bh);
+                x += templateBox.Width + Ui.S(8);
+                btnTplGen.SetBounds(x, Math.Max(0, (r2.Height - btnTplGen.Height) / 2), btnTplGen.Width, btnTplGen.Height);
+                x += btnTplGen.Width + Ui.S(10);
+                tplTip.SetBounds(x, 0, Math.Max(Ui.S(40), r2.Width - x), r2.Height);
+            };
 
-            // 第 3 行：双向联动按钮 + 跟随与补齐开关
-            var r3 = MakeStrip();
-            var bDnoToName = Ui.Secondary("用图号 → 填新文件名", 150, 28);
-            bDnoToName.Margin = Ui.SPad(0, 2, 8, 0);
+            // 第 3 行：双向联动按钮 + 跟随与补齐开关（窄窗自动换行）
+            var r3 = new FlowLayoutPanel { Dock = DockStyle.Fill, BackColor = Ui.Rail, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, Margin = new Padding(0), Padding = new Padding(0) };
+            var bDnoToName = Ui.Secondary("用图号 → 填新文件名", 144, 28);
+            bDnoToName.Margin = Ui.SPad(0, 2, 8, 2);
             bDnoToName.Click += (s, e) => SyncDrawingNoToNewName();
 
-            var bNameToDno = Ui.Secondary("用文件名 → 填图号", 142, 28);
-            bNameToDno.Margin = Ui.SPad(0, 2, 16, 0);
+            var bNameToDno = Ui.Secondary("用文件名 → 填图号", 136, 28);
+            bNameToDno.Margin = Ui.SPad(0, 2, 12, 2);
             bNameToDno.Click += (s, e) => SyncFileNameToDrawingNo();
 
-            chkFollowRename.AutoSize = true; chkFollowRename.Font = Ui.F8; chkFollowRename.ForeColor = Ui.Text2; chkFollowRename.BackColor = Ui.Rail; chkFollowRename.Margin = Ui.SPad(0, 6, 16, 0);
+            chkFollowRename.AutoSize = true; chkFollowRename.Font = Ui.F8; chkFollowRename.ForeColor = Ui.Text2; chkFollowRename.BackColor = Ui.Rail; chkFollowRename.Margin = Ui.SPad(0, 6, 12, 2);
             Choices.Bind(chkFollowRename, "rename.follow");
             chkFollowRename.CheckedChanged += (s, e) => { if (busy) return; ValidateRenames(); RebuildGrid(); };
 
-            chkFillMissing.AutoSize = true; chkFillMissing.Font = Ui.F8; chkFillMissing.ForeColor = Ui.Text2; chkFillMissing.BackColor = Ui.Rail; chkFillMissing.Margin = Ui.SPad(0, 6, 0, 0);
+            chkFillMissing.AutoSize = true; chkFillMissing.Font = Ui.F8; chkFillMissing.ForeColor = Ui.Text2; chkFillMissing.BackColor = Ui.Rail; chkFillMissing.Margin = Ui.SPad(0, 6, 0, 2);
             Choices.Bind(chkFillMissing, "propcard.fillMissing");
             tips.SetToolTip(chkFillMissing, "写入属性卡时顺便把文件里缺的列补成空值，工程图标题栏不再显示「错误：没有参考」。");
 
@@ -575,12 +696,20 @@ namespace TianGongCadSuite {
             rowsBox.Controls.Add(r2, 0, 1);
             rowsBox.Controls.Add(r3, 0, 2);
             p.Controls.Add(rowsBox);
+
+            measureHeight = availW => {
+                int innerW = Math.Max(Ui.S(200), availW - p.Padding.Horizontal);
+                int h1 = Math.Max(rowH, r1.GetPreferredSize(new Size(innerW, 0)).Height);
+                int h2 = rowH;
+                int h3 = Math.Max(rowH, r3.GetPreferredSize(new Size(innerW, 0)).Height);
+                rowsBox.RowStyles[0].Height = h1;
+                rowsBox.RowStyles[1].Height = h2;
+                rowsBox.RowStyles[2].Height = h3;
+                return h1 + h2 + h3 + p.Padding.Vertical + Ui.S(4);
+            };
             return p;
         }
 
-        static FlowLayoutPanel MakeStrip() {
-            return new FlowLayoutPanel { Dock = DockStyle.Fill, BackColor = Ui.Rail, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0), Padding = new Padding(0) };
-        }
         static Label StripLabel(string text) {
             return new Label { Text = text, AutoSize = true, Font = Ui.F8, ForeColor = Ui.Text2, BackColor = Ui.Rail, Margin = Ui.SPad(0, 7, 4, 0) };
         }
@@ -680,6 +809,7 @@ namespace TianGongCadSuite {
         }
 
         void ApplyDrawerMode(int mode, bool persist) {
+            drawerMode = mode;
             bool freeze = mainStack != null && !preview.Visible;
             if (freeze) Ui.BeginRedrawFreeze(mainStack);
             try {
@@ -689,6 +819,7 @@ namespace TianGongCadSuite {
                     topDrawer.Visible = true;
                     headerPanel.Visible = (mode == 0);
                     renamePanel.Visible = (mode == 1);
+                    if (syncTopDrawerLayout != null) syncTopDrawerLayout(false);
                 }
                 if (persist) Choices.Set("quickbom.drawer", mode.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 if (mainStack != null) mainStack.Relayout();
@@ -741,16 +872,21 @@ namespace TianGongCadSuite {
         void ApplyFreezePanes(bool resetExisting = true) {
             if (grid.Columns.Count < FixedColCount) return;
             try {
-                if (resetExisting) {
-                    for (int i = grid.Columns.Count - 1; i >= 0; i--) if (grid.Columns[i].Frozen) grid.Columns[i].Frozen = false;
-                }
                 int target = colViewMode == 3 ? ColPartName : ColOldName;
                 if (target < 0 || target >= grid.Columns.Count || !grid.Columns[target].Visible) return;
                 int frozenW = 0;
                 for (int i = 0; i <= target; i++) if (grid.Columns[i].Visible) frozenW += grid.Columns[i].Width;
                 // 若当前可视宽度太窄（冻结区占满 65% 以上），自动不冻结以保留横向滚动空间
-                if (grid.ClientSize.Width > Ui.S(200) && frozenW > grid.ClientSize.Width * 0.65) return;
-                grid.Columns[target].Frozen = true;
+                bool wantFreeze = !(grid.ClientSize.Width > Ui.S(200) && frozenW > grid.ClientSize.Width * 0.65);
+                bool extraFrozen = false;
+                for (int i = target + 1; i < grid.Columns.Count; i++) {
+                    if (grid.Columns[i].Frozen) { extraFrozen = true; break; }
+                }
+                if (grid.Columns[target].Frozen == wantFreeze && !extraFrozen) return;
+                if (resetExisting) {
+                    for (int i = grid.Columns.Count - 1; i >= 0; i--) if (grid.Columns[i].Frozen) grid.Columns[i].Frozen = false;
+                }
+                if (wantFreeze) grid.Columns[target].Frozen = true;
             } catch { }
         }
 
@@ -798,7 +934,10 @@ namespace TianGongCadSuite {
                 if (e.RowIndex < 0 || e.RowIndex >= grid.Rows.Count) return;
                 var r = grid.Rows[e.RowIndex].Tag as WorkbenchRow;
                 if (r == null) return;
-                if (e.ColumnIndex == ColNewName && r.Rename.Locked.Length > 0) {
+                if (e.ColumnIndex == ColSel && r.IsDraftOnly) {
+                    e.Cancel = true;
+                    SetStatus(r.Rename.FileName + "：独立工程图无对应三维模型，仅支持改名，不参与出清单。", Ui.Warn);
+                } else if (e.ColumnIndex == ColNewName && r.Rename.Locked.Length > 0) {
                     e.Cancel = true;
                     SetStatus(r.Rename.FileName + "：" + r.Rename.Locked, Ui.Warn);
                 } else if (IsPropertyColumn(e.ColumnIndex) && !r.CanWriteProps && e.ColumnIndex >= FixedColCount) {
@@ -819,6 +958,7 @@ namespace TianGongCadSuite {
             grid.CellMouseDown += OnGridCellMouseDown;
             grid.ColumnDividerDoubleClick += OnGridColumnDividerDoubleClick;
             grid.ColumnWidthChanged += OnGridColumnWidthChanged;
+            grid.SizeChanged += (s, e) => { if (!rebuilding && grid.Columns.Count >= FixedColCount) ApplyFreezePanes(true); };
             grid.EditingControlShowing += OnGridEditingControlShowing;
             grid.KeyDown += OnGridKeyDown;
             grid.DataError += (s, e) => { e.ThrowException = false; };
@@ -864,7 +1004,7 @@ namespace TianGongCadSuite {
             int col = grid.CurrentCell != null ? grid.CurrentCell.ColumnIndex : -1;
             int keyCol = (col == ColMat || col == ColSurf || col == ColBatch || col == ColPrio || col == ColChange) ? col : -1;
             // 同列连续编辑跳过重设 Shell COM IAutoComplete2，避免每次点单元格卡顿
-            if (keyCol == lastAcCol) return;
+            if (keyCol == lastAcCol && (keyCol < 0 ? box.AutoCompleteMode == AutoCompleteMode.None : box.AutoCompleteMode == AutoCompleteMode.SuggestAppend)) return;
             lastAcCol = keyCol;
             if (keyCol < 0) {
                 if (box.AutoCompleteMode != AutoCompleteMode.None) box.AutoCompleteMode = AutoCompleteMode.None;
@@ -1395,6 +1535,9 @@ namespace TianGongCadSuite {
                 int n = bomCad.LoadMetricsForItems(todo, Pulse, () => stopRequested);
                 RebuildGrid();
                 SetStatus("已读取 " + n + " 个零件的尺寸与重量，并按规则重算八大类。", Ui.Ok);
+            } catch (Exception ex) {
+                Log.Write("QuickBomMetrics", ex);
+                SetStatus("读取尺寸与重量失败：" + ex.Message, Ui.Bad);
             } finally {
                 runBtn.Text = "开始出清单";
                 EndBusy();
@@ -1649,20 +1792,24 @@ namespace TianGongCadSuite {
 
         // ---- 表格渲染与实时联动 ----
 
+        static bool HasInvalidQuantity(BomItem it) {
+            return it != null && (!string.IsNullOrEmpty(it.QuantityInvalid) || (!it.QuantityBlank && it.Quantity <= 0));
+        }
+
         // 收集通过左侧状态导航 + 关键词搜索 + 列筛选（可跳过 excludeColKey 以支持级联筛选菜单）的行
         List<WorkbenchRow> CollectCandidateRows(string excludeColKey, out Dictionary<string, int> dnoCounts) {
             var list = new List<WorkbenchRow>();
             string kw = (filterBox.Text ?? "").Trim();
             dnoCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in rows) {
-                if (!r.Bom.Selected) continue;
+                if (!r.Bom.Selected || string.IsNullOrWhiteSpace(r.Bom.DrawingNo)) continue;
                 string k = BomRules.SanitizeFileName(r.Bom.DrawingNo);
                 int c; dnoCounts.TryGetValue(k, out c); dnoCounts[k] = c + 1;
             }
             foreach (var r in rows) {
                 var it = r.Bom;
-                bool dup = it.Selected && dnoCounts.ContainsKey(BomRules.SanitizeFileName(it.DrawingNo)) && dnoCounts[BomRules.SanitizeFileName(it.DrawingNo)] > 1;
-                bool hasBomIssue = it.Selected && (!it.HasDraft || string.IsNullOrWhiteSpace(it.PartName) || string.IsNullOrWhiteSpace(it.DrawingNo) || string.IsNullOrWhiteSpace(it.Material) || it.Quantity <= 0 || dup);
+                bool dup = it.Selected && !string.IsNullOrWhiteSpace(it.DrawingNo) && dnoCounts.ContainsKey(BomRules.SanitizeFileName(it.DrawingNo)) && dnoCounts[BomRules.SanitizeFileName(it.DrawingNo)] > 1;
+                bool hasBomIssue = it.Selected && (!it.HasDraft || string.IsNullOrWhiteSpace(it.PartName) || string.IsNullOrWhiteSpace(it.DrawingNo) || string.IsNullOrWhiteSpace(it.Material) || HasInvalidQuantity(it) || dup);
                 bool hasProblem = hasBomIssue || r.RenameProblem.Length > 0 || r.Prop.Problem.Length > 0;
 
                 if (stateFilter == 1 && !it.Selected) continue;
@@ -1687,7 +1834,7 @@ namespace TianGongCadSuite {
             cachedDnoCounts.Clear();
             dupDnoRows.Clear();
             foreach (var r in rows) {
-                if (!r.Bom.Selected) continue;
+                if (!r.Bom.Selected || string.IsNullOrWhiteSpace(r.Bom.DrawingNo)) continue;
                 string k = BomRules.SanitizeFileName(r.Bom.DrawingNo);
                 int c; cachedDnoCounts.TryGetValue(k, out c); cachedDnoCounts[k] = c + 1;
             }
@@ -1699,9 +1846,9 @@ namespace TianGongCadSuite {
                 if (r.RenameChanged) totalRename++;
                 if (r.PropDirty) totalPropDirty++;
                 int cnt;
-                bool dup = it.Selected && cachedDnoCounts.TryGetValue(BomRules.SanitizeFileName(it.DrawingNo), out cnt) && cnt > 1;
+                bool dup = it.Selected && !string.IsNullOrWhiteSpace(it.DrawingNo) && cachedDnoCounts.TryGetValue(BomRules.SanitizeFileName(it.DrawingNo), out cnt) && cnt > 1;
                 if (dup) dupDnoRows.Add(r);
-                bool hasBomIssue = it.Selected && (!it.HasDraft || string.IsNullOrWhiteSpace(it.PartName) || string.IsNullOrWhiteSpace(it.DrawingNo) || string.IsNullOrWhiteSpace(it.Material) || it.Quantity <= 0 || dup);
+                bool hasBomIssue = it.Selected && (!it.HasDraft || string.IsNullOrWhiteSpace(it.PartName) || string.IsNullOrWhiteSpace(it.DrawingNo) || string.IsNullOrWhiteSpace(it.Material) || HasInvalidQuantity(it) || dup);
                 if (hasBomIssue || r.RenameProblem.Length > 0 || r.Prop.Problem.Length > 0) totalAttention++;
             }
             shell.Rail.Items[0].Count = totalAll.ToString();
@@ -1855,6 +2002,12 @@ namespace TianGongCadSuite {
             UpdateFilterUi();
             UpdateActionButtons();
             UpdateSelectionSummary();
+            if (grid.Rows.Count == 0 || grid.CurrentCell == null) {
+                lastPreviewPath = "";
+                preview.ShowFile("");
+            } else if (!busy) {
+                ShowCurrentPreview();
+            }
             try { grid.Invalidate(new Rectangle(0, 0, grid.Width, grid.ColumnHeadersHeight + 2)); } catch { }
         }
 
@@ -1902,7 +2055,7 @@ namespace TianGongCadSuite {
                 } else if (col == ColMat) {
                     if (string.IsNullOrWhiteSpace(it.Material)) e.CellStyle.BackColor = Ui.WarnSoft;
                 } else if (col == ColQty) {
-                    if (it.Quantity <= 0) { e.CellStyle.BackColor = Ui.BadSoft; e.CellStyle.ForeColor = Ui.Bad; }
+                    if (HasInvalidQuantity(it)) { e.CellStyle.BackColor = Ui.BadSoft; e.CellStyle.ForeColor = Ui.Bad; }
                 }
             }
 
@@ -1927,8 +2080,14 @@ namespace TianGongCadSuite {
                 return;
             }
             if (col == ColDno && it.Selected) {
-                if (dupDnoRows.Contains(r)) { e.ToolTipText = "勾选行里存在重复图号，导出会互相覆盖"; return; }
                 if (string.IsNullOrWhiteSpace(it.DrawingNo)) { e.ToolTipText = "图号为空"; return; }
+                if (dupDnoRows.Contains(r)) { e.ToolTipText = "勾选行里存在重复图号，导出会互相覆盖"; return; }
+            }
+            if (col == ColQty && it.Selected && HasInvalidQuantity(it)) {
+                e.ToolTipText = !string.IsNullOrEmpty(it.QuantityInvalid)
+                    ? "数量「" + it.QuantityInvalid + "」无效（请填大于 0 的整数，或直接留空）"
+                    : "数量必须大于 0（如需留空请清空单元格）";
+                return;
             }
             string pf = PropFieldOfColumn(col);
             if (pf.Length > 0) {
@@ -2775,17 +2934,24 @@ namespace TianGongCadSuite {
 
         void RemoveSelectedRows() {
             if (busy) return;
-            var toRemove = new HashSet<WorkbenchRow>();
-            foreach (DataGridViewCell c in grid.SelectedCells) {
-                var r = grid.Rows[c.RowIndex].Tag as WorkbenchRow;
-                if (r != null) toRemove.Add(r);
-            }
-            if (toRemove.Count == 0) return;
+            var picked = CollectPickedRows();
+            if (picked.Count == 0) return;
+            var toRemove = new HashSet<WorkbenchRow>(picked);
             int dirty = toRemove.Count(r => r.RenameChanged || r.PropDirty);
             if (dirty > 0 && MessageBox.Show(this, "选中的行里有 " + dirty + " 个文件有未落盘的修改，移除后会丢掉。继续吗？", Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             rows.RemoveAll(toRemove.Contains);
+            PurgeRemovedFromHistory(undoStack, toRemove);
+            PurgeRemovedFromHistory(redoStack, toRemove);
             ValidateRenames();
             RebuildGrid();
+        }
+
+        static void PurgeRemovedFromHistory(List<Dictionary<WorkbenchRow, WorkbenchRowSnapshot>> stack, HashSet<WorkbenchRow> removed) {
+            for (int i = stack.Count - 1; i >= 0; i--) {
+                var snap = stack[i];
+                foreach (var r in removed) snap.Remove(r);
+                if (snap.Count == 0) stack.RemoveAt(i);
+            }
         }
 
         void ShowCurrentPreview() {
@@ -2802,7 +2968,7 @@ namespace TianGongCadSuite {
 
         void EditPropColumns() {
             if (busy) return;
-            string text = Ui.Prompt(this, "属性卡列设置", "要显示和写入的自定义属性名，用顿号或逗号隔开（留空恢复默认）", PropCardFields.Join(propFields));
+            string text = Ui.Prompt(this, "属性卡列设置", "自定义属性名，用顿号或逗号隔开（留空恢复默认）", PropCardFields.Join(propFields));
             if (text == null) return;
             var next = PropCardFields.Parse(text);
             next = next.Count > 0 ? next : new List<string>(PropCardFields.Default);
@@ -2858,23 +3024,24 @@ namespace TianGongCadSuite {
         void EditTemplates() {
             if (busy) return;
             using (var dlg = new Form()) {
-                Ui.Shell(dlg, "模板与出图设置", 660, 390, 560, 350);
+                Ui.Shell(dlg, "模板与出图设置", 680, 440, 580, 400);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false; dlg.MinimizeBox = false;
-                var body = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(18, 14, 18, 8), Gap = Ui.S(8) };
+                var body = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(18, 14, 18, 8), Gap = Ui.S(8), AutoScroll = true };
 
                 var lblDftSection = new Label { Text = "一键出图工程图模板与尺寸样式（与「一键出图」窗口共享）", AutoSize = false, Height = Ui.S(22), Font = Ui.F9B, ForeColor = Ui.Text, BackColor = Ui.Bg };
                 var hintDft = Ui.Muted8("留空默认使用 " + DrawingTemplates.DefaultFileName + "；如需换用其他图框模板，可在下方替换任意 .dft 文件（自动按模板实际图幅排版）：");
-                hintDft.AutoSize = false; hintDft.Height = Ui.S(32);
+                hintDft.AutoSize = false; hintDft.Tag = "autoheight"; hintDft.MinimumSize = new Size(0, Ui.S(24));
                 body.Add(lblDftSection);
                 body.Add(hintDft);
 
-                var tbDft = new TextBox { Text = DrawingTemplates.GetSavedCustomTemplate(), BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8, Width = Ui.S(410) };
-                body.Add(TemplateRow("工程图模板 (.dft)：", tbDft, "天工工程图模板 (*.dft)|*.dft|所有文件 (*.*)|*.*", true));
+                var tbDft = new TextBox { Text = DrawingTemplates.GetSavedCustomTemplate(), BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8 };
+                body.Add(TemplateRow(dlg, "工程图模板 (.dft)：", tbDft, "天工工程图模板 (*.dft)|*.dft|所有文件 (*.*)|*.*", true));
 
                 var styleRow = new FlowLayoutPanel { Height = Ui.S(34), FlowDirection = FlowDirection.LeftToRight, WrapContents = false, BackColor = Ui.Bg };
-                var lblStyle = new Label { Text = "出图尺寸样式：", Width = Ui.S(126), Height = Ui.S(28), TextAlign = ContentAlignment.MiddleLeft, Font = Ui.F8, ForeColor = Ui.Text2 };
-                var cbStyle = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Ui.F8, Width = Ui.S(160), Margin = Ui.SPad(0, 2, 0, 0) };
+                int styleLabelW = Math.Max(Ui.S(126), TextRenderer.MeasureText("出图尺寸样式：", Ui.F8).Width + Ui.S(10));
+                var lblStyle = new Label { Text = "出图尺寸样式：", Width = styleLabelW, Height = Ui.S(28), TextAlign = ContentAlignment.MiddleLeft, Font = Ui.F8, ForeColor = Ui.Text2 };
+                var cbStyle = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Ui.F8, Width = Ui.S(180), Margin = Ui.SPad(0, 2, 0, 0) };
                 foreach (var st in DrawingStyleRules.DimensionStyleChoices) cbStyle.Items.Add(st);
                 string curStyle = DrawingStyleRules.NormalizePreferredStyle(Choices.Get("drawing.dimstyle", DrawingStyleRules.DefaultDimensionStyle));
                 int stIdx = cbStyle.Items.IndexOf(curStyle);
@@ -2884,14 +3051,14 @@ namespace TianGongCadSuite {
 
                 var lblXlsxSection = new Label { Text = "Excel 清单模板", AutoSize = false, Height = Ui.S(24), Font = Ui.F9B, ForeColor = Ui.Text, BackColor = Ui.Bg, TextAlign = ContentAlignment.BottomLeft };
                 var hint = Ui.Muted8("留空则使用插件内置的公司标准模板（含 SK LOGO、八大类规则图、样式与 ERP 词典）。\r\n如果部门更新了模板，可在下面指定明文 .xlsx 模板路径：");
-                hint.AutoSize = false; hint.Height = Ui.S(36);
+                hint.AutoSize = false; hint.Tag = "autoheight"; hint.MinimumSize = new Size(0, Ui.S(34));
                 body.Add(lblXlsxSection);
                 body.Add(hint);
 
-                var tbList = new TextBox { Text = customListTemplate, BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8, Width = Ui.S(410) };
-                var tbCode = new TextBox { Text = customCodeTemplate, BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8, Width = Ui.S(410) };
-                body.Add(TemplateRow("加工件清单模板：", tbList, "Excel 工作簿 (*.xlsx)|*.xlsx", false));
-                body.Add(TemplateRow("编码申请表模板：", tbCode, "Excel 工作簿 (*.xlsx)|*.xlsx", false));
+                var tbList = new TextBox { Text = customListTemplate, BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8 };
+                var tbCode = new TextBox { Text = customCodeTemplate, BorderStyle = BorderStyle.FixedSingle, Font = Ui.F8 };
+                body.Add(TemplateRow(dlg, "加工件清单模板：", tbList, "Excel 工作簿 (*.xlsx)|*.xlsx", false));
+                body.Add(TemplateRow(dlg, "编码申请表模板：", tbCode, "Excel 工作簿 (*.xlsx)|*.xlsx", false));
 
                 var foot = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(56), Padding = Ui.SPad(16, 0, 16, 0) };
                 var bReset = Ui.Ghost("恢复默认模板");
@@ -2924,10 +3091,10 @@ namespace TianGongCadSuite {
             }
         }
 
-        Control TemplateRow(string label, TextBox box, string filter, bool preferDraftDir) {
-            var p = new FlowLayoutPanel { Height = Ui.S(34), FlowDirection = FlowDirection.LeftToRight, WrapContents = false, BackColor = Ui.Bg };
+        Control TemplateRow(IWin32Window dlgOwner, string label, TextBox box, string filter, bool preferDraftDir) {
+            var p = new Panel { Height = Ui.S(34), BackColor = Ui.Bg };
             int lw = Math.Max(Ui.S(126), TextRenderer.MeasureText(label, Ui.F8).Width + Ui.S(10));
-            var l = new Label { Text = label, Width = lw, Height = Ui.S(28), TextAlign = ContentAlignment.MiddleLeft, Font = Ui.F8, ForeColor = Ui.Text2 };
+            var l = new Label { Text = label, AutoSize = false, TextAlign = ContentAlignment.MiddleLeft, Font = Ui.F8, ForeColor = Ui.Text2, BackColor = Ui.Bg };
             var b = Ui.Small("选择…");
             b.Click += (s, e) => {
                 using (var fd = new OpenFileDialog { Filter = filter }) {
@@ -2938,10 +3105,17 @@ namespace TianGongCadSuite {
                         initDir = Directory.Exists(skDir) ? skDir : DrawingTemplates.Root();
                     }
                     if (!string.IsNullOrEmpty(initDir) && Directory.Exists(initDir)) fd.InitialDirectory = initDir;
-                    if (fd.ShowDialog(this) == DialogResult.OK) box.Text = fd.FileName;
+                    if (fd.ShowDialog(dlgOwner ?? this) == DialogResult.OK) box.Text = fd.FileName;
                 }
             };
             p.Controls.AddRange(new Control[] { l, box, b });
+            p.Resize += (s, e) => {
+                l.SetBounds(0, 0, lw, p.Height);
+                int bw = b.Width;
+                b.SetBounds(Math.Max(lw + Ui.S(40), p.Width - bw), Math.Max(0, (p.Height - b.Height) / 2), bw, b.Height);
+                int bh = box.PreferredHeight > 0 ? box.PreferredHeight : Ui.S(24);
+                box.SetBounds(lw + Ui.S(4), Math.Max(0, (p.Height - bh) / 2), Math.Max(Ui.S(80), b.Left - lw - Ui.S(10)), bh);
+            };
             return p;
         }
 
@@ -3223,6 +3397,7 @@ namespace TianGongCadSuite {
             Cursor = Cursors.Default;
             preview.Hold(false);
             UpdateActionButtons();
+            ShowCurrentPreview();
         }
 
 #if TG_DEV_BUILD

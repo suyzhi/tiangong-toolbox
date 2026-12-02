@@ -53,9 +53,12 @@ namespace TianGongCadSuite {
         [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hwnd);
 
         readonly Label title = new Label();
+        readonly FlowLayoutPanel bar = new FlowLayoutPanel();
+        readonly Label tip = new Label();
         readonly Panel view = new Panel();
         readonly Label hint = new Label();
         readonly PictureBox still = new PictureBox();
+        bool hintWanted = true;
         readonly Timer debounce = new Timer { Interval = 320 };
         readonly Timer settle = new Timer { Interval = 120 };
         readonly Timer check = new Timer { Interval = 700 };   // 装配显示后多久读屏判断画没画出来
@@ -89,7 +92,7 @@ namespace TianGongCadSuite {
             title.Font = Ui.F9B; title.ForeColor = Ui.Text; title.BackColor = Ui.Bg;
             title.TextAlign = ContentAlignment.MiddleLeft; title.AutoEllipsis = true;
             title.Text = "零件预览";
-            var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = Ui.S(34), BackColor = Ui.Bg, WrapContents = false, Padding = new Padding(0), Margin = new Padding(0) };
+            bar.Dock = DockStyle.Top; bar.Height = Ui.S(34); bar.BackColor = Ui.Bg; bar.WrapContents = false; bar.Padding = new Padding(0); bar.Margin = new Padding(0);
             foreach (var v in new[]{ new[]{ "等轴测", "Iso" }, new[]{ "前", "Front" }, new[]{ "上", "Top" }, new[]{ "右", "Right" } }) {
                 string type = v[1];
                 var b = Ui.Small(v[0]); b.Margin = new Padding(0, 0, Ui.S(2), 0); ((FlatButton)b).SetFore(Ui.Text2);
@@ -99,14 +102,16 @@ namespace TianGongCadSuite {
             var fit = Ui.Small("适合"); fit.Margin = new Padding(0, 0, Ui.S(2), 0); ((FlatButton)fit).SetFore(Ui.Text2);
             fit.Click += (s, e) => FitView();
             bar.Controls.Add(fit);
-            var tip = new Label { Dock = DockStyle.Bottom, Height = Ui.S(24), AutoSize = false, Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Bg,
-                Text = "拖动旋转 · 滚轮缩放 · Shift平移 · 双击适合", TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+            tip.Dock = DockStyle.Bottom; tip.Height = Ui.S(24); tip.AutoSize = false; tip.Font = Ui.F8; tip.ForeColor = Ui.Muted; tip.BackColor = Ui.Bg;
+            tip.Text = "拖动旋转 · 滚轮缩放 · Shift平移 · 双击适合"; tip.TextAlign = ContentAlignment.MiddleLeft; tip.AutoEllipsis = true;
             view.Dock = DockStyle.Fill; view.BackColor = Color.FromArgb(0xE9, 0xED, 0xF3);
             hint.Dock = DockStyle.Fill; hint.AutoSize = false; hint.TextAlign = ContentAlignment.MiddleCenter;
             hint.Font = Ui.F9; hint.ForeColor = Ui.Muted; hint.BackColor = view.BackColor; hint.Padding = Ui.SPad(16, 16, 16, 16);
             still.Dock = DockStyle.Fill; still.SizeMode = PictureBoxSizeMode.Normal; still.Visible = false; still.BackColor = view.BackColor;
             view.Controls.Add(hint); view.Controls.Add(still);
             Controls.Add(view); Controls.Add(tip); Controls.Add(bar); Controls.Add(title);
+            Resize += (s, e) => FitPreviewChrome();
+            view.Resize += (s, e) => FitPreviewChrome();
             debounce.Tick += (s, e) => { debounce.Stop(); Apply(); };
             settle.Tick += (s, e) => {
                 settle.Stop(); if (loaded.Length == 0) return; SetView("Iso"); lastShown = loaded;
@@ -119,21 +124,48 @@ namespace TianGongCadSuite {
 
         // 放到表格所在的卡片右边（中间一条可拖的分隔条），返回标题栏上的「隐藏预览 / 显示预览」按钮；开关与宽度记在 choices.tsv 的 key 下。
         // 卡片里要先放好 Dock=Fill 的表格：停靠按 Controls 倒序排，后加的预览先占右边，表格填剩下的
-        public static Button Attach(Control frame, PartPreview preview, string key){
-            var split = new Splitter { Dock = DockStyle.Right, Width = Ui.S(6), MinExtra = Ui.S(320), MinSize = Ui.S(220), BackColor = Ui.Bg };
-            int logicalW = 360;
+        public static Button Attach(Control frame, PartPreview preview, string key, bool defaultOn = true, bool persistOpen = true){
+            int minW = Ui.S(236);
+            var split = new Splitter { Dock = DockStyle.Right, Width = Ui.S(6), MinExtra = Ui.S(320), MinSize = minW, BackColor = Ui.Bg };
+            int desiredLogicalW = 360;
             int parsed;
-            if (int.TryParse(Choices.Get(key + ".w", ""), out parsed) && parsed >= 220 && parsed <= 760) logicalW = parsed;
-            preview.Dock = DockStyle.Right; preview.Width = Ui.S(logicalW);
-            split.SplitterMoved += (s, e) => {
-                if (!preview.Visible || preview.Width < Ui.S(200)) return;
-                int lw = (int)Math.Round(preview.Width / Math.Max(1f, Ui.DpiScale));
-                if (lw >= 220 && lw <= 760) Choices.Set(key + ".w", lw.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (int.TryParse(Choices.Get(key + ".w", ""), out parsed) && parsed >= 220 && parsed <= 760) desiredLogicalW = Math.Max(236, parsed);
+            preview.Dock = DockStyle.Right; preview.Width = Ui.S(desiredLogicalW);
+            bool stateOn = persistOpen ? (Choices.Get(key, defaultOn ? "1" : "0") != "0") : defaultOn;
+            bool clamping = false;
+            Action clampWidth = () => {
+                if (!stateOn || clamping || preview.IsDisposed || frame.IsDisposed || frame.ClientSize.Width <= 0) return;
+                int minLeft = Ui.S(260);
+                int maxW = Math.Max(minW, frame.ClientSize.Width - split.Width - minLeft);
+                int targetW = Math.Min(Ui.S(desiredLogicalW), maxW);
+                if (preview.Width != targetW && (preview.Width > maxW || preview.Width < targetW)) {
+                    clamping = true;
+                    try { preview.Width = targetW; } finally { clamping = false; }
+                }
             };
+            split.SplitterMoved += (s, e) => {
+                if (clamping || !stateOn || preview.Width < Ui.S(200)) return;
+                int lw = (int)Math.Round(preview.Width / Math.Max(1f, Ui.DpiScale));
+                if (lw >= 236 && lw <= 760) {
+                    desiredLogicalW = lw;
+                    Choices.Set(key + ".w", lw.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+            };
+            frame.Resize += (s, e) => clampWidth();
             frame.Controls.Add(split); frame.Controls.Add(preview);
-            var toggle = Ui.Small("隐藏预览"); ((FlatButton)toggle).SetFore(Ui.Text2);
-            Action sync = () => { bool on = Choices.Get(key, "1") != "0"; preview.Visible = on; split.Visible = on; toggle.Text = on ? "隐藏预览" : "显示预览"; };
-            toggle.Click += (s, e) => { Choices.Set(key, preview.Visible ? "0" : "1"); sync(); };
+            var toggle = Ui.Small(stateOn ? "隐藏预览" : "显示预览"); ((FlatButton)toggle).SetFore(Ui.Text2);
+            Action sync = () => {
+                preview.Visible = stateOn;
+                split.Visible = stateOn;
+                if (stateOn) clampWidth();
+                toggle.Text = stateOn ? "隐藏预览" : "显示预览";
+                Ui.FitButton(toggle);
+            };
+            toggle.Click += (s, e) => {
+                stateOn = !stateOn;
+                if (persistOpen) Choices.Set(key, stateOn ? "1" : "0");
+                sync();
+            };
             sync();
             return toggle;
         }
@@ -219,7 +251,7 @@ namespace TianGongCadSuite {
             base.Dispose(disposing);
         }
 
-        void Kick(){ debounce.Stop(); debounce.Start(); }
+        void Kick(){ if (!Visible) return; debounce.Stop(); debounce.Start(); }
 
         // 工程图显示同名的零件 / 钣金 / 装配，显示配置（.cfg）显示同名装配（批量改名里跟着改的就是这样配对的）
         static string ModelFor(string path, out string note){
@@ -303,7 +335,7 @@ namespace TianGongCadSuite {
             if (host == null || (loaded.Length == 0 && !ocxDirty)) return;
             if (keepSnapshot && host.Visible && loaded.Length > 0) {
                 Bitmap shot = Snapshot();
-                if (shot != null) { var old = still.Image; still.Image = shot; if (old != null) old.Dispose(); still.Visible = true; still.BringToFront(); hint.Visible = false; }
+                if (shot != null) { var old = still.Image; still.Image = shot; if (old != null) old.Dispose(); still.Visible = true; still.BringToFront(); hintWanted = false; hint.Visible = false; }
                 else Say("回到这个窗口就接着显示预览");
             }
             try { Set(host.Ocx, "Filename", ""); ocxDirty = false; } catch (Exception e) { Log.Write("PartPreview", "release " + e.Message); }
@@ -420,7 +452,7 @@ namespace TianGongCadSuite {
             if (!string.Equals(meshPath, file, StringComparison.OrdinalIgnoreCase)) meshView.Mesh = mesh;
             meshPath = file;
             meshView.Visible = true; meshView.BringToFront();
-            hint.Visible = false; still.Visible = false;
+            hintWanted = false; hint.Visible = false; still.Visible = false;
             if (host != null) host.Visible = false;
             string name = row.Length > 0 ? Path.GetFileName(row) : Path.GetFileName(file);
             title.Text = name + "　（预览控件画不出，按天工里的模型画）";
@@ -446,11 +478,29 @@ namespace TianGongCadSuite {
             }
             host.BringToFront();
             still.Visible = false;
-            hint.Visible = false;
+            hintWanted = false; hint.Visible = false;
+        }
+        void FitPreviewChrome(){
+            // 窄高时先收起底部操作提示，避免与顶部视角工具栏重叠，并在画布较矮时收窄上下内边距防止居中提示字被腰斩
+            bool showTip = ClientSize.Height >= title.Height + bar.Height + tip.Height + Ui.S(36);
+            if (tip.Visible != showTip) tip.Visible = showTip;
+            int vh = view.ClientSize.Height;
+            bool compact = view.IsHandleCreated && vh < Ui.S(58);
+            Padding wantPad = compact ? Ui.SPad(12, 2, 12, 2) : Ui.SPad(16, 16, 16, 16);
+            if (hint.Padding != wantPad) hint.Padding = wantPad;
+            bool showHint = hintWanted && (!view.IsHandleCreated || vh >= Ui.S(24));
+            if (hint.Visible != showHint) {
+                hint.Visible = showHint;
+                if (showHint) hint.BringToFront();
+            }
         }
         void Say(string text){
             if (meshView != null) meshView.Visible = false;
-            hint.Text = text; hint.Visible = true; hint.BringToFront();
+            hintWanted = true;
+            hint.Text = text;
+            FitPreviewChrome();
+            if (!view.IsHandleCreated && !hint.Visible) hint.Visible = true;
+            if (hint.Visible) hint.BringToFront();
             still.Visible = false;
             if (host != null) host.Visible = false;
         }
