@@ -11,7 +11,15 @@ namespace TianGongCadSuite {
         public V3 Cross(V3 b){return new V3(Y*b.Z-Z*b.Y,Z*b.X-X*b.Z,X*b.Y-Y*b.X);}
         public double Length {get{return Math.Sqrt(Dot(this));}}
         public bool Finite {get{return !(double.IsNaN(X)||double.IsNaN(Y)||double.IsNaN(Z)||double.IsInfinity(X)||double.IsInfinity(Y)||double.IsInfinity(Z));}}
-        public V3 Unit(){if(!Finite||Length<1e-12)throw new ArgumentException("无效的方向向量。");return this*(1/Length);}
+        public V3 Unit(){
+            if(!Finite)throw new ArgumentException("无效的方向向量。");
+            double scale=Math.Max(Math.Abs(X),Math.Max(Math.Abs(Y),Math.Abs(Z)));
+            if(scale<1e-12)throw new ArgumentException("无效的方向向量。");
+            double sx=X/scale,sy=Y/scale,sz=Z/scale;
+            double len=Math.Sqrt(sx*sx+sy*sy+sz*sz);
+            if(double.IsNaN(len)||double.IsInfinity(len)||len<1e-12)throw new ArgumentException("无效的方向向量。");
+            return new V3(sx/len,sy/len,sz/len);
+        }
         public V3 Canonical(){var v=Unit();var a=new[]{Math.Abs(v.X),Math.Abs(v.Y),Math.Abs(v.Z)};int i=System.Array.IndexOf(a,a.Max());return (i==0?v.X:i==1?v.Y:v.Z)<0?v*(-1):v;}
         public double[] Array(){return new[]{X,Y,Z};}
         public static V3 From(System.Array a){return new V3(Convert.ToDouble(a.GetValue(0)),Convert.ToDouble(a.GetValue(1)),Convert.ToDouble(a.GetValue(2)));}

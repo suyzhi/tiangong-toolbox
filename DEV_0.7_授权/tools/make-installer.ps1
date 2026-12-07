@@ -18,19 +18,43 @@ $root = Split-Path $PSScriptRoot -Parent          # DEV_0.7_授权
 $repo = Split-Path $root -Parent                  # 仓库根
 if(-not $Version){ $Version = (Get-Content -LiteralPath (Join-Path $root 'VERSION') -TotalCount 1).Trim() }
 
-# 打包前先跑纯逻辑测试（不需要 CAD）：测试不过就不出包，免得把回归带给用户。
+# 打包前先跑仓库静态不变量检查 + 纯逻辑测试（不需要 CAD）：测试不过就不出包，免得把回归带给用户。
 if(-not $SkipTests){
-    Write-Output '0/5 纯逻辑测试（tests\pure，需要 .NET SDK）…'
-    $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
-    if(-not $dotnet){ throw '找不到 dotnet（.NET SDK），跑不了打包前测试。装上 SDK，或确认无误后加 -SkipTests。' }
-    $pure = Join-Path $root ('tests' + [IO.Path]::DirectorySeparatorChar + 'pure')
-    Push-Location $pure
-    try { $testOut = & dotnet run 2>&1; $testExit = $LASTEXITCODE } finally { Pop-Location }
-    if($testExit -ne 0 -or -not ($testOut -match 'ALL PURE SUITES PASSED')){
-        $testOut | Select-Object -Last 30 | ForEach-Object { Write-Output ('  ' + $_) }
-        throw '纯逻辑测试没通过，不打包。'
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    $lintScript = Join-Path $PSScriptRoot 'repo-lint.py'
+    if($py -and (Test-Path -LiteralPath $lintScript)){
+        Write-Output '0a/5 仓库静态不变量检查（repo-lint.py）…'
+        & $py.Source $lintScript --check-docs
+        if($LASTEXITCODE -ne 0){ throw 'repo-lint 检查未通过，不打包。' }
     }
-    Write-Output '  纯逻辑测试全部通过'
+    Write-Output '0b/5 纯逻辑与不变量测试…'
+    $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+    if($dotnet){
+        $pure = Join-Path $root ('tests' + [IO.Path]::DirectorySeparatorChar + 'pure')
+        Push-Location $pure
+        try { $testOut = & dotnet run 2>&1; $testExit = $LASTEXITCODE } finally { Pop-Location }
+        if($testExit -ne 0 -or -not ($testOut -match 'ALL PURE SUITES PASSED')){
+            $testOut | Select-Object -Last 30 | ForEach-Object { Write-Output ('  ' + $_) }
+            throw '纯逻辑测试没通过，不打包。'
+        }
+        Write-Output '  tests\pure 纯逻辑测试全部通过'
+    } else {
+        $devCheckDir = Join-Path $env:TEMP ('tg-installer-check-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+        try {
+            & (Join-Path $PSScriptRoot 'build.ps1') -DevBuild -Version $Version -OutputDirectory $devCheckDir | Out-Null
+            if($LASTEXITCODE -and $LASTEXITCODE -ne 0){ throw '开发测试构建失败。' }
+            $pt = Join-Path $devCheckDir 'PanelTests.exe'
+            & $pt | Out-Null
+            if($LASTEXITCODE -ne 0){ throw 'PanelTests.exe 核心/纯逻辑测试未通过，不打包。' }
+            & $pt --ux-only | Out-Null
+            if($LASTEXITCODE -ne 0){ throw 'PanelTests.exe --ux-only 未通过，不打包。' }
+            & $pt --autohole-ui | Out-Null
+            if($LASTEXITCODE -ne 0){ throw 'PanelTests.exe --autohole-ui 未通过，不打包。' }
+            Write-Output '  PanelTests.exe（核心 + UX + AutoHole UI）全部通过'
+        } finally {
+            Remove-Item -LiteralPath $devCheckDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 if(-not $OutputRoot){ $OutputRoot = $repo } else { $OutputRoot = [IO.Path]::GetFullPath($OutputRoot) }
 $stamp = Get-Date -Format 'yyyyMMdd'

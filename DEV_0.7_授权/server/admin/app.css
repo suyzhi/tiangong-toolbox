@@ -225,16 +225,15 @@ input:focus, textarea:focus, .btn:focus-visible, .chip:focus-visible, .seg butto
 
 /* ---------- 档位分段（滑块跟着选中项移动） ---------- */
 .seg {
-  position: relative; display: grid; grid-template-columns: repeat(3, 1fr);
+  position: relative; display: grid; grid-template-columns: repeat(var(--seg-count, 3), 1fr);
   background: var(--panel-2); border: 1px solid var(--line); border-radius: 13px; padding: 4px;
 }
 .seg::before {
-  content: ""; position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 3);
+  content: ""; position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / var(--seg-count, 3));
   border-radius: 10px; background: var(--grad); box-shadow: var(--glow);
+  transform: translateX(calc(var(--seg-index, 0) * 100%));
   transition: transform .45s var(--spring);
 }
-.seg[data-index="1"]::before { transform: translateX(100%); }
-.seg[data-index="2"]::before { transform: translateX(200%); }
 .seg button {
   position: relative; z-index: 1; border: 0; background: transparent; color: var(--muted); font: inherit;
   font-weight: 600; padding: 8px 0; border-radius: 10px; cursor: pointer; transition: color .3s;

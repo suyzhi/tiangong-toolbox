@@ -137,8 +137,12 @@
   function renderPlans() {
     var seg = $("plan-seg");
     clear(seg);
+    seg.style.setProperty("--seg-count", String(Math.max(1, state.me.plans.length)));
     state.me.plans.forEach(function (p, i) {
-      if (p.letter === state.plan) seg.setAttribute("data-index", String(i));
+      if (p.letter === state.plan) {
+        seg.setAttribute("data-index", String(i));
+        seg.style.setProperty("--seg-index", String(i));
+      }
       seg.appendChild(h("button", {
         type: "button", role: "radio", "aria-checked": String(p.letter === state.plan), text: p.name,
         onclick: function () { state.plan = p.letter; renderPlans(); }
