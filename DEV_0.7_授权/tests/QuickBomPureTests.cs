@@ -24,6 +24,7 @@ namespace TianGongCadSuite {
             TestHeaderInferenceAndNaming();
             TestValidation();
             TestWorkbenchSyncAndRename();
+            TestWorkbenchPropCardAliasAndFallbackSync();
             TestWorkbenchSortFilterAndUndo();
             TestBlankQuantity();
             TestWindowBoundsAndUxRules();
@@ -312,6 +313,134 @@ namespace TianGongCadSuite {
             // 一键「用文件名 → 填图号」
             WorkbenchRules.SyncFileNameToDrawingNo(new[] { rPar });
             Check(rPar.Bom.DrawingNo == "SK26.01-SD-15-010" && rPar.IsPropEdited("图号"), "SyncFileNameToDrawingNo updates both Bom.DrawingNo and Prop 图号");
+        }
+
+        static void TestWorkbenchPropCardAliasAndFallbackSync() {
+            Func<string, bool> noExist = p => false;
+            var hostCardFields = new HashSet<string>(new[] {
+                "图号", "零件名", "作者", "数量", "表面处理", "项目名称", "优先等级", "批次", "版本号", "零件八大类"
+            }, StringComparer.OrdinalIgnoreCase);
+
+            // 场景 1：精确复现现场 bug —— SK零件.par 模板自带空白「零件名称」「图号」「数量」「批次」「优先等级」「加工优先等级」，
+            // 用户配置 propcard-fields.tsv 含「零件名」「作者」「优先等级」「加工优先等级」等，在表里只改了 零件名称/表面处理/作者/项目名称，
+            // 图号/数量/批次/优先等级 沿用表里已显示的默认值/文件名/实例数。
+            var userFields = new List<string> {
+                "零件名", "作者", "项目名称", "表面处理", "优先等级", "加工优先等级",
+                "批次", "版本号1", "数量", "图号", "子装配体图号", "总装配图号"
+            };
+            var bom = new BomItem {
+                Selected = true,
+                ModelPath = @"D:\proj\SK26.01-SD-15-016.par",
+                DrawingNo = "SK26.01-SD-15-016",
+                PartName = "SK26.01-SD-15-016",
+                Material = "PA6G 蓝色",
+                OccCount = 18,
+                Quantity = 18,
+                Batch = "第一批",
+                Priority = "A"
+            };
+            bom.RawCustomProps["项目名称"] = "";
+            bom.RawCustomProps["设计"] = "";
+            bom.RawCustomProps["零件名称"] = "";
+            bom.RawCustomProps["表面处理"] = "";
+            bom.RawCustomProps["数量"] = "";
+            bom.RawCustomProps["优先等级"] = "";
+            bom.RawCustomProps["加工优先等级"] = "";
+            bom.RawCustomProps["批次"] = "";
+            bom.RawCustomProps["版本号1"] = "";
+            bom.RawCustomProps["图号"] = "";
+            bom.RawCustomProps["子装配体图号"] = "";
+            bom.RawCustomProps["总装配图号"] = "";
+
+            var row = WorkbenchRules.CreateRow(bom, noExist);
+            // 未手动改任何格时，勾选行即可识别出 图号/数量/批次/优先等级 尚未写入文件，且不把纯图号文件名回退当成可自动写入的零件名
+            Check(WorkbenchRules.HasUnsyncedCoreProps(row, userFields, hostCardFields), "checked row with empty template props detects unsynced core defaults");
+            Check(WorkbenchRules.IsFieldUnsynced(row, "图号", userFields, hostCardFields), "empty 图号 with filename fallback is marked unsynced");
+            Check(WorkbenchRules.IsFieldUnsynced(row, "批次", userFields, hostCardFields), "empty 批次 with 第一批 default is marked unsynced");
+            Check(WorkbenchRules.IsFieldUnsynced(row, "优先等级", userFields, hostCardFields), "empty 优先等级 with A default is marked unsynced");
+            Check(WorkbenchRules.IsFieldUnsynced(row, "数量", userFields, hostCardFields), "empty 数量 with OccCount fallback is marked unsynced");
+            Check(!WorkbenchRules.IsFieldUnsynced(row, "零件名称", userFields, hostCardFields), "bare company drawing-no filename fallback is NOT auto-stamped into 零件名");
+
+            row.SetPropValue("零件名称", "V型块");
+            row.SetPropValue("表面处理", "无");
+            row.SetPropValue("作者", "苏英治");
+            row.SetPropValue("项目名称", "丰田雷克萨斯PACK线项目");
+
+            HashSet<string> ow;
+            var writes = WorkbenchRules.CollectPropWrites(row, userFields, true, hostCardFields, true, out ow);
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var kv in writes) map[kv.Key] = kv.Value;
+
+            Check(map.ContainsKey("零件名") && map["零件名"] == "V型块" && ow.Contains("零件名"), "writes non-empty 零件名=V型块 for TianGong Property.xml (never empty from fillMissing!)");
+            Check(map.ContainsKey("零件名称") && map["零件名称"] == "V型块" && ow.Contains("零件名称"), "also writes 零件名称=V型块 for SK drawing title block");
+            Check(map.ContainsKey("图号") && map["图号"] == "SK26.01-SD-15-016" && ow.Contains("图号"), "writes displayed fallback 图号=SK26.01-SD-15-016 and marks overwriteable");
+            Check(map.ContainsKey("数量") && map["数量"] == "18" && ow.Contains("数量"), "writes displayed OccCount 数量=18 and marks overwriteable");
+            Check(map.ContainsKey("表面处理") && map["表面处理"] == "无" && ow.Contains("表面处理"), "writes 表面处理=无");
+            Check(map.ContainsKey("批次") && map["批次"] == "第一批" && ow.Contains("批次"), "writes displayed default 批次=第一批 and marks overwriteable");
+            Check(map.ContainsKey("优先等级") && map["优先等级"] == "A" && ow.Contains("优先等级"), "writes displayed default 优先等级=A and marks overwriteable");
+            Check(map.ContainsKey("加工优先等级") && map["加工优先等级"] == "A" && ow.Contains("加工优先等级"), "also syncs sibling 加工优先等级=A");
+            Check(map.ContainsKey("作者") && map["作者"] == "苏英治" && ow.Contains("作者"), "writes 作者=苏英治");
+            Check(map.ContainsKey("项目名称") && map["项目名称"] == "丰田雷克萨斯PACK线项目" && ow.Contains("项目名称"), "writes 项目名称");
+
+            // 写回提交后，所有核心属性均已与文件同步，不再反复提示写入
+            row.Prop.Committed(writes);
+            Check(!row.PropDirty, "PropDirty cleared after Committed");
+            Check(!WorkbenchRules.HasUnsyncedCoreProps(row, userFields, hostCardFields), "HasUnsyncedCoreProps becomes false after Committed");
+            HashSet<string> owAfter;
+            Check(WorkbenchRules.CollectPropWrites(row, userFields, true, hostCardFields, true, out owAfter).Count == 0, "second CollectPropWrites returns 0 after commit");
+
+            // 场景 2：同事未改过 propcard-fields.tsv（使用默认 PropCardFields.Default，只有「零件名称」没有「零件名」），
+            // 但机器上有天工 Property.xml（含「零件名」）—— 改「零件名称」依然同时写入「零件名」与「零件名称」！
+            var defaultColleagueBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-SD-15-020.par", DrawingNo = "SK26.01-SD-15-020", PartName = "压块", Quantity = 2
+            };
+            defaultColleagueBom.RawCustomProps["零件名称"] = "";
+            defaultColleagueBom.RawCustomProps["图号"] = "";
+            var rCol = WorkbenchRules.CreateRow(defaultColleagueBom, noExist);
+            rCol.SetPropValue("零件名称", "压块");
+            HashSet<string> owCol;
+            var wCol = WorkbenchRules.CollectPropWrites(rCol, PropCardFields.Default, true, hostCardFields, true, out owCol);
+            Check(wCol.Any(kv => kv.Key == "零件名" && kv.Value == "压块") && owCol.Contains("零件名"), "default config + host Property.xml still writes 零件名");
+            Check(wCol.Any(kv => kv.Key == "零件名称" && kv.Value == "压块") && owCol.Contains("零件名称"), "default config + host Property.xml also writes 零件名称");
+
+            // 场景 3：旧版只写进了 零件名称="V型块"，零件名/图号/批次/优先等级 全空，用户重开工作台后无需再改任何格即可一键同步
+            var legacyBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-SD-15-016.par", DrawingNo = "SK26.01-SD-15-016", PartName = "V型块", Quantity = 18
+            };
+            legacyBom.RawCustomProps["零件名称"] = "V型块";
+            legacyBom.RawCustomProps["图号"] = "";
+            legacyBom.RawCustomProps["批次"] = "";
+            legacyBom.RawCustomProps["优先等级"] = "";
+            legacyBom.RawCustomProps["数量"] = "18";
+            var rLegacy = WorkbenchRules.CreateRow(legacyBom, noExist);
+            Check(!rLegacy.PropDirty, "legacy row not marked PropDirty on load (ConfirmDiscard stays silent)");
+            Check(WorkbenchRules.HasUnsyncedCoreProps(rLegacy, userFields, hostCardFields), "legacy row with missing 零件名/图号/批次/优先等级 detected as unsynced");
+            HashSet<string> owLeg;
+            var wLeg = WorkbenchRules.CollectPropWrites(rLegacy, userFields, false, hostCardFields, true, out owLeg);
+            Check(wLeg.Any(kv => kv.Key == "零件名" && kv.Value == "V型块"), "syncs existing 零件名称=V型块 into missing 零件名 without manual re-edit");
+            Check(wLeg.Any(kv => kv.Key == "图号" && kv.Value == "SK26.01-SD-15-016"), "syncs filename 图号 without manual re-edit");
+            Check(wLeg.Any(kv => kv.Key == "批次" && kv.Value == "第一批"), "syncs 批次=第一批 without manual re-edit");
+            Check(wLeg.Any(kv => kv.Key == "优先等级" && kv.Value == "A"), "syncs 优先等级=A without manual re-edit");
+
+            // 场景 4：文件同时有 零件名称="" 和 零件名="旧V型块" —— 读取优先非空别名，修改与撤销均正确
+            var dualBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-SD-15-021.par", DrawingNo = "SK26.01-SD-15-021", PartName = "旧V型块", Quantity = 1
+            };
+            dualBom.RawCustomProps["零件名称"] = "";
+            dualBom.RawCustomProps["零件名"] = "旧V型块";
+            var rDual = WorkbenchRules.CreateRow(dualBom, noExist);
+            Check(rDual.PropKeyFor("零件名称") == "零件名", "PropKeyFor prefers non-empty alias 零件名 over empty 零件名称");
+            Check(rDual.PropKeyFor("零件名") == "零件名", "PropKeyFor is symmetric for 零件名 and 零件名称");
+            rDual.SetPropValue("零件名称", "新V型块");
+            rDual.RevertAllEdits();
+            Check(rDual.Bom.PartName == "旧V型块" && rDual.GetPropValue("零件名称") == "旧V型块", "RevertAllEdits restores non-empty alias value 旧V型块");
+
+            // 场景 5：锁定标准件绝不触发同步写入
+            var lockedBom = new BomItem { Selected = true, ModelPath = @"C:\Standard Parts\M8.par", DrawingNo = "M8", PartName = "螺钉", Quantity = 4 };
+            var rLocked = WorkbenchRules.CreateRow(lockedBom, noExist);
+            Check(!WorkbenchRules.HasUnsyncedCoreProps(rLocked, userFields, hostCardFields), "locked standard part never marked unsynced");
+            HashSet<string> owLocked;
+            Check(WorkbenchRules.CollectPropWrites(rLocked, userFields, true, hostCardFields, true, out owLocked).Count == 0, "locked standard part produces 0 writes");
         }
 
         static void TestWorkbenchSortFilterAndUndo() {

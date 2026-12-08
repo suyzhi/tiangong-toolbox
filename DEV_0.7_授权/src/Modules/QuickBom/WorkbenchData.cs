@@ -50,43 +50,45 @@ namespace TianGongCadSuite {
             }
         }
 
-        // 文件里实际对应的 Custom 属性键名（兼容 .asm 常用的「零件名」与 .par 的「零件名称」等）
-        public string PropKeyFor(string canonicalField) {
-            if (canonicalField == "零件名称") {
-                if (Prop.Has("零件名称") || Prop.IsEdited("零件名称")) return "零件名称";
-                if (Prop.Has("零件名") || Prop.IsEdited("零件名")) return "零件名";
-                return "零件名称";
+        // 文件里实际对应的 Custom 属性键名（双向对称兼容别名组：零件名称/零件名、图号/零件图号、表面处理/材料处理、优先等级/加工优先等级）。
+        // 优先顺序：已编辑的别名 > 文件里有非空原值的别名 > 文件里已存在的别名 > 规范字段名。
+        public string PropKeyFor(string field) {
+            string canonical = WorkbenchRules.CanonicalCoreField(field);
+            var aliases = WorkbenchRules.CoreAliasGroup(canonical);
+            if (aliases.Length <= 1) return canonical;
+            for (int i = 0; i < aliases.Length; i++) {
+                if (Prop.IsEdited(aliases[i])) return aliases[i];
             }
-            if (canonicalField == "图号") {
-                if (Prop.Has("图号") || Prop.IsEdited("图号")) return "图号";
-                if (Prop.Has("零件图号") || Prop.IsEdited("零件图号")) return "零件图号";
-                return "图号";
+            for (int i = 0; i < aliases.Length; i++) {
+                string v;
+                if (Prop.Original.TryGetValue(aliases[i], out v) && !string.IsNullOrWhiteSpace(v)) return aliases[i];
             }
-            if (canonicalField == "表面处理") {
-                if (Prop.Has("表面处理") || Prop.IsEdited("表面处理")) return "表面处理";
-                if (Prop.Has("材料处理") || Prop.IsEdited("材料处理")) return "材料处理";
-                return "表面处理";
+            for (int i = 0; i < aliases.Length; i++) {
+                if (Prop.Has(aliases[i])) return aliases[i];
             }
-            if (canonicalField == "优先等级" || canonicalField == "加工优先等级") {
-                if (Prop.Has("优先等级") || Prop.IsEdited("优先等级")) return "优先等级";
-                if (Prop.Has("加工优先等级") || Prop.IsEdited("加工优先等级")) return "加工优先等级";
-                return canonicalField;
-            }
-            return canonicalField;
+            return canonical;
         }
 
-        public bool IsPropMissing(string canonicalField) {
+        public bool IsPropMissing(string field) {
             if (IsDraftOnly || Prop.Problem.Length > 0) return false;
-            string key = PropKeyFor(canonicalField);
-            return !Prop.Has(key) && !Prop.IsEdited(key);
+            var aliases = WorkbenchRules.CoreAliasGroup(WorkbenchRules.CanonicalCoreField(field));
+            for (int i = 0; i < aliases.Length; i++) {
+                if (Prop.Has(aliases[i]) || Prop.IsEdited(aliases[i])) return false;
+            }
+            return true;
         }
 
-        public bool IsPropEdited(string canonicalField) {
+        public bool IsPropEdited(string field) {
             if (IsDraftOnly) return false;
-            return Prop.IsEdited(PropKeyFor(canonicalField));
+            var aliases = WorkbenchRules.CoreAliasGroup(WorkbenchRules.CanonicalCoreField(field));
+            for (int i = 0; i < aliases.Length; i++) {
+                if (Prop.IsEdited(aliases[i])) return true;
+            }
+            return false;
         }
 
-        public string GetPropValue(string canonicalField) {
+        public string GetPropValue(string field) {
+            string canonicalField = WorkbenchRules.CanonicalCoreField(field);
             // 锁定 / 读取失败 / 仅工程图行不能写回文件属性卡，但允许在表里修改核心 6 列供清单导出：
             // 此时直接读 Bom.*，避免改完马上弹回 Prop.Original 旧值造成屏幕显示与导出 Excel 脑裂。
             if (!CanWriteProps) {
@@ -99,29 +101,38 @@ namespace TianGongCadSuite {
                 }
                 if (canonicalField == "表面处理") return Bom.SurfaceTreatment ?? "";
                 if (canonicalField == "批次") return Bom.Batch ?? "";
-                if (canonicalField == "优先等级" || canonicalField == "加工优先等级") return Bom.Priority ?? "";
+                if (canonicalField == "优先等级") return Bom.Priority ?? "";
             }
             string key = PropKeyFor(canonicalField);
             string v = Prop.Value(key);
-            if (canonicalField == "零件名称") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.PartName;
-            if (canonicalField == "图号") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.DrawingNo;
+            bool edited = IsPropEdited(canonicalField);
+            if (canonicalField == "零件名称") return v.Length > 0 || edited ? v : Bom.PartName;
+            if (canonicalField == "图号") return v.Length > 0 || edited ? v : Bom.DrawingNo;
             if (canonicalField == "数量") {
                 if (!string.IsNullOrEmpty(Bom.QuantityInvalid)) return Bom.QuantityInvalid;
                 if (Bom.QuantityBlank) return "";
-                if (v.Length > 0 || Prop.IsEdited(key)) return v;
+                if (v.Length > 0 || edited) return v;
                 return Bom.Quantity > 0 ? Bom.Quantity.ToString() : "";
             }
-            if (canonicalField == "表面处理") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.SurfaceTreatment;
-            if (canonicalField == "批次") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.Batch;
-            if (canonicalField == "优先等级" || canonicalField == "加工优先等级") return v.Length > 0 || Prop.IsEdited(key) ? v : Bom.Priority;
+            if (canonicalField == "表面处理") return v.Length > 0 || edited ? v : Bom.SurfaceTreatment;
+            if (canonicalField == "批次") return v.Length > 0 || edited ? v : Bom.Batch;
+            if (canonicalField == "优先等级") return v.Length > 0 || edited ? v : Bom.Priority;
             return v;
         }
 
         // 修改任一属性格：同时记录到属性卡待写入队列 + 实时同步到清单项（并按需重算八大类）
-        public void SetPropValue(string canonicalField, string value) {
+        public void SetPropValue(string field, string value) {
+            string canonicalField = WorkbenchRules.CanonicalCoreField(field);
             string clean = PropCardRow.Clean(value);
             string key = PropKeyFor(canonicalField);
-            if (CanWriteProps) Prop.Set(key, clean);
+            if (CanWriteProps) {
+                Prop.Set(key, clean);
+                // 清理同组其它别名的残留编辑键，避免同一核心列在 Edited 里分裂成多个冲突键
+                var aliases = WorkbenchRules.CoreAliasGroup(canonicalField);
+                for (int i = 0; i < aliases.Length; i++) {
+                    if (!string.Equals(aliases[i], key, StringComparison.Ordinal)) Prop.Edited.Remove(aliases[i]);
+                }
+            }
 
             if (canonicalField == "零件名称") {
                 Bom.PartName = clean;
@@ -148,9 +159,9 @@ namespace TianGongCadSuite {
                 ReclassifyIfAuto();
             } else if (canonicalField == "批次") {
                 Bom.Batch = clean;
-            } else if (canonicalField == "优先等级" || canonicalField == "加工优先等级") {
+            } else if (canonicalField == "优先等级") {
                 Bom.Priority = clean;
-            } else if (canonicalField == "设计") {
+            } else if (canonicalField == "设计" || canonicalField == "作者") {
                 Bom.DesignerHint = clean;
             } else if (canonicalField == "项目名称") {
                 Bom.ProjectNameHint = clean;
@@ -201,11 +212,15 @@ namespace TianGongCadSuite {
             }
         }
 
-        string OrigPropValue(string canonicalField) {
-            string key = PropKeyFor(canonicalField);
-            string v;
-            if (Prop.Original.TryGetValue(key, out v)) return v ?? "";
-            if (Prop.Original.TryGetValue(canonicalField, out v)) return v ?? "";
+        string OrigPropValue(string field) {
+            string canonical = WorkbenchRules.CanonicalCoreField(field);
+            var aliases = WorkbenchRules.CoreAliasGroup(canonical);
+            for (int i = 0; i < aliases.Length; i++) {
+                string v;
+                if (Prop.Original.TryGetValue(aliases[i], out v) && !string.IsNullOrWhiteSpace(v)) return v.Trim();
+            }
+            string raw;
+            if (Prop.Original.TryGetValue(canonical, out raw)) return raw ?? "";
             return "";
         }
 
@@ -342,6 +357,35 @@ namespace TianGongCadSuite {
         static readonly string[] CoreSharedPropAliases = {
             "零件名", "零件图号", "材料处理", "加工优先等级"
         };
+        // 核心列别名组（首项为规范字段名，其余为等价别名；写入属性时同步更新所有命中键，彻底解决模板「零件名称」与天工属性卡「零件名」不一致）
+        static readonly string[][] CorePropAliasGroups = {
+            new[] { "零件名称", "零件名" },
+            new[] { "图号", "零件图号" },
+            new[] { "表面处理", "材料处理" },
+            new[] { "优先等级", "加工优先等级" }
+        };
+
+        public static string CanonicalCoreField(string field) {
+            if (string.IsNullOrEmpty(field)) return "";
+            for (int i = 0; i < CorePropAliasGroups.Length; i++) {
+                var group = CorePropAliasGroups[i];
+                for (int j = 0; j < group.Length; j++) {
+                    if (string.Equals(group[j], field, StringComparison.Ordinal)) return group[0];
+                }
+            }
+            return field;
+        }
+
+        public static string[] CoreAliasGroup(string field) {
+            if (string.IsNullOrEmpty(field)) return new string[0];
+            for (int i = 0; i < CorePropAliasGroups.Length; i++) {
+                var group = CorePropAliasGroups[i];
+                for (int j = 0; j < group.Length; j++) {
+                    if (string.Equals(group[j], field, StringComparison.Ordinal)) return group;
+                }
+            }
+            return new[] { field };
+        }
 
         // 常用机械工程字段下拉联想词库（用于单元格编辑自动补全，仍支持自由输入任意值）
         public static readonly string[] SuggestedMaterials = {
@@ -525,17 +569,232 @@ namespace TianGongCadSuite {
             }
         }
 
-        // 计算某一行写入属性卡时需要写的字段（自动映射到该文件实际属性名，避免 .asm 重复建「零件名」与「零件名称」）
-        public static List<KeyValuePair<string, string>> CollectPropWrites(WorkbenchRow row, IList<string> configuredFields, bool fillMissing) {
-            if (row == null || !row.PropDirty) return new List<KeyValuePair<string, string>>();
-            var mappedFields = new List<string>();
-            if (configuredFields != null) {
-                foreach (var f in configuredFields) {
-                    string key = row.PropKeyFor(f);
-                    if (!mappedFields.Contains(key)) mappedFields.Add(key);
+        // 计算某一行针对某核心字段应当同步写入的全部 Custom 属性键：
+        //   1. 文件里已存在或已编辑的同组别名（防止留存旧值或空白孪生键）；
+        //   2. 天工内置属性卡（IntelligentTool\Property.xml）实际读取的同组键（如「零件名」「优先等级」）；
+        //   3. 用户在「属性列…」里显式配置的非规范别名（如「零件名」「加工优先等级」），或配置了规范字段名且文件尚无同组别名（或同时配置了多个同组别名）。
+        public static List<string> TargetPropKeysFor(WorkbenchRow row, string field, IList<string> configuredFields, ICollection<string> hostPropCardFields) {
+            string canonical = CanonicalCoreField(field);
+            var group = CoreAliasGroup(canonical);
+            var targets = new List<string>();
+            if (group.Length <= 1) {
+                if (canonical.Length > 0) targets.Add(canonical);
+                return targets;
+            }
+
+            bool fileHasAnyAlias = false;
+            bool fileHasOtherAlias = false;
+            int configuredInGroup = 0;
+            for (int i = 0; i < group.Length; i++) {
+                string k = group[i];
+                bool inFile = row != null && (row.Prop.Has(k) || row.Prop.IsEdited(k));
+                if (inFile) {
+                    fileHasAnyAlias = true;
+                    if (i > 0) fileHasOtherAlias = true;
+                }
+                if (ContainsExact(configuredFields, k)) configuredInGroup++;
+            }
+
+            for (int i = 0; i < group.Length; i++) {
+                string k = group[i];
+                bool inFile = row != null && (row.Prop.Has(k) || row.Prop.IsEdited(k));
+                bool inHostCard = hostPropCardFields != null && hostPropCardFields.Contains(k);
+                bool inConfig = ContainsExact(configuredFields, k);
+                bool want = inFile || inHostCard;
+                if (!want && inConfig) {
+                    // 非规范别名（如用户把「零件名」或「加工优先等级」放进 propcard-fields.tsv）始终写入；
+                    // 规范名（如默认的「零件名称」）仅在文件尚未采用其它别名或配置了多个同组键时写入，避免给纯「零件名」装配额外造冗余键
+                    if (i > 0 || !fileHasOtherAlias || configuredInGroup > 1) want = true;
+                }
+                if (want && !targets.Contains(k)) targets.Add(k);
+            }
+
+            if (targets.Count == 0) {
+                targets.Add(fileHasAnyAlias && row != null ? row.PropKeyFor(canonical) : canonical);
+            }
+            return targets;
+        }
+
+        // 返回核心字段在写回属性卡时应当同步的值（null 表示无需自动回填）：
+        //   · 用户显式改过的字段：原样返回（包含清空成 ""）；
+        //   · 未显式改过但表里展示着有效默认值/推断值（如图号=文件名、数量=实例数、批次=第一批、优先等级=A，或某别名已有非空值）：
+        //     返回该展示值，避免表格显示已填好、写入后文件属性卡却仍是空的；
+        //   · 保护：若「零件名称」在文件里所有别名均为空且仅是公司图号文件名回退，不擅自把图号写进「零件名」。
+        public static string SyncableCoreValue(WorkbenchRow row, string field, out bool isExplicitEdit) {
+            isExplicitEdit = false;
+            if (row == null) return null;
+            string canonical = CanonicalCoreField(field);
+            if (row.IsPropEdited(canonical)) {
+                isExplicitEdit = true;
+                return row.GetPropValue(canonical) ?? "";
+            }
+            if (canonical == "数量") {
+                if (row.Bom.QuantityBlank || !string.IsNullOrEmpty(row.Bom.QuantityInvalid) || row.Bom.Quantity <= 0) return null;
+            }
+            string disp = (row.GetPropValue(canonical) ?? "").Trim();
+            if (disp.Length == 0) return null;
+
+            if (canonical == "零件名称") {
+                bool anyNonEmptyOrig = false;
+                var group = CoreAliasGroup(canonical);
+                for (int i = 0; i < group.Length; i++) {
+                    string ov;
+                    if (row.Prop.Original.TryGetValue(group[i], out ov) && !string.IsNullOrWhiteSpace(ov)) {
+                        anyNonEmptyOrig = true;
+                        break;
+                    }
+                }
+                if (!anyNonEmptyOrig) {
+                    string baseName = "";
+                    try { baseName = Path.GetFileNameWithoutExtension(row.Bom.ModelPath ?? "") ?? ""; } catch { }
+                    if (baseName.Length > 0
+                        && string.Equals(disp, baseName, StringComparison.OrdinalIgnoreCase)
+                        && BomRules.HasCompanyDrawingNumber(disp)) {
+                        return null;
+                    }
                 }
             }
-            return row.Prop.Writes(mappedFields, fillMissing);
+            return disp;
+        }
+
+        // 列出该字段在表格里已展示（非空）但文件属性卡目标键中仍缺失或为空的键（用于界面标示与写入判定）
+        public static List<string> UnsyncedKeysForField(WorkbenchRow row, string field, IList<string> configuredFields, ICollection<string> hostPropCardFields) {
+            var unsynced = new List<string>();
+            if (row == null || !row.CanWriteProps || string.IsNullOrEmpty(field)) return unsynced;
+            string canonical = CanonicalCoreField(field);
+            if (!IsCoreSharedField(canonical)) return unsynced;
+            bool isExplicitEdit;
+            string syncVal = SyncableCoreValue(row, canonical, out isExplicitEdit);
+            if (isExplicitEdit || string.IsNullOrEmpty(syncVal)) return unsynced;
+
+            var targets = TargetPropKeysFor(row, canonical, configuredFields, hostPropCardFields);
+            for (int i = 0; i < targets.Count; i++) {
+                string k = targets[i];
+                string origV;
+                if (!row.Prop.Original.TryGetValue(k, out origV) || string.IsNullOrWhiteSpace(origV)) {
+                    unsynced.Add(k);
+                }
+            }
+            return unsynced;
+        }
+
+        public static bool IsFieldUnsynced(WorkbenchRow row, string field, IList<string> configuredFields, ICollection<string> hostPropCardFields) {
+            return UnsyncedKeysForField(row, field, configuredFields, hostPropCardFields).Count > 0;
+        }
+
+        public static bool HasUnsyncedCoreProps(WorkbenchRow row, IList<string> configuredFields, ICollection<string> hostPropCardFields) {
+            if (row == null || !row.CanWriteProps) return false;
+            for (int i = 0; i < CoreSharedPropFields.Length; i++) {
+                if (IsFieldUnsynced(row, CoreSharedPropFields[i], configuredFields, hostPropCardFields)) return true;
+            }
+            return false;
+        }
+
+        // 计算某一行写入属性卡时需要写的字段（兼容 3 参旧签名）
+        public static List<KeyValuePair<string, string>> CollectPropWrites(WorkbenchRow row, IList<string> configuredFields, bool fillMissing) {
+            HashSet<string> ignored;
+            return CollectPropWrites(row, configuredFields, fillMissing, null, false, out ignored);
+        }
+
+        // 完整写入集合计算：
+        //   · 覆盖用户显式编辑的所有字段；
+        //   · 同步核心 6 列的所有目标别名键（如同时写「零件名称」与「零件名」、「优先等级」与「加工优先等级」）；
+        //   · 把表格已展示但文件里尚为空/缺失的核心默认值（图号 / 数量 / 批次 / 优先等级等）一并落盘，绝不用 fillMissing 写成空串；
+        //   · overwriteKeys 明确列出允许覆盖已有键的集合（区别于 fillMissing 补齐的纯空占位键）。
+        public static List<KeyValuePair<string, string>> CollectPropWrites(
+            WorkbenchRow row,
+            IList<string> configuredFields,
+            bool fillMissing,
+            ICollection<string> hostPropCardFields,
+            bool includeUnsyncedCore,
+            out HashSet<string> overwriteKeys) {
+            overwriteKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<KeyValuePair<string, string>>();
+            if (row == null || !row.CanWriteProps) return list;
+            bool hasUnsynced = includeUnsyncedCore && HasUnsyncedCoreProps(row, configuredFields, hostPropCardFields);
+            if (!row.PropDirty && !hasUnsynced) return list;
+
+            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. 核心 6 列（统一处理显式编辑、别名同步、默认/回退值落盘与缺省补空）
+            for (int i = 0; i < CoreSharedPropFields.Length; i++) {
+                string cf = CoreSharedPropFields[i];
+                var targets = TargetPropKeysFor(row, cf, configuredFields, hostPropCardFields);
+                bool isExplicitEdit;
+                string syncVal = SyncableCoreValue(row, cf, out isExplicitEdit);
+
+                if (isExplicitEdit) {
+                    for (int t = 0; t < targets.Count; t++) {
+                        string k = targets[t];
+                        if (added.Add(k)) {
+                            list.Add(new KeyValuePair<string, string>(k, syncVal ?? ""));
+                            overwriteKeys.Add(k);
+                        }
+                    }
+                } else if (!string.IsNullOrEmpty(syncVal)) {
+                    for (int t = 0; t < targets.Count; t++) {
+                        string k = targets[t];
+                        string origV;
+                        bool hasOrig = row.Prop.Original.TryGetValue(k, out origV);
+                        if (!hasOrig || string.IsNullOrWhiteSpace(origV)) {
+                            if (added.Add(k)) {
+                                list.Add(new KeyValuePair<string, string>(k, syncVal));
+                                overwriteKeys.Add(k);
+                            }
+                        }
+                    }
+                } else if (fillMissing && AnyAliasConfigured(cf, configuredFields)) {
+                    for (int t = 0; t < targets.Count; t++) {
+                        string k = targets[t];
+                        if (!row.Prop.Has(k) && added.Add(k)) {
+                            list.Add(new KeyValuePair<string, string>(k, ""));
+                        }
+                    }
+                }
+            }
+
+            // 2. 非核心扩展列（按 configuredFields 顺序写入编辑值或补齐空值）
+            if (configuredFields != null) {
+                for (int i = 0; i < configuredFields.Count; i++) {
+                    string f = (configuredFields[i] ?? "").Trim();
+                    if (f.Length == 0 || IsCoreSharedField(f) || added.Contains(f)) continue;
+                    string ev;
+                    if (row.Prop.Edited.TryGetValue(f, out ev)) {
+                        added.Add(f);
+                        list.Add(new KeyValuePair<string, string>(f, ev));
+                        overwriteKeys.Add(f);
+                    } else if (fillMissing && !row.Prop.Has(f)) {
+                        added.Add(f);
+                        list.Add(new KeyValuePair<string, string>(f, ""));
+                    }
+                }
+            }
+
+            // 3. 已编辑但列被移除的残留键照样落盘
+            foreach (var pair in row.Prop.Edited) {
+                if (added.Add(pair.Key)) {
+                    list.Add(pair);
+                    overwriteKeys.Add(pair.Key);
+                }
+            }
+            return list;
+        }
+
+        static bool ContainsExact(IList<string> list, string target) {
+            if (list == null || string.IsNullOrEmpty(target)) return false;
+            for (int i = 0; i < list.Count; i++) {
+                if (string.Equals(list[i], target, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        static bool AnyAliasConfigured(string canonicalField, IList<string> configuredFields) {
+            if (configuredFields == null) return false;
+            var group = CoreAliasGroup(canonicalField);
+            for (int i = 0; i < group.Length; i++) {
+                if (ContainsExact(configuredFields, group[i])) return true;
+            }
+            return false;
         }
 
         // 一键联动：用图号填入新文件名

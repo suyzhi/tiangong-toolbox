@@ -106,9 +106,10 @@ namespace TianGongCadSuite {
             if (!string.IsNullOrEmpty(rootFile)) walkedAsms.Add(rootFile);
             var childrenOf = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var loadedDocs = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            var occMap = new Dictionary<string, A.Occurrence>(StringComparer.OrdinalIgnoreCase);
             loadedDocs[rootFile] = rootAsm;
 
-            WalkAssembly(rootAsm, rootFile, 0, discovered, walkedAsms, order, childrenOf, loadedDocs, pulse);
+            WalkAssembly(rootAsm, rootFile, 0, discovered, walkedAsms, order, childrenOf, loadedDocs, occMap, pulse);
             // 按 DAG 递归累乘父级实例数，保证多实例子装配下层零件数量 = Σ(父级倍率 × 局部实例数)
             var counts = BomRules.ComputeAssemblyCounts(rootFile, childrenOf);
 
@@ -170,7 +171,12 @@ namespace TianGongCadSuite {
 
                 object loaded;
                 loadedDocs.TryGetValue(f, out loaded);
-                var item = BuildItem(f, dft, occCount, selected, skipReason, loaded);
+                A.Occurrence occRef;
+                occMap.TryGetValue(f, out occRef);
+                Func<object> lazyDoc = occRef != null ? (Func<object>)(() => {
+                    try { var oc = occRef; return Attempt("回退读实例文档", () => oc.OccurrenceDocument); } catch { return null; }
+                }) : null;
+                var item = BuildItem(f, dft, occCount, selected, skipReason, loaded, lazyDoc);
                 if (loaded != null) TryReadOpenMetrics(loaded, item);
                 ApplyAutoCategory(item);
                 items.Add(item);
@@ -185,7 +191,8 @@ namespace TianGongCadSuite {
 
         void WalkAssembly(A.AssemblyDocument asm, string asmPath, int depth,
             HashSet<string> discovered, HashSet<string> walkedAsms, List<string> order,
-            Dictionary<string, List<string>> childrenOf, Dictionary<string, object> loadedDocs, Action<string> pulse) {
+            Dictionary<string, List<string>> childrenOf, Dictionary<string, object> loadedDocs,
+            Dictionary<string, A.Occurrence> occMap, Action<string> pulse) {
             if (asm == null || depth > 8) return;
             List<string> kids;
             if (!childrenOf.TryGetValue(asmPath, out kids)) { kids = new List<string>(); childrenOf[asmPath] = kids; }
@@ -206,7 +213,10 @@ namespace TianGongCadSuite {
                 try { f = Path.GetFullPath(f); } catch { }
 
                 kids.Add(f);
-                if (discovered.Add(f)) order.Add(f);
+                if (discovered.Add(f)) {
+                    order.Add(f);
+                    if (!occMap.ContainsKey(f)) occMap[f] = occ;
+                }
 
                 bool sub = false;
                 try { sub = occ.Subassembly; } catch { }
@@ -217,7 +227,7 @@ namespace TianGongCadSuite {
                         var childDoc = Attempt("读子装配文档", () => oc.OccurrenceDocument) as A.AssemblyDocument;
                         if (childDoc != null) {
                             loadedDocs[f] = childDoc;
-                            WalkAssembly(childDoc, f, depth + 1, discovered, walkedAsms, order, childrenOf, loadedDocs, pulse);
+                            WalkAssembly(childDoc, f, depth + 1, discovered, walkedAsms, order, childrenOf, loadedDocs, occMap, pulse);
                         }
                     } catch (Exception e) {
                         Log.Write("BomWalkSub " + f, e);
@@ -310,7 +320,7 @@ namespace TianGongCadSuite {
 
         // ---------- 读属性与尺寸/质量 ----------
 
-        BomItem BuildItem(string modelPath, string draftPath, int occCount, bool selected, string skipReason, object loadedDoc) {
+        BomItem BuildItem(string modelPath, string draftPath, int occCount, bool selected, string skipReason, object loadedDoc, Func<object> lazyDocFallback = null) {
             var item = new BomItem {
                 Selected = selected,
                 ModelPath = modelPath,
@@ -320,14 +330,14 @@ namespace TianGongCadSuite {
                 SkipReason = skipReason ?? "",
                 DrawingNo = Path.GetFileNameWithoutExtension(modelPath ?? "")
             };
-            ReadProperties(item, loadedDoc);
+            ReadProperties(item, loadedDoc, lazyDocFallback);
             if (string.IsNullOrWhiteSpace(item.DrawingNo)) item.DrawingNo = Path.GetFileNameWithoutExtension(modelPath ?? "");
             if (string.IsNullOrWhiteSpace(item.PartName)) item.PartName = item.DrawingNo;
             if (item.PropQuantity > 0) item.Quantity = item.PropQuantity;
             return item;
         }
 
-        public void ReadProperties(BomItem item, object loadedDoc) {
+        public void ReadProperties(BomItem item, object loadedDoc, Func<object> lazyDocFallback = null) {
             if (item == null || string.IsNullOrEmpty(item.ModelPath)) return;
             var custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string material = "", summaryAuthor = "";
@@ -360,8 +370,23 @@ namespace TianGongCadSuite {
                     if (summaryAuthor.Length == 0) summaryAuthor = ReadFilePropSingle(sets, "SummaryInformation", "Author");
                     ok = true;
                 } catch (Exception e) {
-                    item.ReadProblem = "读属性失败：" + UnwrapMsg(e);
-                    Log.Write("BomReadFileProps " + item.ModelPath, e);
+                    // 文件被天工占用（如 STG_E_SHAREVIOLATION）时回退读装配内存实例文档，防止误标读取失败导致整行无法写属性
+                    object fallbackDoc = lazyDocFallback != null ? lazyDocFallback() : null;
+                    if (fallbackDoc != null) {
+                        try {
+                            string m = "", auth = "";
+                            Attempt("回退读文档属性", () => { custom.Clear(); m = ""; auth = ""; ReadDocProps(fallbackDoc, custom, ref m, ref auth); return true; });
+                            material = m;
+                            summaryAuthor = auth;
+                            ok = true;
+                        } catch (Exception e2) {
+                            item.ReadProblem = "读属性失败：" + UnwrapMsg(e2);
+                            Log.Write("BomReadDocFallback " + item.ModelPath, e2);
+                        }
+                    } else {
+                        item.ReadProblem = "读属性失败：" + UnwrapMsg(e);
+                        Log.Write("BomReadFileProps " + item.ModelPath, e);
+                    }
                 } finally {
                     CloseFileProperties(sets);
                 }

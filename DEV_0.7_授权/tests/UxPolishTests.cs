@@ -64,6 +64,9 @@ namespace TianGongCadSuite {
                 // 2c. QuickBom 预览默认关闭（即使 choices.tsv 已持久化 quickbom.preview = 1）
                 VerifyQuickBomPreviewDefaultsOff();
 
+                // 2d. QuickBom 属性卡默认/别名未同步识别、按钮启用与提交后消脏
+                VerifyQuickBomUnsyncedPropWriteState(tmpDir, f1);
+
                 // 3. DrawingForm：添加文件、关键词过滤、只选缺图、复用
                 using (var df = new DrawingForm(null)) {
                     int added = df.TestAddFiles(new[] { f1, f2, f3, f4 }, false);
@@ -315,6 +318,63 @@ namespace TianGongCadSuite {
                     }
                     SettingsFile.ClearUnreadable(choicesPath);
                 }
+            }
+        }
+
+        static void VerifyQuickBomUnsyncedPropWriteState(string modelDir, string targetModelPath) {
+            using (var qb = new QuickBomForm(null)) {
+                qb.LoadFolder(modelDir, true);
+                var rowsField = typeof(QuickBomForm).GetField("rows", BindingFlags.Instance | BindingFlags.NonPublic);
+                var hostField = typeof(QuickBomForm).GetField("hostPropCardFields", BindingFlags.Instance | BindingFlags.NonPublic);
+                var propFieldsField = typeof(QuickBomForm).GetField("propFields", BindingFlags.Instance | BindingFlags.NonPublic);
+                var writeBtnField = typeof(QuickBomForm).GetField("writePropsBtn", BindingFlags.Instance | BindingFlags.NonPublic);
+                var updateBtns = typeof(QuickBomForm).GetMethod("UpdateActionButtons", BindingFlags.Instance | BindingFlags.NonPublic);
+                var hasPending = typeof(QuickBomForm).GetMethod("RowHasPendingPropWrite", BindingFlags.Instance | BindingFlags.NonPublic);
+
+                var rows = (List<WorkbenchRow>)rowsField.GetValue(qb);
+                var hostSet = (HashSet<string>)hostField.GetValue(qb);
+                hostSet.Clear();
+                foreach (var k in new[] { "图号", "零件名", "数量", "表面处理", "优先等级", "批次" }) hostSet.Add(k);
+                var fields = new List<string> { "零件名", "作者", "项目名称", "表面处理", "优先等级", "加工优先等级", "批次", "数量", "图号" };
+                propFieldsField.SetValue(qb, fields);
+
+                WorkbenchRow target = null;
+                foreach (var r in rows) {
+                    if (string.Equals(r.Bom.ModelPath, targetModelPath, StringComparison.OrdinalIgnoreCase)) {
+                        target = r;
+                        r.Bom.Selected = true;
+                        r.Prop.Problem = "";
+                        r.Prop.Original["零件名称"] = "";
+                        r.Prop.Original["图号"] = "";
+                        r.Prop.Original["数量"] = "";
+                        r.Prop.Original["表面处理"] = "";
+                        r.Prop.Original["批次"] = "";
+                        r.Prop.Original["优先等级"] = "";
+                        r.Prop.Original["加工优先等级"] = "";
+                        r.Bom.DrawingNo = "SK26.01-SD-10-001";
+                        r.Bom.PartName = "V型块";
+                        r.Bom.Quantity = 18;
+                        r.Bom.Batch = "第一批";
+                        r.Bom.Priority = "A";
+                    } else {
+                        r.Bom.Selected = false;
+                    }
+                }
+                Check(target != null, "QuickBomForm located target row for unsynced property state check");
+
+                updateBtns.Invoke(qb, null);
+                var writeBtn = (Control)writeBtnField.GetValue(qb);
+                Check((bool)hasPending.Invoke(qb, new object[] { target }), "QuickBomForm detects checked row with unsynced core defaults/aliases");
+                Check(writeBtn.Enabled && writeBtn.Text.Contains("(1)"), "QuickBomForm enables writePropsBtn for unsynced checked row (text=" + writeBtn.Text + ")");
+
+                HashSet<string> ow;
+                var writes = WorkbenchRules.CollectPropWrites(target, fields, true, hostSet, true, out ow);
+                target.Prop.Committed(writes);
+                updateBtns.Invoke(qb, null);
+                Check(!(bool)hasPending.Invoke(qb, new object[] { target }), "QuickBomForm clears pending prop state after Committed");
+                Check(!writeBtn.Enabled, "QuickBomForm disables writePropsBtn once all properties are synced");
+
+                qb.TestForceClose();
             }
         }
 

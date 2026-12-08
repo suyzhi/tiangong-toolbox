@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Xml;
 
 namespace TianGongCadSuite {
     // 属性卡填写（命令 10）的一行 = 一个文件。
@@ -105,6 +106,38 @@ namespace TianGongCadSuite {
             if (count > 0 && lines[count - 1].Length == 0) count--;
             for (int i = 0; i < count; i++) rows.Add(lines[i].Split('\t'));
             return rows;
+        }
+
+        // 解析天工内置属性卡配置文件（IntelligentTool\Property.xml）中启用的字段名列表。
+        // 格式：<SXMC><Property><name>零件名</name><enable>是</enable>...</Property>...</SXMC>
+        public static List<string> ParsePropertyXml(string xmlContent){
+            var list = new List<string>();
+            if (string.IsNullOrWhiteSpace(xmlContent)) return list;
+            try {
+                var doc = new XmlDocument { XmlResolver = null };
+                doc.LoadXml(xmlContent);
+                var nodes = doc.SelectNodes("//Property");
+                if (nodes == null) return list;
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < nodes.Count; i++) {
+                    var node = nodes[i];
+                    if (node == null) continue;
+                    var enableNode = node.SelectSingleNode("enable");
+                    if (enableNode != null) {
+                        string en = (enableNode.InnerText ?? "").Trim();
+                        if (string.Equals(en, "否", StringComparison.Ordinal)
+                            || string.Equals(en, "false", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(en, "0", StringComparison.Ordinal)) {
+                            continue;
+                        }
+                    }
+                    var nameNode = node.SelectSingleNode("name");
+                    if (nameNode == null) continue;
+                    string name = (nameNode.InnerText ?? "").Trim();
+                    if (name.Length > 0 && seen.Add(name)) list.Add(name);
+                }
+            } catch { }
+            return list;
         }
     }
 }

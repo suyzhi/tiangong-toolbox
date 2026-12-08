@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using F = SolidEdgeFramework;
 using A = SolidEdgeAssembly;
 using P = SolidEdgePart;
@@ -241,25 +243,89 @@ namespace TianGongCadSuite {
         }
         static void Index(Dictionary<string, int> at, string name, int index){ if (!string.IsNullOrEmpty(name) && !at.ContainsKey(name)) at[name] = index; }
 
+        // ---------- 天工内置属性卡配置（IntelligentTool\Property.xml） ----------
+
+        static readonly object hostFieldsLock = new object();
+        static List<string> cachedHostPropCardFields;
+
+        // 读取天工内置「属性卡」面板启用的字段名（如 零件名 / 图号 / 数量 / 表面处理 / 优先等级 / 批次 等），
+        // 供工作台写入核心属性时自动同步到属性卡实际读取的键名。找不到或读取失败返回空表，绝不抛异常。
+        public static List<string> LoadHostPropertyCardFields(){
+            lock (hostFieldsLock) {
+                if (cachedHostPropCardFields != null) return new List<string>(cachedHostPropCardFields);
+                var result = new List<string>();
+                try {
+                    string path = FindHostPropertyXmlPath();
+                    if (!string.IsNullOrEmpty(path) && File.Exists(path)) {
+                        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                        using (var sr = new StreamReader(fs, Encoding.UTF8, true)) {
+                            result = PropCardFields.ParsePropertyXml(sr.ReadToEnd());
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.Write("PropCardHostXml", e);
+                }
+                cachedHostPropCardFields = result;
+                return new List<string>(result);
+            }
+        }
+
+        static string FindHostPropertyXmlPath(){
+            var candidates = new List<string>();
+            try {
+                string procDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
+                if (!string.IsNullOrEmpty(procDir)) {
+                    candidates.Add(Path.Combine(procDir, "IntelligentTool", "Property.xml"));
+                }
+            } catch { }
+            foreach (var pf in new[] {
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+            }) {
+                if (string.IsNullOrEmpty(pf)) continue;
+                string nds = Path.Combine(pf, "NDS");
+                if (!Directory.Exists(nds)) continue;
+                try {
+                    var dirs = Directory.GetDirectories(nds, "TianGong*");
+                    Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                    for (int i = dirs.Length - 1; i >= 0; i--) {
+                        candidates.Add(Path.Combine(dirs[i], "Program", "IntelligentTool", "Property.xml"));
+                    }
+                } catch { }
+            }
+            for (int i = 0; i < candidates.Count; i++) {
+                try { if (File.Exists(candidates[i])) return candidates[i]; } catch { }
+            }
+            return "";
+        }
+
         // ---------- 写 ----------
 
         // 返回空串 = 写好并已存盘；SaveHint = 写进了 CAD 内存里的文档（如打开的装配，要用户自己保存）；其他 = 失败原因
         public string Write(PropCardRow row, List<KeyValuePair<string, string>> writes){
-            if (writes.Count == 0) return "";
+            ICollection<string> overwrite = row != null && row.Edited != null
+                ? (ICollection<string>)new HashSet<string>(row.Edited.Keys, StringComparer.OrdinalIgnoreCase)
+                : null;
+            return Write(row, writes, overwrite);
+        }
+
+        public string Write(PropCardRow row, List<KeyValuePair<string, string>> writes, ICollection<string> overwriteKeys){
+            if (writes == null || writes.Count == 0) return "";
+            var ow = NormalizeOverwriteSet(overwriteKeys);
             object doc = LoadedDocument(row.Path);
             if (doc != null) {
                 try {
                     Attempt("写内存文档属性", () => {
                         var sets = DocPropertySets(doc);
                         var custom = sets.Item("Custom");
-                        PutDoc(custom, writes, row.Edited);
+                        PutDocCore(custom, writes, ow);
                         // 必须显式调用 Properties.Save() 与 PropertySets.Save()，将改动冲刷进天工文档属性存储与属性卡缓存
                         try { custom.Save(); } catch { }
                         sets.Save();
                         return true;
                     });
                     // 写后回读核验：确认所有改动字段已真正写入内存属性集合，防止静默丢值
-                    VerifyDocWritten(doc, writes, row.Edited);
+                    VerifyDocWritten(doc, writes, ow);
                     // 已打开的零件/钣金（含装配/工程图引用加载的子零件）直接静默 Save 落盘，彻底解决“提示回零件保存但保存后属性卡仍未写入”的问题；
                     // 装配与工程图本体不自动 Save（保存装配会弹确认框，保存工程图存在日期域刷新问题），仍返回 SaveHint 提醒用户保存。
                     if (TryAutoSaveOpenPart(doc, row.Path)) return "";
@@ -274,7 +340,9 @@ namespace TianGongCadSuite {
             try {
                 setsFile = NewFileProperties();
                 Late.Call(setsFile, "Open", row.Path, false);
-                PutFile(Late.Get(setsFile, "Item", "Custom"), writes, row.Edited);
+                object customFile = Late.Get(setsFile, "Item", "Custom");
+                PutFile(customFile, writes, ow);
+                VerifyFileWritten(customFile, writes, ow);
                 Late.Call(setsFile, "Save");
                 return "";
             } catch (Exception e) {
@@ -283,19 +351,71 @@ namespace TianGongCadSuite {
             } finally { Close(setsFile); }
         }
 
+        static HashSet<string> NormalizeOverwriteSet(ICollection<string> overwriteKeys){
+            if (overwriteKeys == null) return null;
+            var hs = overwriteKeys as HashSet<string>;
+            if (hs != null && hs.Comparer == StringComparer.OrdinalIgnoreCase) return hs;
+            return new HashSet<string>(overwriteKeys, StringComparer.OrdinalIgnoreCase);
+        }
+
         // 已有的属性按下标改值，没有的才 Add（不靠"取一下看报不报错"）
-        // edited：用户真改过的格子。其余的是「补齐」补的空值 —— 文件里其实已经有这个属性时（表里读到的和文件现在的不一致）绝不覆盖
-        static void PutFile(object custom, List<KeyValuePair<string, string>> writes, IDictionary<string, string> edited){
+        // overwriteKeys：允许覆盖已有值的键（用户编辑 / 同步别名 / 同步默认值）；其余的是「补齐」补的空值 —— 文件里其实已经有这个属性时绝不覆盖
+        static void PutFile(object custom, List<KeyValuePair<string, string>> writes, HashSet<string> overwriteKeys){
             var at = FileNames(custom);
             foreach (var pair in writes) {
                 int index;
-                if (!at.TryGetValue(pair.Key, out index)) { Late.Call(custom, "Add", pair.Key, pair.Value); continue; }
-                if (edited != null && !edited.ContainsKey(pair.Key)) continue;
-                try { Late.Set(Late.Get(custom, "Item", index), "Value", pair.Value); }
-                catch (Exception e) { throw new InvalidOperationException("「" + pair.Key + "」写不进去（原来不是文字属性？）：" + Message(e)); }
+                if (!at.TryGetValue(pair.Key, out index)) {
+                    Late.Call(custom, "Add", pair.Key, pair.Value);
+                    at = FileNames(custom);
+                    continue;
+                }
+                if (overwriteKeys != null && !overwriteKeys.Contains(pair.Key)) continue;
+                bool written = false;
+                try {
+                    object prop = Late.Get(custom, "Item", index);
+                    Late.Set(prop, "Value", pair.Value);
+                    string back = Convert.ToString(Late.Get(prop, "Value")) ?? "";
+                    written = string.Equals(back, pair.Value ?? "", StringComparison.Ordinal);
+                } catch {
+                    written = false;
+                }
+                if (!written) {
+                    // 原属性为数值/日期/空类型导致 Value 赋值失败或未生效时，删旧重建为文本属性
+                    try {
+                        Late.Call(Late.Get(custom, "Item", index), "Delete");
+                        Late.Call(custom, "Add", pair.Key, pair.Value);
+                        at = FileNames(custom);
+                    } catch (Exception e) {
+                        throw new InvalidOperationException("「" + pair.Key + "」写不进去（原来不是文字属性？）：" + Message(e));
+                    }
+                }
             }
         }
+
+        static void VerifyFileWritten(object custom, List<KeyValuePair<string, string>> writes, HashSet<string> overwriteKeys){
+            var bad = new List<string>();
+            var at = FileNames(custom);
+            foreach (var pair in writes) {
+                if (overwriteKeys != null && !overwriteKeys.Contains(pair.Key)) continue;
+                int idx;
+                if (!at.TryGetValue(pair.Key, out idx)) { bad.Add(pair.Key + "(缺失)"); continue; }
+                string actual = "";
+                try { actual = Convert.ToString(Late.Get(Late.Get(custom, "Item", idx), "Value")) ?? ""; } catch { }
+                if (!string.Equals(actual, pair.Value ?? "", StringComparison.Ordinal)) {
+                    bad.Add(pair.Key + "(实际=" + actual + ", 期望=" + (pair.Value ?? "") + ")");
+                }
+            }
+            if (bad.Count > 0) {
+                throw new InvalidOperationException("磁盘属性回读不一致：" + string.Join("；", bad.ToArray()));
+            }
+        }
+
         internal static void PutDoc(F.Properties custom, List<KeyValuePair<string, string>> writes, IDictionary<string, string> edited){
+            var ow = edited != null ? new HashSet<string>(edited.Keys, StringComparer.OrdinalIgnoreCase) : null;
+            PutDocCore(custom, writes, ow);
+        }
+
+        static void PutDocCore(F.Properties custom, List<KeyValuePair<string, string>> writes, HashSet<string> overwriteKeys){
             var at = DocNames(custom);
             foreach (var pair in writes) {
                 int index;
@@ -304,7 +424,7 @@ namespace TianGongCadSuite {
                     at = DocNames(custom);
                     continue;
                 }
-                if (edited != null && !edited.ContainsKey(pair.Key)) continue;
+                if (overwriteKeys != null && !overwriteKeys.Contains(pair.Key)) continue;
                 object value = pair.Value;
                 bool written = false;
                 try {
@@ -328,13 +448,13 @@ namespace TianGongCadSuite {
             }
         }
 
-        void VerifyDocWritten(object doc, List<KeyValuePair<string, string>> writes, IDictionary<string, string> edited){
+        void VerifyDocWritten(object doc, List<KeyValuePair<string, string>> writes, HashSet<string> overwriteKeys){
             var missingOrDiff = Attempt("回读核验内存文档属性", () => {
                 var bad = new List<string>();
                 var custom = DocCustom(doc);
                 var at = DocNames(custom);
                 foreach (var pair in writes) {
-                    if (edited != null && !edited.ContainsKey(pair.Key)) continue;
+                    if (overwriteKeys != null && !overwriteKeys.Contains(pair.Key)) continue;
                     int idx;
                     if (!at.TryGetValue(pair.Key, out idx)) { bad.Add(pair.Key + "(缺失)"); continue; }
                     string actual = "";
@@ -512,12 +632,12 @@ namespace TianGongCadSuite {
             if (opened.TryGetValue(k, out hit) && IsDocAlive(hit)) return hit;
             A.Occurrence o;
             if (occurrences.TryGetValue(k, out o)) {
-                try { object d = o.OccurrenceDocument; if (d != null) return d; } catch { }
+                try { var oc = o; object d = Attempt("取当前装配实例文档", () => oc.OccurrenceDocument); if (d != null) return d; } catch { }
             }
             // 「扫描文件夹 / 添加文件」或用户另行打开了别的装配时，也检查全部已打开装配里的实例，防止误写磁盘触发天工冲突弹窗
             EnsureOpenAsmOccurrences();
             if (openAsmOccurrences.TryGetValue(k, out o)) {
-                try { object d = o.OccurrenceDocument; if (d != null) return d; } catch { }
+                try { var oc = o; object d = Attempt("取已打开装配实例文档", () => oc.OccurrenceDocument); if (d != null) return d; } catch { }
             }
             return null;
         }

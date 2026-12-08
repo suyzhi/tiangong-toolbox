@@ -92,6 +92,7 @@ namespace TianGongCadSuite {
         readonly Timer filterDebounce = new Timer { Interval = 120 };
         readonly Timer colWidthDebounce = new Timer { Interval = 350 };
         List<string> propFields;
+        HashSet<string> hostPropCardFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         List<string> extraPropFields = new List<string>();
         int statusColIndex = FixedColCount;
         string sortColKey = "";
@@ -220,6 +221,9 @@ namespace TianGongCadSuite {
             preview.App = application;
 
             propFields = PropCardFields.Load(SettingsFile.PathOf(PropCardFields.FileName));
+            if (application != null) {
+                hostPropCardFields = new HashSet<string>(PropCardCad.LoadHostPropertyCardFields(), StringComparer.OrdinalIgnoreCase);
+            }
             extraPropFields = WorkbenchRules.ExtraPropFields(propFields);
             foreach (var kv in WindowBoundsRules.ParseWidths(Choices.Get("quickbom.colwidths", ""))) savedColWidths[kv.Key] = kv.Value;
 
@@ -1829,6 +1833,12 @@ namespace TianGongCadSuite {
             return it != null && (!string.IsNullOrEmpty(it.QuantityInvalid) || (!it.QuantityBlank && it.Quantity <= 0));
         }
 
+        bool RowHasPendingPropWrite(WorkbenchRow r) {
+            if (r == null || !r.CanWriteProps) return false;
+            if (r.PropDirty) return true;
+            return r.Bom.Selected && WorkbenchRules.HasUnsyncedCoreProps(r, propFields, hostPropCardFields);
+        }
+
         // 收集通过左侧状态导航 + 关键词搜索 + 列筛选（可跳过 excludeColKey 以支持级联筛选菜单）的行
         List<WorkbenchRow> CollectCandidateRows(string excludeColKey, out Dictionary<string, int> dnoCounts) {
             var list = new List<WorkbenchRow>();
@@ -1847,7 +1857,7 @@ namespace TianGongCadSuite {
 
                 if (stateFilter == 1 && !it.Selected) continue;
                 if (stateFilter == 2 && !r.RenameChanged) continue;
-                if (stateFilter == 3 && !r.PropDirty) continue;
+                if (stateFilter == 3 && !RowHasPendingPropWrite(r)) continue;
                 if (stateFilter == 4 && !hasProblem) continue;
 
                 if (kw.Length > 0
@@ -1877,7 +1887,7 @@ namespace TianGongCadSuite {
                 var it = r.Bom;
                 if (it.Selected) totalSel++;
                 if (r.RenameChanged) totalRename++;
-                if (r.PropDirty) totalPropDirty++;
+                if (RowHasPendingPropWrite(r)) totalPropDirty++;
                 int cnt;
                 bool dup = it.Selected && !string.IsNullOrWhiteSpace(it.DrawingNo) && cachedDnoCounts.TryGetValue(BomRules.SanitizeFileName(it.DrawingNo), out cnt) && cnt > 1;
                 if (dup) dupDnoRows.Add(r);
@@ -2076,6 +2086,7 @@ namespace TianGongCadSuite {
             string pf = PropFieldOfColumn(col);
             if (pf.Length > 0) {
                 if (r.IsPropEdited(pf)) { e.CellStyle.BackColor = Ui.WarnSoft; e.CellStyle.ForeColor = Ui.Text; }
+                else if (WorkbenchRules.IsFieldUnsynced(r, pf, propFields, hostPropCardFields)) { e.CellStyle.BackColor = Ui.Subtle; }
                 else if (r.IsPropMissing(pf)) { e.CellStyle.BackColor = Ui.Subtle; }
             }
 
@@ -2124,14 +2135,23 @@ namespace TianGongCadSuite {
             }
             string pf = PropFieldOfColumn(col);
             if (pf.Length > 0) {
-                if (r.IsPropEdited(pf)) e.ToolTipText = "已修改「" + r.PropKeyFor(pf) + "」，待点「写入属性」落盘";
-                else if (r.IsPropMissing(pf)) e.ToolTipText = "文件里还没有「" + r.PropKeyFor(pf) + "」属性";
+                if (r.IsPropEdited(pf)) {
+                    var tKeys = WorkbenchRules.TargetPropKeysFor(r, pf, propFields, hostPropCardFields);
+                    e.ToolTipText = "已修改「" + string.Join(" / ", tKeys.ToArray()) + "」，待点「写入属性」落盘";
+                } else {
+                    var unsyncedKeys = WorkbenchRules.UnsyncedKeysForField(r, pf, propFields, hostPropCardFields);
+                    if (unsyncedKeys.Count > 0) {
+                        e.ToolTipText = "文件属性卡尚未写入「" + string.Join(" / ", unsyncedKeys.ToArray()) + "」（当前显示「" + r.GetPropValue(pf) + "」），点「写入属性」时将一并写入";
+                    } else if (r.IsPropMissing(pf)) {
+                        e.ToolTipText = "文件里还没有「" + r.PropKeyFor(pf) + "」属性";
+                    }
+                }
             }
         }
 
         void UpdateActionButtons() {
             int renCount = rows.Count(r => r.RenameChanged);
-            int propCount = rows.Count(r => r.PropDirty);
+            int propCount = rows.Count(RowHasPendingPropWrite);
 
             string renText = renCount > 0 ? "执行改名 (" + renCount + ")" : "执行改名";
             bool renTextChanged = renameBtn.Text != renText;
@@ -3012,7 +3032,10 @@ namespace TianGongCadSuite {
             int lostCells = 0;
             foreach (var r in rows) {
                 var keptKeys = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var cf in WorkbenchRules.CoreSharedPropFields) keptKeys.Add(r.PropKeyFor(cf));
+                foreach (var cf in WorkbenchRules.CoreSharedPropFields) {
+                    var aliases = WorkbenchRules.CoreAliasGroup(cf);
+                    for (int ai = 0; ai < aliases.Length; ai++) keptKeys.Add(aliases[ai]);
+                }
                 foreach (var ef in nextExtras) keptKeys.Add(r.PropKeyFor(ef));
                 List<string> dropped = null;
                 foreach (var k in r.Prop.Edited.Keys) {
@@ -3233,8 +3256,8 @@ namespace TianGongCadSuite {
         bool ExecuteWriteProps(bool chained, out List<string> unsavedNames) {
             unsavedNames = new List<string>();
             grid.EndEdit();
-            var dirtyRows = rows.Where(r => r.PropDirty).ToList();
-            if (dirtyRows.Count == 0) return true;
+            var targetRows = rows.Where(RowHasPendingPropWrite).ToList();
+            if (targetRows.Count == 0) return true;
 
             if (!propCad.Rebind()) {
                 string msg = "载入这张表的「" + propCad.RootName + "」已经关掉了：请在天工里重新打开它（设为当前文档）再点「写入属性」，表里改过的值都还在。";
@@ -3247,12 +3270,13 @@ namespace TianGongCadSuite {
             var problems = new List<string>();
             BeginBusy("写入属性卡");
             try {
-                for (int i = 0; i < dirtyRows.Count; i++) {
-                    var r = dirtyRows[i];
-                    Pulse("写入属性 " + (i + 1) + "/" + dirtyRows.Count + "：" + r.Rename.FileName);
-                    var writes = WorkbenchRules.CollectPropWrites(r, propFields, chkFillMissing.Checked);
+                for (int i = 0; i < targetRows.Count; i++) {
+                    var r = targetRows[i];
+                    Pulse("写入属性 " + (i + 1) + "/" + targetRows.Count + "：" + r.Rename.FileName);
+                    HashSet<string> overwriteKeys;
+                    var writes = WorkbenchRules.CollectPropWrites(r, propFields, chkFillMissing.Checked, hostPropCardFields, r.Bom.Selected || r.PropDirty, out overwriteKeys);
                     if (writes.Count == 0) continue;
-                    string result = propCad.Write(r.Prop, writes);
+                    string result = propCad.Write(r.Prop, writes, overwriteKeys);
                     if (result == PropCardCad.SaveHint) { r.Prop.Committed(writes); ok++; unsavedNames.Add(r.Rename.FileName); }
                     else if (result.Length == 0) { r.Prop.Committed(writes); ok++; }
                     else problems.Add(r.Rename.FileName + "：" + result);
@@ -3266,7 +3290,7 @@ namespace TianGongCadSuite {
             string unsavedBrief = unsavedNames.Count > 0
                 ? "；其中 " + unsavedNames.Count + " 个在天工里开着（" + string.Join("、", unsavedNames.Take(3).ToArray()) + (unsavedNames.Count > 3 ? " 等" : "") + "），请回天工按 Ctrl+S 保存"
                 : "";
-            string summary = "属性卡写好 " + ok + " / " + dirtyRows.Count + " 个文件"
+            string summary = "属性卡写好 " + ok + " / " + targetRows.Count + " 个文件"
                 + unsavedBrief
                 + (problems.Count > 0 ? "；" + problems.Count + " 个失败" : "");
             SetStatus(summary, problems.Count > 0 || unsavedNames.Count > 0 ? Ui.Warn : Ui.Ok);
@@ -3290,19 +3314,24 @@ namespace TianGongCadSuite {
         void RunExport() {
             grid.EndEdit();
             int pendingRen = rows.Count(r => r.RenameChanged);
-            int pendingProp = rows.Count(r => r.PropDirty);
+            int editedProp = rows.Count(r => r.PropDirty);
+            int pendingProp = rows.Count(RowHasPendingPropWrite);
             if (pendingRen > 0 || pendingProp > 0) {
-                var ask = MessageBox.Show(this,
-                    "表里还有未落盘的改动（" + pendingRen + " 个待改名、" + pendingProp + " 个待写入属性）：\r\n\r\n"
-                    + "• 点「是」：先执行改名并写入属性卡，再出清单（推荐）\r\n"
-                    + "• 点「否」：直接按当前表格内容出清单（不改源文件名和源文件属性）\r\n"
-                    + "• 点「取消」：返回检查",
-                    Title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                string promptMsg = (pendingRen > 0 || editedProp > 0)
+                    ? ("表里还有未落盘的改动（" + pendingRen + " 个待改名、" + pendingProp + " 个待写入属性）：\r\n\r\n"
+                        + "• 点「是」：先执行改名并写入属性卡，再出清单（推荐）\r\n"
+                        + "• 点「否」：直接按当前表格内容出清单（不改源文件名和源文件属性）\r\n"
+                        + "• 点「取消」：返回检查")
+                    : ("勾选的 " + pendingProp + " 个零件有尚未写入属性卡的字段（如图号 / 零件名 / 数量 / 批次 / 优先等级）：\r\n\r\n"
+                        + "• 点「是」：先同步写入零件属性卡，再出清单（推荐）\r\n"
+                        + "• 点「否」：直接按当前表格内容出清单（不改源文件属性）\r\n"
+                        + "• 点「取消」：返回检查");
+                var ask = MessageBox.Show(this, promptMsg, Title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
                 if (ask == DialogResult.Cancel) return;
                 if (ask == DialogResult.Yes) {
                     if (pendingRen > 0 && !ExecuteRename(true)) return;
                     List<string> unsavedNames = new List<string>();
-                    if (pendingProp > 0 && !ExecuteWriteProps(true, out unsavedNames)) return;
+                    if (rows.Any(RowHasPendingPropWrite) && !ExecuteWriteProps(true, out unsavedNames)) return;
                     if (unsavedNames.Count > 0) {
                         string listText = string.Join("\r\n• ", unsavedNames.Take(6).ToArray())
                             + (unsavedNames.Count > 6 ? "\r\n• ……共 " + unsavedNames.Count + " 个文件" : "");

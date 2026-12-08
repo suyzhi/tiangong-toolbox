@@ -63,6 +63,19 @@ namespace TianGongCadSuite {
                 var back=PropCardFields.Load(tmp);
                 Check(back.Count==2&&back[1]=="批次","列设置存盘再读回");
             } finally { try{System.IO.File.Delete(tmp);}catch{} }
+
+            string sampleXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><SXMC>"
+                + "<Property><name>图号</name><enable>是</enable></Property>"
+                + "<Property><name>零件名</name><enable>是</enable></Property>"
+                + "<Property><name>已禁用项</name><enable>否</enable></Property>"
+                + "<Property><name>优先等级</name><enable>是</enable></Property>"
+                + "<Property><name>批次</name><enable>是</enable></Property>"
+                + "<Property><name>零件名</name><enable>是</enable></Property>"
+                + "</SXMC>";
+            var parsedXml = PropCardFields.ParsePropertyXml(sampleXml);
+            Check(parsedXml.Count == 4 && parsedXml[0] == "图号" && parsedXml[1] == "零件名" && parsedXml[2] == "优先等级" && parsedXml[3] == "批次",
+                "ParsePropertyXml 解析天工属性卡配置并跳过禁用与重复项");
+            Check(PropCardFields.ParsePropertyXml("<broken").Count == 0, "ParsePropertyXml 遇到损坏 XML 安全返回空表");
             Console.WriteLine("PROPCARD ASSERTIONS OK");
         }
     }
