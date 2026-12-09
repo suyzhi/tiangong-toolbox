@@ -121,6 +121,39 @@ namespace TianGongCadSuite {
             Check(folder == "SK26.01-C10-01-加工件清单（按钮盒支架）-苏英治-20261118", "folder name=" + folder);
             string xlsx = BomRules.SuggestListFileName(h);
             Check(xlsx == "SK26.01-C10-01-按钮盒支架加工件清单-苏英治-20261118.xlsx", "list name=" + xlsx);
+
+            // 浏览选目录自动拼标准名（不丢标准格式、不重复套娃、支持盘符根目录）
+            string baseDir;
+            string browsed = BomRules.ResolveBrowsedOutputFolder(@"D:\交付输出\总目录", h, out baseDir);
+            Check(baseDir == @"D:\交付输出\总目录" && browsed == Path.Combine(@"D:\交付输出\总目录", folder),
+                "ResolveBrowsedOutputFolder appends standard folder name under picked parent: " + browsed);
+            string baseDirSame;
+            string browsedSame = BomRules.ResolveBrowsedOutputFolder(browsed, h, out baseDirSame);
+            Check(baseDirSame == @"D:\交付输出\总目录" && browsedSame == browsed,
+                "ResolveBrowsedOutputFolder avoids double nesting when picked folder already matches standard name");
+            string baseRoot;
+            string browsedRoot = BomRules.ResolveBrowsedOutputFolder(@"D:\", h, out baseRoot);
+            Check(baseRoot == @"D:\" && browsedRoot == Path.Combine(@"D:\", folder),
+                "ResolveBrowsedOutputFolder handles drive root cleanly: " + browsedRoot);
+
+            // 「标准命名」一键恢复：保留选定父目录（存在目录直接在其下拼接，手打不存在子目录回退到父目录，旧清单目录替换不套娃）
+            string rBase1;
+            string rest1 = BomRules.RestoreStandardOutputFolder(@"D:\交付\机器人线缆型材架子", "", @"D:\桌面\src", h, p => p == @"D:\交付\机器人线缆型材架子", out rBase1);
+            Check(rBase1 == @"D:\交付\机器人线缆型材架子" && rest1 == Path.Combine(@"D:\交付\机器人线缆型材架子", folder),
+                "RestoreStandardOutputFolder appends standard name under existing plain directory");
+            string rBase2;
+            string rest2 = BomRules.RestoreStandardOutputFolder(@"D:\交付\手打错名", "", @"D:\桌面\src", h, p => false, out rBase2);
+            Check(rBase2 == @"D:\交付" && rest2 == Path.Combine(@"D:\交付", folder),
+                "RestoreStandardOutputFolder replaces non-existing custom leaf with standard name under same parent");
+            string rBase3;
+            string rest3 = BomRules.RestoreStandardOutputFolder(@"D:\交付\SK26.01-C10-01-加工件清单（旧名）-苏英治-20261101", "", @"D:\桌面\src", h, p => true, out rBase3);
+            Check(rBase3 == @"D:\交付" && rest3 == Path.Combine(@"D:\交付", folder),
+                "RestoreStandardOutputFolder replaces existing old list folder without nesting");
+            string rBase4;
+            string rest4 = BomRules.RestoreStandardOutputFolder(@"D:\交付\外购件清单汇总", @"D:\交付\外购件清单汇总", @"D:\桌面\src", h, p => true, out rBase4);
+            Check(rBase4 == @"D:\交付\外购件清单汇总" && rest4 == Path.Combine(@"D:\交付\外购件清单汇总", folder),
+                "RestoreStandardOutputFolder keeps remembered baseDir even if baseDir name contains 清单");
+
             Check(BomXlsxWriter.ExcelSerialDate(new DateTime(2026, 11, 18)) == 46344, "serial date 2026-11-18 == 46344");
             Check(BomXlsxWriter.ExcelSerialDate(new DateTime(2026, 11, 30)) == 46356, "serial date 2026-11-30 == 46356");
         }

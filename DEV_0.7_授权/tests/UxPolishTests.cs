@@ -391,6 +391,23 @@ namespace TianGongCadSuite {
                 Check(target.GetPropValue("零件名称") == "213" && target.GetPropValue("优先等级") == "B",
                     "QuickBomForm row displays updated host Property.xml values 213 / B");
 
+                // 验证「标准命名」按钮存在，手动把输出目录改成普通目录后点「标准命名」可一键恢复标准格式并继续随表头联动
+                Control stdNameBtn = FindControlByText(qb, "标准命名", "标准命名");
+                Check(stdNameBtn != null, "QuickBomForm exposes 标准命名 button next to 浏览…");
+                var tbOutField = typeof(QuickBomForm).GetField("tbOutput", BindingFlags.Instance | BindingFlags.NonPublic);
+                var tbTitleField = typeof(QuickBomForm).GetField("tbListTitle", BindingFlags.Instance | BindingFlags.NonPublic);
+                var tbOut = (TextBox)tbOutField.GetValue(qb);
+                var tbTitle = (TextBox)tbTitleField.GetValue(qb);
+                tbTitle.Text = "电缆型材架子";
+                tbOut.Text = modelDir; // 模拟不小心改成了普通目录，触发 outputManuallyEdited = true
+                var restoreMethod = typeof(QuickBomForm).GetMethod("RestoreStandardOutputName", BindingFlags.Instance | BindingFlags.NonPublic);
+                restoreMethod.Invoke(qb, null);
+                Check(tbOut.Text.StartsWith(modelDir, StringComparison.OrdinalIgnoreCase) && tbOut.Text.Contains("加工件清单（电缆型材架子）"),
+                    "RestoreStandardOutputName restores standard output folder format under chosen directory: " + tbOut.Text);
+                tbTitle.Text = "垫片";
+                Check(tbOut.Text.StartsWith(modelDir, StringComparison.OrdinalIgnoreCase) && tbOut.Text.Contains("加工件清单（垫片）"),
+                    "Header edit continues auto-updating output folder name under chosen base directory: " + tbOut.Text);
+
                 // 验证自动静默保存范围：零件(1) / 钣金(4) / 装配(3) 允许自动保存，工程图(2) / null 排除
                 Check(PropCardCad.IsAutoSavableOpenDoc(new FakeDocType(1)), "IsAutoSavableOpenDoc accepts PartDocument (1)");
                 Check(PropCardCad.IsAutoSavableOpenDoc(new FakeDocType(4)), "IsAutoSavableOpenDoc accepts SheetMetalDocument (4)");

@@ -473,8 +473,7 @@ namespace TianGongCadSuite {
             return "编码申请-加工件.xlsx";
         }
 
-        public static string SuggestDefaultOutputFolder(string sourceDir, BomHeader h) {
-            string folderName = SuggestFolderName(h);
+        public static string DefaultOutputBaseDir(string sourceDir) {
             string parent = "";
             try {
                 if (!string.IsNullOrEmpty(sourceDir)) {
@@ -486,7 +485,111 @@ namespace TianGongCadSuite {
             if (string.IsNullOrEmpty(parent)) {
                 parent = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
             }
+            return parent;
+        }
+
+        public static string SuggestOutputFolder(string baseDir, BomHeader h) {
+            string folderName = SuggestFolderName(h);
+            string parent = NormalizeDirPath(baseDir);
+            if (string.IsNullOrEmpty(parent)) {
+                parent = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            }
             return Path.Combine(parent, folderName);
+        }
+
+        public static string SuggestDefaultOutputFolder(string sourceDir, BomHeader h) {
+            return SuggestOutputFolder(DefaultOutputBaseDir(sourceDir), h);
+        }
+
+        // 「浏览…」选中目录后自动拼接标准格式子目录名（避免选中文件夹就丢失标准命名格式）：
+        //   · 若选中的目录本身末尾名已经等于当前标准名，则不重复套娃，把其父目录记为基准目录；
+        //   · 否则把选中目录作为父目录，在其下自动拼出「项目编号-工位号-单号-加工件清单（名称）-工程师-日期」。
+        public static string ResolveBrowsedOutputFolder(string pickedDir, BomHeader h, out string resolvedBaseDir) {
+            string norm = NormalizeDirPath(pickedDir);
+            string stdName = SuggestFolderName(h);
+            if (string.IsNullOrEmpty(norm)) {
+                resolvedBaseDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                return Path.Combine(resolvedBaseDir, stdName);
+            }
+            string leaf = SafeLeafName(norm);
+            string parent = SafeParentDir(norm);
+            if (!string.IsNullOrEmpty(parent) && string.Equals(leaf, stdName, StringComparison.OrdinalIgnoreCase)) {
+                resolvedBaseDir = parent;
+                return Path.Combine(parent, stdName);
+            }
+            resolvedBaseDir = norm;
+            return Path.Combine(norm, stdName);
+        }
+
+        // 「标准命名」按钮：在尽量保留用户选定父目录的前提下，一键恢复标准清单目录名并重新开启表头联动。
+        public static string RestoreStandardOutputFolder(string currentOutput, string currentBaseDir, string sourceDir, BomHeader h, Func<string, bool> dirExists, out string resolvedBaseDir) {
+            if (dirExists == null) dirExists = Directory.Exists;
+            string cur = NormalizeDirPath(currentOutput);
+            string baseDir = NormalizeDirPath(currentBaseDir);
+            resolvedBaseDir = "";
+
+            if (!string.IsNullOrEmpty(cur)) {
+                string parent = SafeParentDir(cur);
+                string leaf = SafeLeafName(cur);
+                if (string.IsNullOrEmpty(parent)) {
+                    // 盘符根目录（如 D:\）直接作为基准父目录
+                    resolvedBaseDir = cur;
+                } else if (!string.IsNullOrEmpty(baseDir) &&
+                           (string.Equals(cur, baseDir, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(parent, baseDir, StringComparison.OrdinalIgnoreCase))) {
+                    // 当前路径就是选定父目录或其直接子目录，保留父目录、仅重算标准目录名
+                    resolvedBaseDir = baseDir;
+                } else if (leaf.IndexOf("清单", StringComparison.Ordinal) >= 0) {
+                    // 末尾本身就是旧清单目录名：回退到其父目录再按最新表头重算，防止套娃
+                    resolvedBaseDir = parent;
+                } else {
+                    bool exists = false;
+                    try { exists = dirExists(cur); } catch { }
+                    // 若用户粘贴/选中了一个已存在的普通目录，在该目录下生成标准目录；若末尾是不存在的自定义子目录名，则保留其父目录并替换为标准名
+                    resolvedBaseDir = exists ? cur : parent;
+                }
+            }
+
+            if (string.IsNullOrEmpty(resolvedBaseDir)) {
+                resolvedBaseDir = !string.IsNullOrEmpty(baseDir) ? baseDir : DefaultOutputBaseDir(sourceDir);
+            }
+            return SuggestOutputFolder(resolvedBaseDir, h);
+        }
+
+        static string NormalizeDirPath(string path) {
+            string s = (path ?? "").Trim();
+            if (s.Length == 0) return "";
+            try {
+                string root = Path.GetPathRoot(s) ?? "";
+                string trimmed = s.TrimEnd('\\', '/');
+                if (trimmed.Length == 0) return root;
+                if (root.Length > 0 && string.Equals(trimmed + Path.DirectorySeparatorChar, root, StringComparison.OrdinalIgnoreCase)) {
+                    return root;
+                }
+                return trimmed;
+            } catch {
+                return s.TrimEnd('\\', '/');
+            }
+        }
+
+        static string SafeLeafName(string normalizedPath) {
+            if (string.IsNullOrEmpty(normalizedPath)) return "";
+            try { return Path.GetFileName(normalizedPath.TrimEnd('\\', '/')) ?? ""; }
+            catch { return ""; }
+        }
+
+        static string SafeParentDir(string normalizedPath) {
+            if (string.IsNullOrEmpty(normalizedPath)) return "";
+            try {
+                string trimmed = normalizedPath.TrimEnd('\\', '/');
+                string root = Path.GetPathRoot(normalizedPath) ?? "";
+                if (root.Length > 0 && string.Equals(trimmed + Path.DirectorySeparatorChar, root, StringComparison.OrdinalIgnoreCase)) {
+                    return "";
+                }
+                return Path.GetDirectoryName(trimmed) ?? "";
+            } catch {
+                return "";
+            }
         }
 
         static void AddIfNonEmpty(List<string> list, string value) {

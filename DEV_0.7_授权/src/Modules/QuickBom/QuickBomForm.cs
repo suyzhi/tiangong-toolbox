@@ -183,6 +183,7 @@ namespace TianGongCadSuite {
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 16000, InitialDelay = 300 };
 
         string sourceFolder = "";
+        string outputBaseDir = "";
         string lastScannedFolder = "";
         string customListTemplate = "";
         string customCodeTemplate = "";
@@ -642,15 +643,24 @@ namespace TianGongCadSuite {
             dpIssue.Font = Ui.F8; dpIssue.Margin = Ui.SPad(0, 3, 6, 3); dpIssue.Dock = DockStyle.Fill;
             dpDelivery.Font = Ui.F8; dpDelivery.Margin = Ui.SPad(0, 3, 2, 3); dpDelivery.Dock = DockStyle.Fill;
 
+            var btnStdName = Ui.Small("标准命名");
+            tips.SetToolTip(btnStdName, "按表头自动拼成标准清单目录名（并恢复随表头字段联动更新）");
+            btnStdName.Click += (s, e) => RestoreStandardOutputName();
             var btnBrowse = Ui.Small("浏览…");
+            tips.SetToolTip(btnBrowse, "选择清单保存到的父目录（自动在其下生成标准格式文件夹）");
             btnBrowse.Click += (s, e) => BrowseOutput();
             var outWrap = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Rail, Margin = Ui.SPad(0, 2, 0, 2) };
             outWrap.Controls.Add(tbOutput);
+            outWrap.Controls.Add(btnStdName);
             outWrap.Controls.Add(btnBrowse);
             outWrap.Resize += (s, e) => {
                 int bw = btnBrowse.Width;
+                int sw = btnStdName.Width;
+                int gap = Ui.S(4);
                 int th = tbOutput.PreferredHeight > 0 ? tbOutput.PreferredHeight : Ui.S(24);
-                tbOutput.SetBounds(0, Math.Max(0, (outWrap.Height - th) / 2), Math.Max(Ui.S(60), outWrap.Width - bw - Ui.S(6)), th);
+                int rightBtnsW = sw + gap + bw;
+                tbOutput.SetBounds(0, Math.Max(0, (outWrap.Height - th) / 2), Math.Max(Ui.S(60), outWrap.Width - rightBtnsW - Ui.S(6)), th);
+                btnStdName.SetBounds(Math.Max(0, outWrap.Width - rightBtnsW), Math.Max(0, (outWrap.Height - btnStdName.Height) / 2), sw, btnStdName.Height);
                 btnBrowse.SetBounds(Math.Max(0, outWrap.Width - bw), Math.Max(0, (outWrap.Height - btnBrowse.Height) / 2), bw, btnBrowse.Height);
             };
 
@@ -1491,6 +1501,7 @@ namespace TianGongCadSuite {
                 sourceFolder = string.IsNullOrEmpty(srcPath) ? "" : (Directory.Exists(srcPath) ? srcPath : Path.GetDirectoryName(srcPath));
                 // 切到新文档时恢复按新表头自动推荐输出目录，避免复用窗口后误覆盖上一装配手动选过的旧输出目录
                 outputManuallyEdited = false;
+                outputBaseDir = "";
                 shell.SetTitle(Title, source);
                 ApplyInferredHeader(srcPath, true);
                 ValidateRenames();
@@ -1595,6 +1606,7 @@ namespace TianGongCadSuite {
                 sourceFolder = folder;
                 lastScannedFolder = folder;
                 outputManuallyEdited = false;
+                outputBaseDir = "";
                 string folderName = Path.GetFileName(folder.TrimEnd('\\', '/'));
                 shell.SetTitle(Title, "文件夹「" + folderName + "」" + (recursive ? "（含子文件夹）" : "（仅当前层）"));
                 ApplyInferredHeader(folder, true);
@@ -1872,7 +1884,10 @@ namespace TianGongCadSuite {
             if (outputManuallyEdited) return;
             suppressHeaderEvents = true;
             try {
-                tbOutput.Text = BomRules.SuggestDefaultOutputFolder(sourceFolder, ReadHeaderFromUi());
+                var h = ReadHeaderFromUi();
+                tbOutput.Text = string.IsNullOrEmpty(outputBaseDir)
+                    ? BomRules.SuggestDefaultOutputFolder(sourceFolder, h)
+                    : BomRules.SuggestOutputFolder(outputBaseDir, h);
             } finally {
                 suppressHeaderEvents = false;
             }
@@ -1916,11 +1931,37 @@ namespace TianGongCadSuite {
         }
 
         void BrowseOutput() {
-            string dir = FolderPicker.Pick(this, "选择清单输出目录", tbOutput.Text.Trim(), "quickbom.output");
+            string cur = tbOutput.Text.Trim();
+            string initDir = "";
+            if (!string.IsNullOrEmpty(outputBaseDir) && Directory.Exists(outputBaseDir)) initDir = outputBaseDir;
+            else if (!string.IsNullOrEmpty(cur) && Directory.Exists(cur)) initDir = cur;
+            else if (!string.IsNullOrEmpty(cur)) {
+                try {
+                    string p = Path.GetDirectoryName(cur.TrimEnd('\\', '/'));
+                    if (!string.IsNullOrEmpty(p) && Directory.Exists(p)) initDir = p;
+                } catch { }
+            }
+            if (string.IsNullOrEmpty(initDir) && !string.IsNullOrEmpty(sourceFolder) && Directory.Exists(sourceFolder)) initDir = sourceFolder;
+
+            string dir = FolderPicker.Pick(this, "选择清单保存位置（自动在其下生成标准命名文件夹）", initDir, "quickbom.output");
             if (string.IsNullOrEmpty(dir)) return;
-            outputManuallyEdited = true;
+            string nextBase;
+            string nextPath = BomRules.ResolveBrowsedOutputFolder(dir, ReadHeaderFromUi(), out nextBase);
+            outputBaseDir = nextBase;
+            outputManuallyEdited = false;
             suppressHeaderEvents = true;
-            try { tbOutput.Text = dir; } finally { suppressHeaderEvents = false; }
+            try { tbOutput.Text = nextPath; } finally { suppressHeaderEvents = false; }
+            SetStatus("已选定输出位置，目录名已按标准格式自动生成并保持随表头联动。", Ui.Muted);
+        }
+
+        void RestoreStandardOutputName() {
+            string nextBase;
+            string nextPath = BomRules.RestoreStandardOutputFolder(tbOutput.Text.Trim(), outputBaseDir, sourceFolder, ReadHeaderFromUi(), Directory.Exists, out nextBase);
+            outputBaseDir = nextBase;
+            outputManuallyEdited = false;
+            suppressHeaderEvents = true;
+            try { tbOutput.Text = nextPath; } finally { suppressHeaderEvents = false; }
+            SetStatus("已恢复标准格式输出目录名，后续修改表头会自动联动更新。", Ui.Ok);
         }
 
         // ---- 表格渲染与实时联动 ----
