@@ -10,13 +10,15 @@ namespace TianGongCadSuite {
         public readonly BomItem Bom;
         public readonly PropCardRow Prop;
         public readonly RenameRow Rename;
+        public ICollection<string> PreferredPropKeys;
         public bool HasCfgFollower;
         public string CompanionProblem = "";
 
-        public WorkbenchRow(BomItem bom, PropCardRow prop, RenameRow rename) {
+        public WorkbenchRow(BomItem bom, PropCardRow prop, RenameRow rename, ICollection<string> preferredPropKeys = null) {
             Bom = bom ?? new BomItem();
             Prop = prop ?? new PropCardRow();
             Rename = rename ?? new RenameRow();
+            PreferredPropKeys = preferredPropKeys;
         }
 
         public bool IsDraftOnly {
@@ -51,10 +53,10 @@ namespace TianGongCadSuite {
         }
 
         // 文件里实际对应的 Custom 属性键名（双向对称兼容别名组：零件名称/零件名、图号/零件图号、表面处理/材料处理、优先等级/加工优先等级）。
-        // 优先顺序：已编辑的别名 > 文件里有非空原值的别名 > 文件里已存在的别名 > 规范字段名。
+        // 优先顺序：已编辑的别名 > 天工内置属性卡（Property.xml）启用的非空别名 > 文件里其它非空别名 > 启用的已存在别名 > 其它已存在别名 > 规范字段名。
         public string PropKeyFor(string field) {
             string canonical = WorkbenchRules.CanonicalCoreField(field);
-            var aliases = WorkbenchRules.CoreAliasGroup(canonical);
+            var aliases = WorkbenchRules.OrderedAliasGroup(canonical, PreferredPropKeys);
             if (aliases.Length <= 1) return canonical;
             for (int i = 0; i < aliases.Length; i++) {
                 if (Prop.IsEdited(aliases[i])) return aliases[i];
@@ -214,21 +216,23 @@ namespace TianGongCadSuite {
 
         string OrigPropValue(string field) {
             string canonical = WorkbenchRules.CanonicalCoreField(field);
-            var aliases = WorkbenchRules.CoreAliasGroup(canonical);
+            var aliases = WorkbenchRules.OrderedAliasGroup(canonical, PreferredPropKeys);
             for (int i = 0; i < aliases.Length; i++) {
                 string v;
                 if (Prop.Original.TryGetValue(aliases[i], out v) && !string.IsNullOrWhiteSpace(v)) return v.Trim();
             }
-            string raw;
-            if (Prop.Original.TryGetValue(canonical, out raw)) return raw ?? "";
+            for (int i = 0; i < aliases.Length; i++) {
+                string raw;
+                if (Prop.Original.TryGetValue(aliases[i], out raw)) return raw ?? "";
+            }
             return "";
         }
 
         public void SyncBomFromPropOriginal() {
-            string pName = OrigPropValue("零件名称");
-            if (pName.Length > 0) Bom.PartName = pName;
             string dno = OrigPropValue("图号");
             Bom.DrawingNo = dno.Length > 0 ? dno : Path.GetFileNameWithoutExtension(Bom.ModelPath ?? "");
+            string pName = OrigPropValue("零件名称");
+            Bom.PartName = pName.Length > 0 ? pName : Bom.DrawingNo;
             Bom.QuantityBlank = false;
             Bom.QuantityInvalid = "";
             string qty = OrigPropValue("数量");
@@ -241,6 +245,124 @@ namespace TianGongCadSuite {
             string prio = OrigPropValue("优先等级");
             Bom.Priority = prio.Length > 0 ? prio : "A";
             ReclassifyIfAuto();
+        }
+
+        // 从 CAD 外部刷新该行的最新属性（例如用户在天工属性卡修改了零件名/图号/材料后切回工作台）：
+        //   · 实时更新 Prop.Original、Bom.RawCustomProps 与材料；
+        //   · 保留工作台里用户尚未落盘的 Edited 修改（若外部新值已与待写入值一致则自动消脏）；
+        //   · 仅更新未被用户编辑的 Bom 核心字段，返回是否有可见内容变化。
+        public bool MergeExternalProps(IDictionary<string, string> freshCustom, string freshMaterial, string freshSummaryAuthor, string readProblem) {
+            if (IsDraftOnly) return false;
+            bool changed = false;
+            string nextProb = readProblem ?? "";
+            if (!string.Equals(Prop.Problem, nextProb, StringComparison.Ordinal)) {
+                Prop.Problem = nextProb;
+                Bom.ReadProblem = nextProb;
+                changed = true;
+            }
+            if (nextProb.Length > 0 || freshCustom == null) return changed;
+
+            var normalized = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in freshCustom) {
+                if (!string.IsNullOrEmpty(kv.Key) && !normalized.ContainsKey(kv.Key)) {
+                    normalized[kv.Key] = PropCardRow.Clean(kv.Value);
+                }
+            }
+
+            if (Prop.Original.Count != normalized.Count) {
+                changed = true;
+            } else {
+                foreach (var kv in normalized) {
+                    string oldVal;
+                    if (!Prop.Original.TryGetValue(kv.Key, out oldVal) || !string.Equals(oldVal ?? "", kv.Value, StringComparison.Ordinal)) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+
+            string cleanMat = PropCardRow.Clean(freshMaterial);
+            if (cleanMat.Length == 0) {
+                string cm;
+                if (normalized.TryGetValue("材料", out cm) && cm.Length > 0) cleanMat = cm;
+                else if (normalized.TryGetValue("Material", out cm) && cm.Length > 0) cleanMat = cm;
+            }
+            if (!string.Equals(Prop.Material ?? "", cleanMat, StringComparison.Ordinal)) {
+                Prop.Material = cleanMat;
+                if (cleanMat.Length > 0 || !string.IsNullOrEmpty(Bom.Material)) {
+                    Bom.Material = cleanMat;
+                }
+                changed = true;
+            }
+
+            if (!changed) return false;
+
+            Prop.Original.Clear();
+            Bom.RawCustomProps.Clear();
+            foreach (var kv in normalized) {
+                Prop.Original[kv.Key] = kv.Value;
+                Bom.RawCustomProps[kv.Key] = kv.Value;
+            }
+
+            // 若用户在工作台里编辑过的值现在已与 CAD 里的原值一致，自动消脏
+            foreach (var ek in Prop.Edited.Keys.ToList()) {
+                string ev = Prop.Edited[ek] ?? "";
+                string ov;
+                bool had = Prop.Original.TryGetValue(ek, out ov);
+                if ((had && string.Equals(ov ?? "", ev, StringComparison.Ordinal)) || (!had && ev.Length == 0)) {
+                    Prop.Edited.Remove(ek);
+                }
+            }
+
+            // 同步未被用户编辑的 Bom 核心字段
+            if (!IsPropEdited("图号")) {
+                string dno = OrigPropValue("图号");
+                Bom.DrawingNo = dno.Length > 0 ? dno : Path.GetFileNameWithoutExtension(Bom.ModelPath ?? "");
+            }
+            if (!IsPropEdited("零件名称")) {
+                string pName = OrigPropValue("零件名称");
+                Bom.PartName = pName.Length > 0 ? pName : Bom.DrawingNo;
+            }
+            if (!IsPropEdited("数量")) {
+                Bom.QuantityBlank = false;
+                Bom.QuantityInvalid = "";
+                string qty = OrigPropValue("数量");
+                int q;
+                if (int.TryParse(qty, out q) && q > 0) {
+                    Bom.PropQuantity = q;
+                    Bom.Quantity = q;
+                } else {
+                    Bom.PropQuantity = 0;
+                    Bom.Quantity = Math.Max(1, Bom.OccCount);
+                }
+            }
+            if (!IsPropEdited("表面处理")) {
+                Bom.SurfaceTreatment = OrigPropValue("表面处理");
+            }
+            if (!IsPropEdited("批次")) {
+                string batch = OrigPropValue("批次");
+                Bom.Batch = batch.Length > 0 ? batch : "第一批";
+            }
+            if (!IsPropEdited("优先等级")) {
+                string prio = OrigPropValue("优先等级");
+                Bom.Priority = prio.Length > 0 ? prio : "A";
+            }
+            if (!IsPropEdited("项目名称")) {
+                string proj;
+                if (Prop.Original.TryGetValue("项目名称", out proj)) Bom.ProjectNameHint = proj ?? "";
+            }
+            if (!IsPropEdited("作者") && !IsPropEdited("设计")) {
+                var designerKeys = WorkbenchRules.OrderedKeys(new[] { "设计", "作者", "设计者" }, PreferredPropKeys);
+                string designer = "";
+                for (int i = 0; i < designerKeys.Length; i++) {
+                    string dv;
+                    if (Prop.Original.TryGetValue(designerKeys[i], out dv) && !string.IsNullOrWhiteSpace(dv)) { designer = dv.Trim(); break; }
+                }
+                if (designer.Length == 0 && !string.IsNullOrWhiteSpace(freshSummaryAuthor)) designer = freshSummaryAuthor.Trim();
+                if (designer.Length > 0) Bom.DesignerHint = designer;
+            }
+            ReclassifyIfAuto();
+            return true;
         }
 
         public void RefreshCompanions(Func<string, bool> exists) {
@@ -387,6 +509,27 @@ namespace TianGongCadSuite {
             return new[] { field };
         }
 
+        // 按天工属性卡（Property.xml）启用的首选键重排别名顺序：
+        // 当文件同时存在「零件名称=旧值」与天工属性卡刚改过的「零件名=新值」时，始终优先读取属性卡对应的「零件名」（同理「优先等级」优先于「加工优先等级」）。
+        public static string[] OrderedAliasGroup(string field, ICollection<string> preferredKeys) {
+            return OrderedKeys(CoreAliasGroup(field), preferredKeys);
+        }
+
+        public static string[] OrderedKeys(string[] keys, ICollection<string> preferredKeys) {
+            if (keys == null || keys.Length <= 1 || preferredKeys == null || preferredKeys.Count == 0) {
+                return keys ?? new string[0];
+            }
+            var preferred = new List<string>(keys.Length);
+            var rest = new List<string>(keys.Length);
+            for (int i = 0; i < keys.Length; i++) {
+                if (preferredKeys.Contains(keys[i])) preferred.Add(keys[i]);
+                else rest.Add(keys[i]);
+            }
+            if (preferred.Count == 0 || rest.Count == 0) return keys;
+            preferred.AddRange(rest);
+            return preferred.ToArray();
+        }
+
         // 常用机械工程字段下拉联想词库（用于单元格编辑自动补全，仍支持自由输入任意值）
         public static readonly string[] SuggestedMaterials = {
             "45#", "45#钢", "Q235-B", "Q235A", "AL6061", "AL6061-T6", "AL5052", "AL7075",
@@ -448,6 +591,10 @@ namespace TianGongCadSuite {
         }
 
         public static WorkbenchRow CreateRow(BomItem bom, Func<string, bool> exists) {
+            return CreateRow(bom, exists, null);
+        }
+
+        public static WorkbenchRow CreateRow(BomItem bom, Func<string, bool> exists, ICollection<string> preferredPropKeys) {
             if (exists == null) exists = File.Exists;
             string path = bom.ModelPath ?? "";
             var prop = new PropCardRow {
@@ -463,7 +610,7 @@ namespace TianGongCadSuite {
                 Path = path,
                 Locked = LockReason(path, true)
             };
-            var row = new WorkbenchRow(bom, prop, ren);
+            var row = new WorkbenchRow(bom, prop, ren, preferredPropKeys);
             row.RefreshCompanions(exists);
             return row;
         }

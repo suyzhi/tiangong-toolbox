@@ -374,8 +374,37 @@ namespace TianGongCadSuite {
                 Check(!(bool)hasPending.Invoke(qb, new object[] { target }), "QuickBomForm clears pending prop state after Committed");
                 Check(!writeBtn.Enabled, "QuickBomForm disables writePropsBtn once all properties are synced");
 
+                // 验证「刷新属性」右上角按钮存在，且外部修改 零件名 后 MergeExternalProps 优先显示新值
+                Control refreshBtn = FindControlByText(qb, "刷新属性", "刷新属性");
+                Check(refreshBtn != null, "QuickBomForm exposes 刷新属性 header button");
+                target.PreferredPropKeys = hostSet;
+                var extFresh = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                    { "零件名称", "V型块" },
+                    { "零件名", "213" },
+                    { "图号", "SK26.01-SD-10-001" },
+                    { "数量", "18" },
+                    { "批次", "第一批" },
+                    { "优先等级", "B" },
+                    { "加工优先等级", "A" }
+                };
+                Check(target.MergeExternalProps(extFresh, "PA6G", "苏英治", ""), "QuickBomForm row merges updated CAD properties");
+                Check(target.GetPropValue("零件名称") == "213" && target.GetPropValue("优先等级") == "B",
+                    "QuickBomForm row displays updated host Property.xml values 213 / B");
+
+                // 验证自动静默保存范围：零件(1) / 钣金(4) / 装配(3) 允许自动保存，工程图(2) / null 排除
+                Check(PropCardCad.IsAutoSavableOpenDoc(new FakeDocType(1)), "IsAutoSavableOpenDoc accepts PartDocument (1)");
+                Check(PropCardCad.IsAutoSavableOpenDoc(new FakeDocType(4)), "IsAutoSavableOpenDoc accepts SheetMetalDocument (4)");
+                Check(PropCardCad.IsAutoSavableOpenDoc(new FakeDocType(3)), "IsAutoSavableOpenDoc accepts AssemblyDocument (3)");
+                Check(!PropCardCad.IsAutoSavableOpenDoc(new FakeDocType(2)), "IsAutoSavableOpenDoc excludes DraftDocument (2)");
+                Check(!PropCardCad.IsAutoSavableOpenDoc(null), "IsAutoSavableOpenDoc rejects null");
+
                 qb.TestForceClose();
             }
+        }
+
+        sealed class FakeDocType {
+            public int Type { get; private set; }
+            public FakeDocType(int type) { Type = type; }
         }
 
         static Control FindControlByText(Control root, string textA, string textB) {

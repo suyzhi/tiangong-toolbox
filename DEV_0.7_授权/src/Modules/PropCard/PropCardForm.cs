@@ -30,6 +30,7 @@ namespace TianGongCadSuite {
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 16000, InitialDelay = 300 };
         readonly CadKeyShield keyShield;
         bool loading, busy, columnsBuilt;
+        DateTime lastAutoRefreshUtc = DateTime.MinValue;
         public bool Busy { get { return busy; } }
         public string BusyWhat { get { return "读写属性"; } }
         // 一百多个文件要读写十几秒到几十秒：期间隔一会儿泵一次消息（窗口禁用着，点不了），不然 Windows 把天工判成"未响应"
@@ -91,6 +92,7 @@ namespace TianGongCadSuite {
             shell.RailBottom = foot;
 
             // ---- 正文 ----
+            var refresh = Ui.Small("刷新属性"); refresh.Click += (s, e) => RefreshFromCad();
             var remove = Ui.Small("移除选中行"); remove.Click += (s, e) => RemoveSelectedRows();
             var columns = Ui.Small("列…"); columns.Click += (s, e) => EditColumns();
             // 撤销修改 = 丢掉全部没写入的格子：手一滑点到就几十格白填，先问一句
@@ -100,8 +102,8 @@ namespace TianGongCadSuite {
                 if (MessageBox.Show(this, "丢掉 " + dirty + " 个文件里还没写入的修改？", "属性卡填写", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 foreach (var r in rows) r.Edited.Clear(); Rebuild();
             };
-            foreach (var b2 in new[] { remove, columns, revert }) ((FlatButton)b2).SetFore(Ui.Text2);
-            shell.AddHeader(page, remove); shell.AddHeader(page, columns); shell.AddHeader(page, revert);
+            foreach (var b2 in new[] { refresh, remove, columns, revert }) ((FlatButton)b2).SetFore(Ui.Text2);
+            shell.AddHeader(page, refresh); shell.AddHeader(page, remove); shell.AddHeader(page, columns); shell.AddHeader(page, revert);
             var stack = new VerticalStack { Dock = DockStyle.Fill, Padding = new Padding(0), Gap = Ui.S(10), AutoScroll = false };
             page.Body.Controls.Add(stack);
             var bar = new Panel { Height = Ui.S(62), BackColor = Ui.Bg };
@@ -140,6 +142,7 @@ namespace TianGongCadSuite {
             status.ForeColor = Ui.Muted;
             FormClosing += OnClosing;
             FormClosed += (s, e) => { keyShield.Dispose(); filterDebounce.Stop(); filterDebounce.Dispose(); tips.Dispose(); };
+            Activated += (s, e) => TryAutoSyncOpenDocs();
             UpdateStatus();
         }
         Action ResolveShieldShortcut(Keys keyData){
@@ -474,6 +477,47 @@ namespace TianGongCadSuite {
             Rebuild();
         }
 
+        void TryAutoSyncOpenDocs(){
+            if (busy || loading || IsDisposed || app == null || rows.Count == 0) return;
+            if ((DateTime.UtcNow - lastAutoRefreshUtc).TotalMilliseconds < 800) return;
+            lastAutoRefreshUtc = DateTime.UtcNow;
+            cad.InvalidateOpenCache();
+            int updated = 0;
+            for (int i = 0; i < rows.Count; i++) {
+                PropCardRow fresh;
+                if (!cad.TryReadDirectOpenDoc(rows[i].Path, out fresh)) continue;
+                if (rows[i].MergeOriginal(fresh.Original, fresh.Material, fresh.Problem)) updated++;
+            }
+            if (updated > 0) {
+                Rebuild();
+                status.Text = "已自动同步 " + updated + " 个天工打开文档的最新属性。";
+                status.ForeColor = Ui.Ok;
+            }
+        }
+
+        void RefreshFromCad(){
+            if (busy || rows.Count == 0) return;
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
+            BeginBusy();
+            int updated = 0;
+            try {
+                cad.InvalidateOpenCache();
+                for (int i = 0; i < rows.Count; i++) {
+                    Pulse("刷新属性 " + (i + 1) + " / " + rows.Count + " …");
+                    var fresh = cad.Read(rows[i].Path);
+                    if (rows[i].MergeOriginal(fresh.Original, fresh.Material, fresh.Problem)) updated++;
+                }
+            } finally {
+                lastAutoRefreshUtc = DateTime.UtcNow;
+                EndBusy();
+            }
+            Rebuild();
+            status.Text = updated > 0
+                ? "已从天工刷新属性：更新 " + updated + " 个文件（保留未写入的修改）。"
+                : "已核对全部 " + rows.Count + " 个文件，属性均为最新。";
+            status.ForeColor = updated > 0 ? Ui.Ok : Ui.Muted;
+        }
+
         // ---------- 写入 ----------
 
         void WriteAll(){
@@ -483,24 +527,29 @@ namespace TianGongCadSuite {
                 status.ForeColor = Ui.Bad;
                 return;
             }
+            var dirtyRows = rows.Where(r => r.Dirty).ToArray();
             int ok = 0, total = 0, unsaved = 0;
             var problems = new List<string>();
             BeginBusy();
             write.Enabled = false;
             try {
-                foreach (var r in rows.ToArray()) {
-                    if (!r.Dirty) continue;
-                    total++;
-                    // 读失败的文件不知道原来有哪些属性：照写的话「补齐」会把它原有的属性全当成缺的、写成空值
-                    if (r.Problem.Length > 0) { problems.Add(r.FileName + "：读取失败的文件不写（" + r.Problem + "），请先点「载入当前文档」重读"); continue; }
-                    Pulse("写入中 " + total + " …　" + r.FileName);
-                    var writes = r.Writes(fields, fillMissing.Checked);
-                    string result = cad.Write(r, writes);
-                    if (result == PropCardCad.SaveHint) { r.Committed(writes); ok++; unsaved++; }
-                    else if (result.Length == 0) { r.Committed(writes); ok++; }
-                    else problems.Add(r.FileName + "：" + result);
+                using (cad.BeginWriteSession(dirtyRows.Where(r => r.Problem.Length == 0).Select(r => r.Path))) {
+                    foreach (var r in dirtyRows) {
+                        total++;
+                        // 读失败的文件不知道原来有哪些属性：照写的话「补齐」会把它原有的属性全当成缺的、写成空值
+                        if (r.Problem.Length > 0) { problems.Add(r.FileName + "：读取失败的文件不写（" + r.Problem + "），请先点「载入当前文档」重读"); continue; }
+                        Pulse("写入中 " + total + " …　" + r.FileName);
+                        var writes = r.Writes(fields, fillMissing.Checked);
+                        string result = cad.Write(r, writes);
+                        if (result == PropCardCad.SaveHint) { r.Committed(writes); ok++; unsaved++; }
+                        else if (result.Length == 0) { r.Committed(writes); ok++; }
+                        else problems.Add(r.FileName + "：" + result);
+                    }
                 }
-            } finally { EndBusy(); }
+            } finally {
+                lastAutoRefreshUtc = DateTime.UtcNow;
+                EndBusy();
+            }
             Rebuild();
             status.Text = "写好 " + ok + " / " + total + " 个文件"
                 + (unsaved > 0 ? "；其中 " + unsaved + " 个在 CAD 里开着，写进了 CAD，请回 CAD 按 Ctrl+S 保存（装配 / 工程图里的零件会一起保存）" : "")

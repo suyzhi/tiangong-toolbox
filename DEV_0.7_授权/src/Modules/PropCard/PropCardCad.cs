@@ -27,6 +27,7 @@ namespace TianGongCadSuite {
     // 所以属性组件一律按名字后期绑定（Late，每次现查编号），内存文档一律按接口类型调，两边都不用 dynamic。
     public sealed class PropCardCad {
         public const string SaveHint = "提示：已写进 CAD 里打开着的文件，请在 CAD 里保存";
+        const string IntelligentToolAddInGuid = "{B4EC3F0C-E110-4578-84B5-4DF733BD79D4}";
         readonly F.Application app;
         object root;   // 收集时的当前文档（装配 / 工程图 / 零件），写入时用来找已加载的文档
         Dictionary<string, object> opened;   // 文件路径 → CAD 里打开着的文档（Documents + 工程图 ModelLinks）；每次写会话重建
@@ -35,6 +36,7 @@ namespace TianGongCadSuite {
         readonly Dictionary<string, A.Occurrence> occurrences = new Dictionary<string, A.Occurrence>(StringComparer.OrdinalIgnoreCase);
         // 扫描 CAD 里所有已打开装配/装配图间接加载着的实例（弥补「扫描文件夹 / 添加文件」时 root 为空导致误写磁盘）
         Dictionary<string, A.Occurrence> openAsmOccurrences;
+        int writeSessionDepth;
 
         public PropCardCad(F.Application application){ app = application; }
 
@@ -299,9 +301,176 @@ namespace TianGongCadSuite {
             return "";
         }
 
+        public bool TryReadDirectOpenDoc(string path, out PropCardRow row){
+            row = null;
+            if (app == null || string.IsNullOrEmpty(path)) return false;
+            object topDoc = FindDirectOpenedDocument(path);
+            if (topDoc == null) return false;
+            var fresh = new PropCardRow { Path = path };
+            if (!TryReadDocIntoRow(topDoc, fresh)) return false;
+            row = fresh;
+            return true;
+        }
+
+        // 批量写属性会话：天工内置「智能工具（IntelligentTool）」的属性卡面板会缓存打开文档的旧界面值，
+        // 并在文档 BeforeSave 时把旧缓存写回 Custom 属性覆盖插件刚写入的值。
+        // 当本批写入包含已在 CAD 中打开的文件时，整批只在首尾断开/重连一次 IntelligentTool：
+        //   1. 写入与静默保存期间不会触发属性卡的旧缓存覆盖；
+        //   2. 写入完成后重连 IntelligentTool，让天工右侧「属性卡」面板立即按新属性重建并刷新显示；
+        //   3. 全部都是未打开磁盘文件时完全不碰 IntelligentTool，零额外开销。
+        public IDisposable BeginWriteSession(IEnumerable<string> targetPaths){
+            writeSessionDepth++;
+            if (writeSessionDepth > 1 || app == null) {
+                return new WriteSessionScope(this, null);
+            }
+            bool anyLoaded = false;
+            if (targetPaths != null) {
+                foreach (string p in targetPaths) {
+                    if (!string.IsNullOrEmpty(p) && LoadedDocument(p) != null) {
+                        anyLoaded = true;
+                        break;
+                    }
+                }
+            }
+            F.AddIn suspended = anyLoaded ? TryDisconnectHostPropertyCard() : null;
+            return new WriteSessionScope(this, suspended);
+        }
+
+        IDisposable BeginWriteSessionForOpenDoc(){
+            writeSessionDepth++;
+            if (writeSessionDepth > 1 || app == null) {
+                return new WriteSessionScope(this, null);
+            }
+            F.AddIn suspended = TryDisconnectHostPropertyCard();
+            return new WriteSessionScope(this, suspended);
+        }
+
+        F.AddIn TryDisconnectHostPropertyCard(){
+            if (app == null) return null;
+            try {
+                F.AddIn target = Attempt("查找天工内置属性卡插件", () => {
+                    var addIns = app.AddIns;
+                    for (int i = 1; i <= addIns.Count; i++) {
+                        var a = addIns.Item(i);
+                        string guid = "";
+                        try { guid = a.GUID ?? ""; } catch { }
+                        if (string.Equals(guid, IntelligentToolAddInGuid, StringComparison.OrdinalIgnoreCase)) return a;
+                    }
+                    return null;
+                });
+                if (target == null) return null;
+                bool connected = false;
+                try { connected = target.Connect; } catch { }
+                if (!connected) return null;
+                Attempt("暂停天工内置属性卡缓存", () => {
+                    target.Connect = false;
+                    return true;
+                });
+                Idle();
+                return target;
+            } catch (Exception e) {
+                Log.Write("PropCardSuspendHost", e);
+                return null;
+            }
+        }
+
+        void RestoreHostPropertyCard(F.AddIn addIn){
+            if (addIn == null) return;
+            try {
+                Attempt("重连天工内置属性卡以刷新界面", () => {
+                    addIn.Connect = true;
+                    return true;
+                });
+                Idle();
+                TriggerActiveDocumentChangeForHostCard();
+            } catch (Exception e) {
+                Log.Write("PropCardRestoreHost", e);
+            }
+        }
+
+        // IntelligentTool 仅在 AfterActiveDocumentChange / AfterDocumentOpen 时为文档创建右侧「属性卡」面板。
+        // 重连 IntelligentTool 后若当前只开着一个文档，需要触发一次激活文档切换（多文档切一下再切回；单文档闪开闪关一个空白零件），
+        // 让当前打开文档立即重建全新的「属性卡」并展示刚写入的新属性。
+        void TriggerActiveDocumentChangeForHostCard(){
+            if (app == null) return;
+            object origActive = null;
+            try { origActive = app.ActiveDocument; } catch { }
+            if (origActive == null || SafeBoolProp(origActive, "InPlaceActivated")) return;
+            string origName = FullName(origActive);
+
+            bool oldAlerts = true, alertsChanged = false;
+            bool oldScreen = true, screenChanged = false;
+            try {
+                try { oldAlerts = app.DisplayAlerts; app.DisplayAlerts = false; alertsChanged = true; } catch { }
+                try { oldScreen = app.ScreenUpdating; app.ScreenUpdating = false; screenChanged = true; } catch { }
+
+                object other = null;
+                try {
+                    var docs = app.Documents;
+                    for (int i = 1; i <= docs.Count; i++) {
+                        object d = docs.Item(i);
+                        if (d != null && !string.Equals(FullName(d), origName, StringComparison.OrdinalIgnoreCase)) {
+                            other = d;
+                            break;
+                        }
+                    }
+                } catch { }
+
+                if (other != null) {
+                    Attempt("切换文档以刷新属性卡", () => { ((F.SolidEdgeDocument)other).Activate(); return true; });
+                    Idle();
+                    Attempt("切回原活动文档以重建属性卡", () => { ((F.SolidEdgeDocument)origActive).Activate(); return true; });
+                    Idle();
+                } else {
+                    object tmpDoc = null;
+                    try {
+                        tmpDoc = Attempt("新建临时空白文档以触发属性卡重建", () => app.Documents.Add("SolidEdge.PartDocument"));
+                        Idle();
+                    } finally {
+                        if (tmpDoc != null) {
+                            try { Attempt("关闭临时空白文档", () => { ((F.SolidEdgeDocument)tmpDoc).Close(false); return true; }); } catch { }
+                            Idle();
+                        }
+                    }
+                    try { Attempt("恢复激活原文档", () => { ((F.SolidEdgeDocument)origActive).Activate(); return true; }); } catch { }
+                    Idle();
+                }
+            } catch (Exception e) {
+                Log.Write("PropCardRefreshHostUi", e);
+            } finally {
+                if (screenChanged) { try { app.ScreenUpdating = oldScreen; } catch { } }
+                if (alertsChanged) { try { app.DisplayAlerts = oldAlerts; } catch { } }
+            }
+        }
+
+        void Idle(){
+            for (int k = 0; k < 4; k++) {
+                try { if (app != null) app.DoIdle(); } catch { }
+            }
+        }
+
+        sealed class WriteSessionScope : IDisposable {
+            readonly PropCardCad owner;
+            readonly F.AddIn suspendedAddIn;
+            bool disposed;
+            public WriteSessionScope(PropCardCad owner, F.AddIn suspendedAddIn){
+                this.owner = owner;
+                this.suspendedAddIn = suspendedAddIn;
+            }
+            public void Dispose(){
+                if (disposed) return;
+                disposed = true;
+                try {
+                    if (suspendedAddIn != null) owner.RestoreHostPropertyCard(suspendedAddIn);
+                } finally {
+                    if (owner.writeSessionDepth > 0) owner.writeSessionDepth--;
+                }
+            }
+        }
+
         // ---------- 写 ----------
 
-        // 返回空串 = 写好并已存盘；SaveHint = 写进了 CAD 内存里的文档（如打开的装配，要用户自己保存）；其他 = 失败原因
+        // 返回空串 = 写好并已存盘；SaveHint = 写进了 CAD 内存里的文档（如工程图或只读文档，要用户自己保存）；其他 = 失败原因
         public string Write(PropCardRow row, List<KeyValuePair<string, string>> writes){
             ICollection<string> overwrite = row != null && row.Edited != null
                 ? (ICollection<string>)new HashSet<string>(row.Edited.Keys, StringComparer.OrdinalIgnoreCase)
@@ -314,26 +483,32 @@ namespace TianGongCadSuite {
             var ow = NormalizeOverwriteSet(overwriteKeys);
             object doc = LoadedDocument(row.Path);
             if (doc != null) {
-                try {
-                    Attempt("写内存文档属性", () => {
-                        var sets = DocPropertySets(doc);
-                        var custom = sets.Item("Custom");
-                        PutDocCore(custom, writes, ow);
-                        // 必须显式调用 Properties.Save() 与 PropertySets.Save()，将改动冲刷进天工文档属性存储与属性卡缓存
-                        try { custom.Save(); } catch { }
-                        sets.Save();
-                        return true;
-                    });
-                    // 写后回读核验：确认所有改动字段已真正写入内存属性集合，防止静默丢值
-                    VerifyDocWritten(doc, writes, ow);
-                    // 已打开的零件/钣金（含装配/工程图引用加载的子零件）直接静默 Save 落盘，彻底解决“提示回零件保存但保存后属性卡仍未写入”的问题；
-                    // 装配与工程图本体不自动 Save（保存装配会弹确认框，保存工程图存在日期域刷新问题），仍返回 SaveHint 提醒用户保存。
-                    if (TryAutoSaveOpenPart(doc, row.Path)) return "";
-                    return SaveHint;
-                } catch (Exception e) {
-                    // 文件已在 CAD 内存里加载：写内存失败时绝不穿透写磁盘，否则会触发天工「加载后已被其他用户修改」弹窗或造成磁盘与内存撕裂
-                    Log.Write("PropCardWriteDoc " + row.Path, e);
-                    return "文件已在天工中打开，写不进内存文档（未改写磁盘以免冲突）：" + Message(e);
+                using (BeginWriteSessionForOpenDoc()) {
+                    try {
+                        Attempt("写内存文档属性", () => {
+                            var sets = DocPropertySets(doc);
+                            var custom = sets.Item("Custom");
+                            PutDocCore(custom, writes, ow);
+                            // 必须显式调用 Properties.Save() 与 PropertySets.Save()，将改动冲刷进天工文档属性存储
+                            try { custom.Save(); } catch { }
+                            sets.Save();
+                            return true;
+                        });
+                        // 写后回读核验：确认所有改动字段已真正写入内存属性集合，防止静默丢值
+                        VerifyDocWritten(doc, writes, ow);
+                        // 已打开的零件 / 钣金 / 装配（含框架焊接件与装配子件）直接静默 Save 落盘，彻底解决“提示回天工保存但保存后属性卡未写入”；
+                        // 工程图本体不自动 Save（存在标题栏日期域刷新问题），只读或原位编辑中的文档也不强行保存，仍返回 SaveHint 提醒用户保存。
+                        if (TryAutoSaveOpenDoc(doc, row.Path)) {
+                            // 保存后再回读核验一次，确保 Save 过程没有任何宿主回调将属性回滚为旧值
+                            VerifyDocWritten(doc, writes, ow);
+                            return "";
+                        }
+                        return SaveHint;
+                    } catch (Exception e) {
+                        // 文件已在 CAD 内存里加载：写内存失败时绝不穿透写磁盘，否则会触发天工「加载后已被其他用户修改」弹窗或造成磁盘与内存撕裂
+                        Log.Write("PropCardWriteDoc " + row.Path, e);
+                        return "文件已在天工中打开，写不进内存文档（未改写磁盘以免冲突）：" + Message(e);
+                    }
                 }
             }
             object setsFile = null;
@@ -471,37 +646,52 @@ namespace TianGongCadSuite {
         }
 
         internal static bool IsAutoSavableOpenPart(object doc){
+            return IsAutoSavableOpenDoc(doc);
+        }
+
+        internal static bool IsAutoSavableOpenDoc(object doc){
             if (doc == null) return false;
-            if (doc is P.PartDocument || doc is P.SheetMetalDocument) return true;
+            if (doc is P.PartDocument || doc is P.SheetMetalDocument || doc is A.AssemblyDocument) return true;
             try {
                 object dt = doc.GetType().InvokeMember("Type", BindingFlags.GetProperty, null, doc, null);
                 if (dt != null) {
                     int iv = Convert.ToInt32(dt);
-                    if (iv == (int)F.DocumentTypeConstants.igPartDocument || iv == (int)F.DocumentTypeConstants.igSheetMetalDocument)
+                    if (iv == (int)F.DocumentTypeConstants.igPartDocument
+                        || iv == (int)F.DocumentTypeConstants.igSheetMetalDocument
+                        || iv == (int)F.DocumentTypeConstants.igAssemblyDocument)
                         return true;
                 }
             } catch { }
             return false;
         }
 
-        bool TryAutoSaveOpenPart(object doc, string path){
-            if (!IsAutoSavableOpenPart(doc)) return false;
+        static bool SafeBoolProp(object doc, string name){
+            if (doc == null) return false;
+            try {
+                object v = doc.GetType().InvokeMember(name, BindingFlags.GetProperty, null, doc, null);
+                return v != null && Convert.ToBoolean(v);
+            } catch { return false; }
+        }
+
+        bool TryAutoSaveOpenDoc(object doc, string path){
+            if (!IsAutoSavableOpenDoc(doc)) return false;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
             try {
                 if ((File.GetAttributes(path) & FileAttributes.ReadOnly) != 0) return false;
             } catch { return false; }
+            if (SafeBoolProp(doc, "ReadOnly") || SafeBoolProp(doc, "InPlaceActivated")) return false;
             bool oldAlerts = true, alertsChanged = false;
             try {
                 if (app != null) {
                     try { oldAlerts = app.DisplayAlerts; app.DisplayAlerts = false; alertsChanged = true; } catch { }
                 }
-                Attempt("保存已打开零件", () => {
+                Attempt("保存已打开文档", () => {
                     doc.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, doc, null);
                     return true;
                 });
-                try { if (app != null) app.DoIdle(); } catch { }
-                bool stillDirty = false;
-                try { stillDirty = Convert.ToBoolean(doc.GetType().InvokeMember("Dirty", BindingFlags.GetProperty, null, doc, null)); } catch { }
+                Idle();
+                bool stillDirty = SafeBoolProp(doc, "Dirty");
+                if (stillDirty) Log.Write("PropCardAutoSaveDirty " + path, "Save() 后文档仍为 Dirty=true");
                 return !stillDirty;
             } catch (Exception e) {
                 Log.Write("PropCardAutoSave " + path, e);
@@ -621,6 +811,8 @@ namespace TianGongCadSuite {
             try { return Convert.ToString(doc.GetType().InvokeMember("FullName", BindingFlags.GetProperty, null, doc, null)).Length > 0; }
             catch { return false; }
         }
+
+        internal object FindLoadedDocument(string path){ return LoadedDocument(path); }
 
         // 文件在不在 CAD 内存里：打开着的文档、打开着的工程图引用的模型、当前装配及所有已打开装配里引用它的实例
         // （加密文件在内存里时属性组件写不进去，只能写内存里那份 —— 工程图引用的零件就是这样，0.8.0 现场）

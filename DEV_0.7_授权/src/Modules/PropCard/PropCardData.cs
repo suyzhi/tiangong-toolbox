@@ -57,6 +57,56 @@ namespace TianGongCadSuite {
             foreach (var pair in written) { Original[pair.Key] = pair.Value; Edited.Remove(pair.Key); }
         }
 
+        // 从 CAD 刷新最新属性：更新 Original 与 Material，保留尚未落盘的 Edited（若外部新值已与待写入值一致则自动消脏）
+        public bool MergeOriginal(IDictionary<string, string> freshOriginal, string freshMaterial, string freshProblem){
+            bool changed = false;
+            string nextProb = freshProblem ?? "";
+            if (!string.Equals(Problem ?? "", nextProb, StringComparison.Ordinal)) {
+                Problem = nextProb;
+                changed = true;
+            }
+            if (nextProb.Length > 0 || freshOriginal == null) return changed;
+
+            var normalized = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var kv in freshOriginal) {
+                if (!string.IsNullOrEmpty(kv.Key) && !normalized.ContainsKey(kv.Key)) {
+                    normalized[kv.Key] = Clean(kv.Value);
+                }
+            }
+            if (Original.Count != normalized.Count) {
+                changed = true;
+            } else {
+                foreach (var kv in normalized) {
+                    string oldVal;
+                    if (!Original.TryGetValue(kv.Key, out oldVal) || !string.Equals(oldVal ?? "", kv.Value, StringComparison.Ordinal)) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            string cleanMat = Clean(freshMaterial);
+            if (!string.Equals(Material ?? "", cleanMat, StringComparison.Ordinal)) {
+                Material = cleanMat;
+                changed = true;
+            }
+            if (!changed) return false;
+
+            Original.Clear();
+            foreach (var kv in normalized) Original[kv.Key] = kv.Value;
+
+            var keysToCheck = new List<string>(Edited.Keys);
+            for (int i = 0; i < keysToCheck.Count; i++) {
+                string k = keysToCheck[i];
+                string ev = Edited[k] ?? "";
+                string ov;
+                bool had = Original.TryGetValue(k, out ov);
+                if ((had && string.Equals(ov ?? "", ev, StringComparison.Ordinal)) || (!had && ev.Length == 0)) {
+                    Edited.Remove(k);
+                }
+            }
+            return true;
+        }
+
         // 粘贴进来的值去掉首尾空白和换行（Excel 复制一格会带回车）
         public static string Clean(string value){ return (value ?? "").Trim(); }
     }

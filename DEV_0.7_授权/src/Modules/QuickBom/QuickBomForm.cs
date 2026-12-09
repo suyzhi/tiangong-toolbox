@@ -195,6 +195,7 @@ namespace TianGongCadSuite {
         int colViewMode; // 0 全部列 / 1 改名 / 2 属性 / 3 清单
         int lastRenameProblems;
         string lastExportedDir = "";
+        DateTime lastAutoRefreshUtc = DateTime.MinValue;
 
         public bool Busy { get { return busy; } }
         public string BusyWhat { get { return busyWhat; } }
@@ -241,12 +242,15 @@ namespace TianGongCadSuite {
             BuildLeftRail();
 
             // ---- 页面右上角按钮 ----
+            var btnRefreshProps = Ui.Small("刷新属性"); btnRefreshProps.Click += (s, e) => RefreshAllPropsFromCad();
+            tips.SetToolTip(btnRefreshProps, "从天工重新读取所有文件最新属性（保留表格里尚未写入的修改）");
             var btnCols = Ui.Small("属性列…"); btnCols.Click += (s, e) => EditPropColumns();
             var btnTemplates = Ui.Small("模板设置…"); btnTemplates.Click += (s, e) => EditTemplates();
             var btnRevert = Ui.Small("撤销修改"); btnRevert.Click += (s, e) => RevertAllEdits();
             var btnRemove = Ui.Small("移除选中行"); btnRemove.Click += (s, e) => RemoveSelectedRows();
-            headerActionButtons = new[] { btnCols, btnTemplates, btnRevert, btnRemove };
+            headerActionButtons = new[] { btnRefreshProps, btnCols, btnTemplates, btnRevert, btnRemove };
             foreach (var b in headerActionButtons) ((FlatButton)b).SetFore(Ui.Text2);
+            shell.AddHeader(page, btnRefreshProps);
             shell.AddHeader(page, btnCols);
             shell.AddHeader(page, btnTemplates);
             shell.AddHeader(page, btnRevert);
@@ -321,17 +325,109 @@ namespace TianGongCadSuite {
                 SaveColumnWidthsNow();
             };
             FormClosed += (s, e) => { renameCad.CancelWarm(); keyShield.Dispose(); filterDebounce.Dispose(); colWidthDebounce.Dispose(); tips.Dispose(); gridMenu.Dispose(); };
+            Activated += (s, e) => TryAutoSyncOpenDocsFromCad();
             filterDebounce.Tick += (s, e) => { filterDebounce.Stop(); if (!IsDisposed && !busy) RebuildGrid(); };
             colWidthDebounce.Tick += (s, e) => { colWidthDebounce.Stop(); if (!IsDisposed) SaveColumnWidthsNow(); };
         }
 
-        // 功能区再次点「出图清单工作台」：不关掉重扫，直接把已开着的工作台提回前台（保留未落盘修改与筛选态）
+        // 功能区再次点「出图清单工作台」：不关掉重扫，直接把已开着的工作台提回前台（保留未落盘修改与筛选态，并顺手同步天工打开文档里刚改过的属性）
         internal bool ReuseIfOpen() {
             if (IsDisposed) return false;
             if (!busy) {
-                SetStatus("工作台一直开着（如需切换为当前 CAD 文档，点左侧「载入当前文档」）。", Ui.Accent);
+                int synced = RefreshOpenDocsFromCad(false);
+                if (synced > 0) {
+                    SetStatus("已自动同步 " + synced + " 个天工打开文档的最新属性（如需切换为其他 CAD 文档，点左侧「载入当前文档」）。", Ui.Ok);
+                } else {
+                    SetStatus("工作台一直开着（如需切换为当前 CAD 文档，点左侧「载入当前文档」）。", Ui.Accent);
+                }
             }
             return true;
+        }
+
+        void TryAutoSyncOpenDocsFromCad() {
+            if (busy || rebuilding || IsDisposed || app == null || rows.Count == 0) return;
+            if ((DateTime.UtcNow - lastAutoRefreshUtc).TotalMilliseconds < 800) return;
+            lastAutoRefreshUtc = DateTime.UtcNow;
+            RefreshOpenDocsFromCad(true);
+        }
+
+        // 毫秒级同步当前在天工里直接打开着（app.Documents / 工程图 ModelLinks）的文档属性到工作台表格
+        int RefreshOpenDocsFromCad(bool updateStatus) {
+            if (busy || rebuilding || IsDisposed || app == null || rows.Count == 0) return 0;
+            var openDocs = bomCad.SnapshotDirectOpenDocs();
+            if (openDocs.Count == 0) return 0;
+
+            int updated = 0;
+            for (int i = 0; i < rows.Count; i++) {
+                var r = rows[i];
+                if (r == null || r.IsDraftOnly) continue;
+                string key = r.Rename.Path ?? "";
+                try { if (key.Length > 0) key = Path.GetFullPath(key); } catch { }
+                object openDoc;
+                if (!openDocs.TryGetValue(key, out openDoc)) continue;
+                Dictionary<string, string> custom;
+                string mat, auth;
+                if (!bomCad.TryReadOpenDocRawProps(openDoc, out custom, out mat, out auth)) continue;
+                if (r.MergeExternalProps(custom, mat, auth, "")) updated++;
+            }
+            if (updated > 0) {
+                acCache.Clear();
+                lastAcCol = -1;
+                RefreshAllVisibleRowsInPlace();
+                if (updateStatus) {
+                    SetStatus("已自动同步 " + updated + " 个天工打开文档的最新属性。", Ui.Ok);
+                }
+            }
+            return updated;
+        }
+
+        void RefreshAllPropsFromCad() {
+            if (busy) return;
+            if (rows.Count == 0) {
+                SetStatus("列表为空，请先点左侧「载入当前文档」或「扫描模型文件夹…」。", Ui.Muted);
+                return;
+            }
+            grid.EndEdit();
+            BeginBusy("刷新属性");
+            int updated = 0;
+            try {
+                propCad.InvalidateOpenCache();
+                var openDocs = bomCad.SnapshotDirectOpenDocs();
+                bool preferLoadedOcc = app != null && rows.Count <= 30;
+                for (int i = 0; i < rows.Count; i++) {
+                    var r = rows[i];
+                    if (r == null || r.IsDraftOnly) continue;
+                    Pulse("刷新属性 " + (i + 1) + "/" + rows.Count + "：" + r.Rename.FileName);
+                    Dictionary<string, string> custom = null;
+                    string mat = "", auth = "", prob = "";
+                    bool readOk = false;
+                    if (preferLoadedOcc) {
+                        object loadedDoc = propCad.FindLoadedDocument(r.Rename.Path);
+                        if (loadedDoc != null && bomCad.TryReadOpenDocRawProps(loadedDoc, out custom, out mat, out auth)) {
+                            readOk = true;
+                        }
+                    }
+                    if (!readOk) {
+                        readOk = bomCad.ReadFreshRawProps(r.Rename.Path, openDocs, () => propCad.FindLoadedDocument(r.Rename.Path),
+                            out custom, out mat, out auth, out prob);
+                    }
+                    if (r.MergeExternalProps(readOk ? custom : null, mat, auth, readOk ? "" : prob)) updated++;
+                }
+            } catch (Exception ex) {
+                Log.Write("QuickBomRefreshProps", ex);
+                SetStatus("刷新属性失败：" + ex.Message, Ui.Bad);
+                return;
+            } finally {
+                lastAutoRefreshUtc = DateTime.UtcNow;
+                EndBusy();
+            }
+            acCache.Clear();
+            lastAcCol = -1;
+            RefreshAllVisibleRowsInPlace();
+            SetStatus(updated > 0
+                ? ("已从天工刷新属性：更新 " + updated + " 个文件（保留表格内未落盘的修改）。")
+                : ("已核对全部 " + rows.Count + " 个文件，属性均为最新。"),
+                updated > 0 ? Ui.Ok : Ui.Muted);
         }
 
         Action ResolveShieldShortcut(Keys keyData) {
@@ -1466,7 +1562,7 @@ namespace TianGongCadSuite {
                 int count = 0;
                 foreach (var it in addedItems) {
                     if (existing.Add(it.ModelPath)) {
-                        rows.Add(WorkbenchRules.CreateRow(it, File.Exists));
+                        rows.Add(WorkbenchRules.CreateRow(it, File.Exists, hostPropCardFields));
                         count++;
                     }
                 }
@@ -1531,7 +1627,7 @@ namespace TianGongCadSuite {
                     int count = 0;
                     foreach (var it in added) {
                         if (existing.Add(it.ModelPath)) {
-                            rows.Add(WorkbenchRules.CreateRow(it, File.Exists));
+                            rows.Add(WorkbenchRules.CreateRow(it, File.Exists, hostPropCardFields));
                             count++;
                         }
                     }
@@ -1559,7 +1655,7 @@ namespace TianGongCadSuite {
             acCache.Clear();
             lastAcCol = -1;
             lastPreviewPath = "";
-            foreach (var it in list) rows.Add(WorkbenchRules.CreateRow(it, File.Exists));
+            foreach (var it in list) rows.Add(WorkbenchRules.CreateRow(it, File.Exists, hostPropCardFields));
         }
 
         void LoadMetricsForSelected() {
@@ -3270,18 +3366,21 @@ namespace TianGongCadSuite {
             var problems = new List<string>();
             BeginBusy("写入属性卡");
             try {
-                for (int i = 0; i < targetRows.Count; i++) {
-                    var r = targetRows[i];
-                    Pulse("写入属性 " + (i + 1) + "/" + targetRows.Count + "：" + r.Rename.FileName);
-                    HashSet<string> overwriteKeys;
-                    var writes = WorkbenchRules.CollectPropWrites(r, propFields, chkFillMissing.Checked, hostPropCardFields, r.Bom.Selected || r.PropDirty, out overwriteKeys);
-                    if (writes.Count == 0) continue;
-                    string result = propCad.Write(r.Prop, writes, overwriteKeys);
-                    if (result == PropCardCad.SaveHint) { r.Prop.Committed(writes); ok++; unsavedNames.Add(r.Rename.FileName); }
-                    else if (result.Length == 0) { r.Prop.Committed(writes); ok++; }
-                    else problems.Add(r.Rename.FileName + "：" + result);
+                using (propCad.BeginWriteSession(targetRows.Select(r => r.Prop.Path))) {
+                    for (int i = 0; i < targetRows.Count; i++) {
+                        var r = targetRows[i];
+                        Pulse("写入属性 " + (i + 1) + "/" + targetRows.Count + "：" + r.Rename.FileName);
+                        HashSet<string> overwriteKeys;
+                        var writes = WorkbenchRules.CollectPropWrites(r, propFields, chkFillMissing.Checked, hostPropCardFields, r.Bom.Selected || r.PropDirty, out overwriteKeys);
+                        if (writes.Count == 0) continue;
+                        string result = propCad.Write(r.Prop, writes, overwriteKeys);
+                        if (result == PropCardCad.SaveHint) { r.Prop.Committed(writes); ok++; unsavedNames.Add(r.Rename.FileName); }
+                        else if (result.Length == 0) { r.Prop.Committed(writes); ok++; }
+                        else problems.Add(r.Rename.FileName + "：" + result);
+                    }
                 }
             } finally {
+                lastAutoRefreshUtc = DateTime.UtcNow;
                 EndBusy();
             }
 

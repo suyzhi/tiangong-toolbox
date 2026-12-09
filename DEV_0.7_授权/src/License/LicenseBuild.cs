@@ -1,7 +1,7 @@
 ﻿// 由 tools/build.ps1 生成，请勿手工修改。
 using System.Reflection;
-[assembly:AssemblyVersion("0.14.4")]
-[assembly:AssemblyFileVersion("0.14.4")]
+[assembly:AssemblyVersion("0.14.5")]
+[assembly:AssemblyFileVersion("0.14.5")]
 [assembly:AssemblyTitle("TianGongCadSuite")]
 namespace TianGongCadSuite.Licensing {
     internal static class LicenseConstants {

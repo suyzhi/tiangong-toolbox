@@ -26,10 +26,14 @@ namespace TianGongCadSuite {
     //   4. 可选离屏渲染三维等轴测缩略图 PNG（复用 PreviewMesh + MeshView），写进《加工件清单.xlsx》。
     public sealed class BomCad {
         readonly F.Application app;
+        readonly HashSet<string> hostPropCardFields;
         public readonly List<string> SkippedSubs = new List<string>();
 
         public BomCad(F.Application application) {
             app = application;
+            hostPropCardFields = application != null
+                ? new HashSet<string>(PropCardCad.LoadHostPropertyCardFields(), StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         // ---------- 收集 ----------
@@ -397,10 +401,10 @@ namespace TianGongCadSuite {
             item.RawCustomProps.Clear();
             foreach (var kv in custom) item.RawCustomProps[kv.Key] = kv.Value ?? "";
 
-            string partName = FirstNonEmpty(custom, "零件名称", "零件名", "名称", "标题", "Title");
+            string partName = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "零件名称", "零件名", "名称", "标题", "Title" }, hostPropCardFields));
             if (partName.Length > 0) item.PartName = partName;
 
-            string dno = FirstNonEmpty(custom, "图号", "零件图号", "代号");
+            string dno = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "图号", "零件图号", "代号" }, hostPropCardFields));
             if (dno.Length > 0) item.DrawingNo = dno;
 
             string mat = material.Length > 0 ? material : FirstNonEmpty(custom, "材料", "Material");
@@ -410,13 +414,13 @@ namespace TianGongCadSuite {
             int q;
             if (int.TryParse(qtyText, out q) && q > 0) item.PropQuantity = q;
 
-            string surf = FirstNonEmpty(custom, "表面处理", "材料处理");
+            string surf = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "表面处理", "材料处理" }, hostPropCardFields));
             if (surf.Length > 0) item.SurfaceTreatment = surf;
 
             string batch = FirstNonEmpty(custom, "批次");
             if (batch.Length > 0) item.Batch = batch;
 
-            string prio = FirstNonEmpty(custom, "加工优先等级", "优先等级");
+            string prio = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "加工优先等级", "优先等级" }, hostPropCardFields));
             if (prio.Length > 0) item.Priority = prio;
 
             string remark = FirstNonEmpty(custom, "备注");
@@ -437,9 +441,105 @@ namespace TianGongCadSuite {
             }
 
             item.ProjectNameHint = FirstNonEmpty(custom, "项目名称");
-            string designer = FirstNonEmpty(custom, "设计", "作者", "设计者");
+            string designer = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "设计", "作者", "设计者" }, hostPropCardFields));
             if (designer.Length == 0 && summaryAuthor.Length > 0 && !IsGenericUser(summaryAuthor)) designer = summaryAuthor;
             item.DesignerHint = designer;
+        }
+
+        // 极速读取当前在天工里直接打开着（app.Documents 与打开工程图的 ModelLinks）的文档实时内存属性。
+        // 零磁盘 I/O、不遍历装配子实例，用于窗口切回前台时毫秒级同步用户在天工属性卡里刚改完的属性。
+        public Dictionary<string, object> SnapshotDirectOpenDocs() {
+            var map = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            if (app == null) return map;
+            try {
+                var docs = app.Documents;
+                for (int i = 1; i <= docs.Count; i++) {
+                    object d = docs.Item(i);
+                    string p = SafeFullName(d);
+                    if (!string.IsNullOrEmpty(p)) {
+                        try { p = Path.GetFullPath(p); } catch { }
+                        if (!map.ContainsKey(p)) map[p] = d;
+                    }
+                    var dft = d as D.DraftDocument;
+                    if (dft != null) {
+                        try {
+                            var links = dft.ModelLinks;
+                            for (int k = 1; k <= links.Count; k++) {
+                                var lk = links.Item(k);
+                                string lf = ""; try { lf = lk.FileName; } catch { }
+                                if (string.IsNullOrEmpty(lf)) continue;
+                                try { lf = Path.GetFullPath(lf); } catch { }
+                                if (!map.ContainsKey(lf)) {
+                                    object md = null; try { md = lk.ModelDocument; } catch { }
+                                    if (md != null) map[lf] = md;
+                                }
+                            }
+                        } catch { }
+                    }
+                }
+            } catch { }
+            return map;
+        }
+
+        public bool TryReadOpenDocRawProps(object doc, out Dictionary<string, string> custom, out string material, out string summaryAuthor) {
+            custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            material = "";
+            summaryAuthor = "";
+            if (doc == null) return false;
+            try {
+                var c = custom;
+                string m = "", auth = "";
+                Attempt("读打开文档最新属性", () => { c.Clear(); m = ""; auth = ""; ReadDocProps(doc, c, ref m, ref auth); return true; });
+                material = m;
+                summaryAuthor = IsGenericUser(auth) ? "" : auth;
+                return true;
+            } catch {
+                custom.Clear();
+                material = "";
+                summaryAuthor = "";
+                return false;
+            }
+        }
+
+        // 手动「刷新属性」：优先读内存文档（含直接打开文档及可选的装配实例内存文档），否则读磁盘 FileProperties
+        public bool ReadFreshRawProps(string modelPath, IDictionary<string, object> directOpenDocs, Func<object> lazyDocFallback,
+            out Dictionary<string, string> custom, out string material, out string summaryAuthor, out string readProblem) {
+            custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            material = "";
+            summaryAuthor = "";
+            readProblem = "";
+            if (string.IsNullOrEmpty(modelPath)) return false;
+
+            string key = modelPath;
+            try { key = Path.GetFullPath(modelPath); } catch { }
+            object openDoc = null;
+            if (directOpenDocs != null) directOpenDocs.TryGetValue(key, out openDoc);
+            if (openDoc == null) openDoc = FindOpenDoc(key);
+            if (openDoc != null && TryReadOpenDocRawProps(openDoc, out custom, out material, out summaryAuthor)) {
+                return true;
+            }
+
+            object sets = null;
+            try {
+                sets = Activator.CreateInstance(Type.GetTypeFromProgID("SolidEdge.FileProperties"));
+                LateCall(sets, "Open", modelPath, true);
+                ReadFilePropsSet(sets, "Custom", custom);
+                material = ReadFilePropSingle(sets, "MechanicalModeling", "Material");
+                if (material.Length == 0) material = ReadFilePropSingle(sets, "MechanicalModeling", "材料");
+                string auth = ReadFilePropSingle(sets, "SummaryInformation", "作者");
+                if (auth.Length == 0) auth = ReadFilePropSingle(sets, "SummaryInformation", "Author");
+                summaryAuthor = IsGenericUser(auth) ? "" : auth;
+                return true;
+            } catch (Exception e) {
+                object fb = lazyDocFallback != null ? lazyDocFallback() : null;
+                if (fb != null && TryReadOpenDocRawProps(fb, out custom, out material, out summaryAuthor)) {
+                    return true;
+                }
+                readProblem = "读属性失败：" + UnwrapMsg(e);
+                return false;
+            } finally {
+                CloseFileProperties(sets);
+            }
         }
 
         // 批量读取选中零件的真实外形尺寸和质量（用于八大类准确判别）
@@ -473,7 +573,7 @@ namespace TianGongCadSuite {
                                 try {
                                     ReadDocProps(doc, custom, ref m, ref auth);
                                     if (string.IsNullOrEmpty(item.Material) && m.Length > 0) item.Material = m;
-                                    string pn = FirstNonEmpty(custom, "零件名称", "零件名");
+                                    string pn = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "零件名称", "零件名" }, hostPropCardFields));
                                     if (pn.Length > 0 && item.PartName == item.DrawingNo) item.PartName = pn;
                                     item.ReadProblem = "";
                                 } catch { }

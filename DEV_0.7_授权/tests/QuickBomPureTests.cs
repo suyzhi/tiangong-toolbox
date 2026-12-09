@@ -441,6 +441,53 @@ namespace TianGongCadSuite {
             Check(!WorkbenchRules.HasUnsyncedCoreProps(rLocked, userFields, hostCardFields), "locked standard part never marked unsynced");
             HashSet<string> owLocked;
             Check(WorkbenchRules.CollectPropWrites(rLocked, userFields, true, hostCardFields, true, out owLocked).Count == 0, "locked standard part produces 0 writes");
+
+            // 场景 6：文件同时存在旧模板键「零件名称=线槽架子总装配」「加工优先等级=A」与天工属性卡新改的「零件名=213」「优先等级=B」
+            // 配置了 hostCardFields（Property.xml）时，读取与回显必须优先天工属性卡键「零件名」「优先等级」
+            var ordName = WorkbenchRules.OrderedAliasGroup("零件名称", hostCardFields);
+            Check(ordName.Length == 2 && ordName[0] == "零件名" && ordName[1] == "零件名称", "OrderedAliasGroup puts host Property.xml key 零件名 first");
+            var ordPrio = WorkbenchRules.OrderedAliasGroup("优先等级", hostCardFields);
+            Check(ordPrio.Length == 2 && ordPrio[0] == "优先等级" && ordPrio[1] == "加工优先等级", "OrderedAliasGroup puts host Property.xml key 优先等级 first");
+
+            var conflictBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\线槽架子总装配.asm", DrawingNo = "线槽架子总装配", PartName = "213", Quantity = 1, Priority = "B"
+            };
+            conflictBom.RawCustomProps["零件名称"] = "线槽架子总装配";
+            conflictBom.RawCustomProps["零件名"] = "213";
+            conflictBom.RawCustomProps["加工优先等级"] = "A";
+            conflictBom.RawCustomProps["优先等级"] = "B";
+            var rConflict = WorkbenchRules.CreateRow(conflictBom, noExist, hostCardFields);
+            Check(rConflict.PropKeyFor("零件名称") == "零件名" && rConflict.GetPropValue("零件名称") == "213",
+                "WorkbenchRow reads host Property.xml key 零件名='213' over stale 零件名称='线槽架子总装配'");
+            Check(rConflict.PropKeyFor("优先等级") == "优先等级" && rConflict.GetPropValue("优先等级") == "B",
+                "WorkbenchRow reads host Property.xml key 优先等级='B' over stale 加工优先等级='A'");
+            // 若属性卡里的「零件名」为空，仍回退读取非空的「零件名称」
+            conflictBom.RawCustomProps["零件名"] = "";
+            var rFallback = WorkbenchRules.CreateRow(conflictBom, noExist, hostCardFields);
+            Check(rFallback.GetPropValue("零件名称") == "线槽架子总装配", "empty host key 零件名 cleanly falls back to non-empty 零件名称");
+
+            // 场景 7：MergeExternalProps 从天工外部刷新最新属性（保留未写入编辑，更新未编辑字段并优先 hostCardFields）
+            rConflict.SetPropValue("批次", "第三批"); // 用户尚未写入的编辑
+            var freshFromCad = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { "零件名称", "线槽架子总装配" },
+                { "零件名", "新线槽架子999" },
+                { "图号", "SK26.01-XC-001" },
+                { "数量", "4" },
+                { "批次", "第一批" },
+                { "优先等级", "C" },
+                { "加工优先等级", "A" }
+            };
+            Check(rConflict.MergeExternalProps(freshFromCad, "AL6063", "苏英治", ""), "MergeExternalProps detects external updates");
+            Check(rConflict.GetPropValue("零件名称") == "新线槽架子999" && rConflict.Bom.PartName == "新线槽架子999", "MergeExternalProps updates PartName from host key 零件名");
+            Check(rConflict.GetPropValue("图号") == "SK26.01-XC-001" && rConflict.Bom.DrawingNo == "SK26.01-XC-001", "MergeExternalProps updates DrawingNo");
+            Check(rConflict.GetPropValue("数量") == "4" && rConflict.Bom.Quantity == 4, "MergeExternalProps updates Quantity");
+            Check(rConflict.GetPropValue("优先等级") == "C" && rConflict.Bom.Priority == "C", "MergeExternalProps updates Priority from host key 优先等级");
+            Check(rConflict.Bom.Material == "AL6063", "MergeExternalProps updates Material");
+            Check(rConflict.IsPropEdited("批次") && rConflict.GetPropValue("批次") == "第三批", "MergeExternalProps preserves pending unsaved edit on 批次");
+            // 若天工侧的批次也更新为「第三批」，自动消脏
+            freshFromCad["批次"] = "第三批";
+            Check(rConflict.MergeExternalProps(freshFromCad, "AL6063", "苏英治", "") && !rConflict.IsPropEdited("批次") && !rConflict.PropDirty,
+                "MergeExternalProps clears dirty flag when CAD catches up to edited value");
         }
 
         static void TestWorkbenchSortFilterAndUndo() {

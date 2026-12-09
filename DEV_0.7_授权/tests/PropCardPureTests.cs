@@ -76,6 +76,19 @@ namespace TianGongCadSuite {
             Check(parsedXml.Count == 4 && parsedXml[0] == "图号" && parsedXml[1] == "零件名" && parsedXml[2] == "优先等级" && parsedXml[3] == "批次",
                 "ParsePropertyXml 解析天工属性卡配置并跳过禁用与重复项");
             Check(PropCardFields.ParsePropertyXml("<broken").Count == 0, "ParsePropertyXml 遇到损坏 XML 安全返回空表");
+
+            // MergeOriginal：外部属性更新实时合并，保留未写入编辑并在值追平时自动消脏
+            var rMerge = Row();
+            rMerge.Material = "Q235-B";
+            rMerge.Set("设计", "王五");
+            var sameDict = new Dictionary<string, string> { { "零件名称", "" }, { "设计", "孙叶斌" } };
+            Check(!rMerge.MergeOriginal(sameDict, "Q235-B", ""), "MergeOriginal 内容无变化时返回 false");
+            var updatedDict = new Dictionary<string, string> { { "零件名称", "支架" }, { "设计", "孙叶斌" }, { "零件名", "213" } };
+            Check(rMerge.MergeOriginal(updatedDict, "AL6061", ""), "MergeOriginal 检测到外部属性与材料变化返回 true");
+            Check(rMerge.Value("零件名") == "213" && rMerge.Value("零件名称") == "支架" && rMerge.Material == "AL6061", "MergeOriginal 更新未编辑字段与材料");
+            Check(rMerge.IsEdited("设计") && rMerge.Value("设计") == "王五", "MergeOriginal 保留尚未落盘的用户编辑");
+            var caughtUpDict = new Dictionary<string, string> { { "零件名称", "支架" }, { "设计", "王五" }, { "零件名", "213" } };
+            Check(rMerge.MergeOriginal(caughtUpDict, "AL6061", "") && !rMerge.IsEdited("设计") && !rMerge.Dirty, "MergeOriginal 外部值追平后自动消脏");
             Console.WriteLine("PROPCARD ASSERTIONS OK");
         }
     }
