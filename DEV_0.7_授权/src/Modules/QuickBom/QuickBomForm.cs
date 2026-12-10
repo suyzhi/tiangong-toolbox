@@ -23,27 +23,29 @@ namespace TianGongCadSuite {
 
         // 固定基础列下标（后面紧跟动态扩展属性卡列，最后一列永远是「说明 / 状态」）
         const int ColSel = 0;
-        const int ColSeq = 1;
-        const int ColKind = 2;
-        const int ColOldName = 3;
-        const int ColNewName = 4;
-        const int ColPartName = 5;
-        const int ColDno = 6;
-        const int ColMat = 7;
-        const int ColQty = 8;
-        const int ColSurf = 9;
-        const int ColBatch = 10;
-        const int ColPrio = 11;
-        const int ColCat = 12;
-        const int ColChange = 13;
-        const int ColRemark = 14;
-        const int ColCode = 15;
-        const int ColLookupDno = 16;
-        const int ColLookupName = 17;
-        const int ColDraft = 18;
-        const int FixedColCount = 19;
+        const int ColCodeReq = 1;
+        const int ColSeq = 2;
+        const int ColKind = 3;
+        const int ColOldName = 4;
+        const int ColNewName = 5;
+        const int ColPartName = 6;
+        const int ColDno = 7;
+        const int ColMat = 8;
+        const int ColQty = 9;
+        const int ColSurf = 10;
+        const int ColBatch = 11;
+        const int ColPrio = 12;
+        const int ColCat = 13;
+        const int ColChange = 14;
+        const int ColRemark = 15;
+        const int ColCode = 16;
+        const int ColLookupDno = 17;
+        const int ColLookupName = 18;
+        const int ColDraft = 19;
+        const int FixedColCount = 20;
 
         const string TagColSel = "col:sel";
+        const string TagColCodeReq = "col:codereq";
         const string TagColSeq = "col:seq";
         const string TagColKind = "col:kind";
         const string TagColOld = "col:old";
@@ -91,6 +93,7 @@ namespace TianGongCadSuite {
         readonly Dictionary<string, int> savedColWidths = new Dictionary<string, int>(StringComparer.Ordinal);
         readonly Timer filterDebounce = new Timer { Interval = 120 };
         readonly Timer colWidthDebounce = new Timer { Interval = 350 };
+        readonly Timer memorySaveDebounce = new Timer { Interval = 500 };
         List<string> propFields;
         HashSet<string> hostPropCardFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         List<string> extraPropFields = new List<string>();
@@ -183,12 +186,15 @@ namespace TianGongCadSuite {
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 16000, InitialDelay = 300 };
 
         string sourceFolder = "";
+        string currentSourceKey = "";
         string outputBaseDir = "";
         string lastScannedFolder = "";
         string customListTemplate = "";
         string customCodeTemplate = "";
         bool outputManuallyEdited;
+        bool issueDateCustom;
         bool suppressHeaderEvents;
+        internal string MemoryStorePathOverride = "";
         bool rebuilding;
         bool busy, canStopBusy, stopRequested, forceClose;
         string busyWhat = "处理中";
@@ -323,12 +329,15 @@ namespace TianGongCadSuite {
                 if (busy) { stopRequested = true; e.Cancel = true; return; }
                 if (!forceClose && e.CloseReason == CloseReason.UserClosing && !ConfirmDiscard()) { e.Cancel = true; return; }
                 SaveRememberedDefaults();
+                SaveCurrentSourceMemory();
                 SaveColumnWidthsNow();
+                Choices.Flush();
             };
-            FormClosed += (s, e) => { renameCad.CancelWarm(); keyShield.Dispose(); filterDebounce.Dispose(); colWidthDebounce.Dispose(); tips.Dispose(); gridMenu.Dispose(); };
+            FormClosed += (s, e) => { renameCad.CancelWarm(); keyShield.Dispose(); filterDebounce.Dispose(); colWidthDebounce.Dispose(); memorySaveDebounce.Dispose(); tips.Dispose(); gridMenu.Dispose(); };
             Activated += (s, e) => TryAutoSyncOpenDocsFromCad();
             filterDebounce.Tick += (s, e) => { filterDebounce.Stop(); if (!IsDisposed && !busy) RebuildGrid(); };
             colWidthDebounce.Tick += (s, e) => { colWidthDebounce.Stop(); if (!IsDisposed) SaveColumnWidthsNow(); };
+            memorySaveDebounce.Tick += (s, e) => { memorySaveDebounce.Stop(); if (!IsDisposed && !busy) SaveCurrentSourceMemory(); };
         }
 
         // 功能区再次点「出图清单工作台」：不关掉重扫，直接把已开着的工作台提回前台（保留未落盘修改与筛选态，并顺手同步天工打开文档里刚改过的属性）
@@ -543,6 +552,15 @@ namespace TianGongCadSuite {
             Choices.Bind(chkPdf, "quickbom.fmt.pdf");
             Choices.Bind(chkStep, "quickbom.fmt.step");
             Choices.Bind(chkCodeReq, "quickbom.codereq");
+            tips.SetToolTip(chkCodeReq, "勾选后表格显示「编码申请」列，可逐件勾选哪些写入《编码申请-加工件.xlsx》（库内已有编码的标准件可取消勾选跳过）。");
+            chkCodeReq.CheckedChanged += (s, e) => {
+                if (IsDisposed || rebuilding) return;
+                ApplyColumnView(colViewMode, false);
+                RefreshRailAndMetrics();
+                if (!busy && chkCodeReq.Checked) {
+                    SetStatus("已开启「编码申请表」：在表格「编码申请」列可勾选或取消每个零件（已有编码的标准件可取消勾选）。", Ui.Muted);
+                }
+            };
             Choices.Bind(chkThumb, "quickbom.thumb");
             Choices.Bind(chkZip, "quickbom.zip");
             Choices.Bind(chkOverwrite, "quickbom.overwrite");
@@ -982,22 +1000,23 @@ namespace TianGongCadSuite {
                 for (int i = grid.Columns.Count - 1; i >= 0; i--) if (grid.Columns[i].Frozen) grid.Columns[i].Frozen = false;
                 for (int i = 0; i < grid.Columns.Count; i++) {
                     var col = grid.Columns[i];
+                    bool showCodeReqCol = chkCodeReq.Checked;
                     bool want;
                     if (mode == 0) {
-                        want = true;
+                        want = i != ColCodeReq || showCodeReqCol;
                     } else if (mode == 1) {
                         // 改名视图：勾选、序号、类型、原文件名、新文件名、零件名称、图号、工程图、说明
                         want = i == ColSel || i == ColSeq || i == ColKind || i == ColOldName || i == ColNewName
                             || i == ColPartName || i == ColDno || i == ColDraft || i == statusColIndex;
                     } else if (mode == 2) {
-                        // 属性卡视图：勾选、原文件名、材料、核心 6 属性 + 全部扩展属性卡列、说明
+                        // 属性卡视图：勾选、（可选）编码申请、原文件名、材料、核心 6 属性 + 全部扩展属性卡列、说明
                         bool isExtraProp = i >= FixedColCount && i < statusColIndex;
-                        want = i == ColSel || i == ColOldName || i == ColMat
+                        want = i == ColSel || (i == ColCodeReq && showCodeReqCol) || i == ColOldName || i == ColMat
                             || i == ColPartName || i == ColDno || i == ColQty || i == ColSurf || i == ColBatch || i == ColPrio
                             || isExtraProp || i == statusColIndex;
                     } else {
-                        // 清单视图：勾选、序号、核心清单列、说明（隐藏类型、原文件名、新文件名与扩展属性）
-                        want = i == ColSel || i == ColSeq || i == ColPartName || i == ColDno || i == ColMat
+                        // 清单视图：勾选、（可选）编码申请、序号、核心清单列、说明（隐藏类型、原文件名、新文件名与扩展属性）
+                        want = i == ColSel || (i == ColCodeReq && showCodeReqCol) || i == ColSeq || i == ColPartName || i == ColDno || i == ColMat
                             || i == ColQty || i == ColSurf || i == ColBatch || i == ColPrio || i == ColCat
                             || i == ColChange || i == ColRemark || i == ColCode || i == ColLookupDno || i == ColLookupName
                             || i == ColDraft || i == statusColIndex;
@@ -1068,7 +1087,7 @@ namespace TianGongCadSuite {
             } catch { }
 
             grid.CurrentCellDirtyStateChanged += (s, e) => {
-                if (grid.IsCurrentCellDirty && grid.CurrentCell != null && (grid.CurrentCell.ColumnIndex == ColSel || grid.CurrentCell.ColumnIndex == ColCat)) {
+                if (grid.IsCurrentCellDirty && grid.CurrentCell != null && (grid.CurrentCell.ColumnIndex == ColSel || grid.CurrentCell.ColumnIndex == ColCodeReq || grid.CurrentCell.ColumnIndex == ColCat)) {
                     grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
                 }
             };
@@ -1080,6 +1099,14 @@ namespace TianGongCadSuite {
                 if (e.ColumnIndex == ColSel && r.IsDraftOnly) {
                     e.Cancel = true;
                     SetStatus(r.Rename.FileName + "：独立工程图无对应三维模型，仅支持改名，不参与出清单。", Ui.Warn);
+                } else if (e.ColumnIndex == ColCodeReq) {
+                    if (r.IsDraftOnly) {
+                        e.Cancel = true;
+                        SetStatus(r.Rename.FileName + "：独立工程图无对应三维模型，不参与编码申请。", Ui.Warn);
+                    } else if (!r.Bom.Selected) {
+                        e.Cancel = true;
+                        SetStatus(r.Rename.FileName + "：请先在「选」列勾选导出该零件，再设置是否加入编码申请。", Ui.Warn);
+                    }
                 } else if (e.ColumnIndex == ColNewName && r.Rename.Locked.Length > 0) {
                     e.Cancel = true;
                     SetStatus(r.Rename.FileName + "：" + r.Rename.Locked, Ui.Warn);
@@ -1193,6 +1220,7 @@ namespace TianGongCadSuite {
                 grid.Columns.Clear();
 
                 grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "选", Width = 44, Tag = TagColSel });
+                grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "编码申请", Width = 84, Tag = TagColCodeReq });
                 grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "序号", Width = 42, ReadOnly = true, Tag = TagColSeq });
                 grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", Width = 64, ReadOnly = true, Tag = TagColKind });
                 var colOld = new DataGridViewTextBoxColumn { HeaderText = "原文件名", Width = 176, ReadOnly = true, Tag = TagColOld };
@@ -1486,6 +1514,7 @@ namespace TianGongCadSuite {
 
         public void LoadActive() {
             if (busy || !ConfirmDiscard()) return;
+            if (rows.Count > 0) { SaveRememberedDefaults(); SaveCurrentSourceMemory(); }
             BeginBusy("载入当前文档");
             try {
                 string source, srcPath;
@@ -1496,18 +1525,15 @@ namespace TianGongCadSuite {
                 }
                 propCad.RefreshActiveContext();
                 renameCad.SetRootPath(srcPath);
-                ReplaceRows(list);
                 lastScannedFolder = "";
                 sourceFolder = string.IsNullOrEmpty(srcPath) ? "" : (Directory.Exists(srcPath) ? srcPath : Path.GetDirectoryName(srcPath));
-                // 切到新文档时恢复按新表头自动推荐输出目录，避免复用窗口后误覆盖上一装配手动选过的旧输出目录
-                outputManuallyEdited = false;
-                outputBaseDir = "";
+                bool restoredMemory = ApplyLoadedSource(srcPath, list);
                 shell.SetTitle(Title, source);
-                ApplyInferredHeader(srcPath, true);
                 ValidateRenames();
                 RebuildGrid();
                 renameCad.Warm(rows.Select(r => r.Rename.Path));
-                string msg = "已载入 " + source + "：共 " + rows.Count + " 个文件，默认勾选 " + rows.Count(r => r.Bom.Selected) + " 个加工件";
+                string msg = "已载入 " + source + "：共 " + rows.Count + " 个文件，" + (restoredMemory ? "已勾选 " : "默认勾选 ") + rows.Count(r => r.Bom.Selected) + " 个加工件";
+                if (restoredMemory) msg += "（已恢复上次表头、输出位置与勾选记录）";
                 if (bomCad.SkippedSubs.Count > 0) msg += "（跳过 " + bomCad.SkippedSubs.Count + " 个子装配）";
                 SetStatus(msg, Ui.Text);
             } catch (Exception e) {
@@ -1597,24 +1623,24 @@ namespace TianGongCadSuite {
         public void LoadFolder(string folder, bool recursive) {
             if (busy || string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return;
             if (!ConfirmDiscard()) return;
+            if (rows.Count > 0) { SaveRememberedDefaults(); SaveCurrentSourceMemory(); }
             BeginBusy("扫描文件夹");
             try {
                 var list = bomCad.CollectFromFolder(folder, recursive, Pulse);
                 propCad.ResetContext();
                 renameCad.SetRootPath("");
-                ReplaceRows(list);
                 sourceFolder = folder;
                 lastScannedFolder = folder;
-                outputManuallyEdited = false;
-                outputBaseDir = "";
+                bool restoredMemory = ApplyLoadedSource(folder, list);
                 string folderName = Path.GetFileName(folder.TrimEnd('\\', '/'));
                 shell.SetTitle(Title, "文件夹「" + folderName + "」" + (recursive ? "（含子文件夹）" : "（仅当前层）"));
-                ApplyInferredHeader(folder, true);
                 ValidateRenames();
                 RebuildGrid();
                 renameCad.Warm(rows.Select(r => r.Rename.Path));
                 string scope = recursive ? "（含子文件夹）" : "（仅当前层）";
-                SetStatus("已扫描文件夹「" + folderName + "」" + scope + "：共 " + rows.Count + " 个三维文件，默认勾选 " + rows.Count(r => r.Bom.Selected) + " 个加工件。", Ui.Text);
+                string msg = "已扫描文件夹「" + folderName + "」" + scope + "：共 " + rows.Count + " 个三维文件，" + (restoredMemory ? "已勾选 " : "默认勾选 ") + rows.Count(r => r.Bom.Selected) + " 个加工件";
+                if (restoredMemory) msg += "（已恢复上次表头、输出位置与勾选记录）";
+                SetStatus(msg + "。", Ui.Text);
             } catch (Exception e) {
                 Log.Write("QuickBomScanFolder", e);
                 SetStatus("扫描失败：" + e.Message, Ui.Bad);
@@ -1655,6 +1681,111 @@ namespace TianGongCadSuite {
                     EndBusy();
                 }
             }
+        }
+
+        // 统一处理「载入当前文档 / 扫描文件夹」后的记忆恢复与表头推断：
+        //   · 同装配体/同文件夹再次打开：先恢复明细行勾选/编码申请/手动分类/备注/编码等，再恢复上次填写的表头字段与输出位置；
+        //   · 首次打开的新装配/新文件夹：从全局默认 + 模型属性推断开始，不沿用上一装配手动选过的输出目录与日期。
+        bool ApplyLoadedSource(string srcPath, List<BomItem> list) {
+            currentSourceKey = BomMemoryStore.NormalizeKey(srcPath);
+            string storePath = ResolveMemoryStorePath();
+            BomSourceMemory mem = (!string.IsNullOrEmpty(storePath) && !string.IsNullOrEmpty(currentSourceKey))
+                ? BomMemoryStore.Load(storePath, currentSourceKey)
+                : null;
+
+            if (mem != null && list != null && list.Count > 0) {
+                BomMemoryStore.ApplyRows(mem, list);
+                list = list
+                    .OrderByDescending(x => x.Selected)
+                    .ThenBy(x => x.DrawingNo, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(x => x.SubFolder, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+
+            ReplaceRows(list ?? new List<BomItem>());
+            outputManuallyEdited = false;
+            outputBaseDir = "";
+            issueDateCustom = false;
+
+            if (mem == null) {
+                LoadRememberedDefaults();
+                ApplyInferredHeader(srcPath, true);
+                return false;
+            }
+
+            suppressHeaderEvents = true;
+            try {
+                dpIssue.Value = DateTime.Today;
+                dpDelivery.Value = DateTime.Today.AddDays(12);
+            } finally {
+                suppressHeaderEvents = false;
+            }
+            ApplyInferredHeader(srcPath, true);
+
+            var h = ReadHeaderFromUi();
+            bool restoredCustomIssue;
+            string restoredBase, restoredOut;
+            bool restoredManual;
+            BomMemoryStore.ApplyHeader(mem, h, out restoredCustomIssue, out restoredBase, out restoredOut, out restoredManual);
+            issueDateCustom = restoredCustomIssue;
+            outputBaseDir = restoredBase;
+            outputManuallyEdited = restoredManual;
+
+            suppressHeaderEvents = true;
+            try {
+                tbCustomer.Text = h.Customer;
+                tbProjectCode.Text = h.ProjectCode;
+                tbProjectName.Text = h.ProjectName;
+                tbLineNo.Text = h.LineNo;
+                tbStationNo.Text = h.StationNo;
+                tbSeqNo.Text = h.SequenceNo;
+                tbMechNo.Text = h.MechanismNo;
+                tbListTitle.Text = h.ListTitle;
+                tbRegion.Text = h.EngineerRegion;
+                tbEngineer.Text = h.EngineerName;
+                dpIssue.Value = ClampPickerDate(dpIssue, h.IssueDate);
+                dpDelivery.Value = ClampPickerDate(dpDelivery, h.DeliveryDate);
+                if (outputManuallyEdited) tbOutput.Text = restoredOut;
+            } finally {
+                suppressHeaderEvents = false;
+            }
+            if (!outputManuallyEdited) UpdateSuggestedOutput();
+            return true;
+        }
+
+        static DateTime ClampPickerDate(DateTimePicker picker, DateTime dt) {
+            if (picker == null) return dt;
+            if (dt < picker.MinDate) return picker.MinDate;
+            if (dt > picker.MaxDate) return picker.MaxDate;
+            return dt;
+        }
+
+        string ResolveMemoryStorePath() {
+            if (!string.IsNullOrEmpty(MemoryStorePathOverride)) return MemoryStorePathOverride;
+            if (Choices.IsTestRun) return "";
+            return BomMemoryStore.DefaultPath();
+        }
+
+        void SaveCurrentSourceMemory() {
+            memorySaveDebounce.Stop();
+            string storePath = ResolveMemoryStorePath();
+            if (string.IsNullOrEmpty(storePath) || string.IsNullOrEmpty(currentSourceKey) || rows.Count == 0) return;
+            var mem = BomMemoryStore.Capture(
+                currentSourceKey,
+                ReadHeaderFromUi(),
+                issueDateCustom,
+                outputBaseDir,
+                tbOutput.Text.Trim(),
+                outputManuallyEdited,
+                rows.Select(r => r.Bom).ToList());
+            if (mem != null) BomMemoryStore.Save(storePath, mem);
+        }
+
+        void ScheduleMemorySave() {
+            if (busy || rebuilding || suppressHeaderEvents || IsDisposed || string.IsNullOrEmpty(currentSourceKey) || rows.Count == 0) return;
+            if (string.IsNullOrEmpty(ResolveMemoryStorePath())) return;
+            memorySaveDebounce.Stop();
+            memorySaveDebounce.Start();
         }
 
         void ReplaceRows(IList<BomItem> list) {
@@ -1870,14 +2001,37 @@ namespace TianGongCadSuite {
         }
 
         void WireHeaderAutoOutput() {
-            EventHandler onChange = (s, e) => { if (!suppressHeaderEvents) UpdateSuggestedOutput(); };
-            tbProjectCode.TextChanged += onChange;
-            tbStationNo.TextChanged += onChange;
-            tbSeqNo.TextChanged += onChange;
-            tbListTitle.TextChanged += onChange;
-            tbEngineer.TextChanged += onChange;
-            dpIssue.ValueChanged += onChange;
-            tbOutput.TextChanged += (s, e) => { if (!suppressHeaderEvents) outputManuallyEdited = true; };
+            EventHandler onNamingChange = (s, e) => {
+                if (suppressHeaderEvents) return;
+                UpdateSuggestedOutput();
+                ScheduleMemorySave();
+            };
+            EventHandler onOtherChange = (s, e) => {
+                if (suppressHeaderEvents) return;
+                ScheduleMemorySave();
+            };
+            tbProjectCode.TextChanged += onNamingChange;
+            tbStationNo.TextChanged += onNamingChange;
+            tbSeqNo.TextChanged += onNamingChange;
+            tbListTitle.TextChanged += onNamingChange;
+            tbEngineer.TextChanged += onNamingChange;
+            dpIssue.ValueChanged += (s, e) => {
+                if (suppressHeaderEvents) return;
+                issueDateCustom = true;
+                UpdateSuggestedOutput();
+                ScheduleMemorySave();
+            };
+            tbCustomer.TextChanged += onOtherChange;
+            tbProjectName.TextChanged += onOtherChange;
+            tbLineNo.TextChanged += onOtherChange;
+            tbMechNo.TextChanged += onOtherChange;
+            tbRegion.TextChanged += onOtherChange;
+            dpDelivery.ValueChanged += onOtherChange;
+            tbOutput.TextChanged += (s, e) => {
+                if (suppressHeaderEvents) return;
+                outputManuallyEdited = true;
+                ScheduleMemorySave();
+            };
         }
 
         void UpdateSuggestedOutput() {
@@ -1951,6 +2105,7 @@ namespace TianGongCadSuite {
             outputManuallyEdited = false;
             suppressHeaderEvents = true;
             try { tbOutput.Text = nextPath; } finally { suppressHeaderEvents = false; }
+            SaveCurrentSourceMemory();
             SetStatus("已选定输出位置，目录名已按标准格式自动生成并保持随表头联动。", Ui.Muted);
         }
 
@@ -1961,6 +2116,7 @@ namespace TianGongCadSuite {
             outputManuallyEdited = false;
             suppressHeaderEvents = true;
             try { tbOutput.Text = nextPath; } finally { suppressHeaderEvents = false; }
+            SaveCurrentSourceMemory();
             SetStatus("已恢复标准格式输出目录名，后续修改表头会自动联动更新。", Ui.Ok);
         }
 
@@ -2019,10 +2175,13 @@ namespace TianGongCadSuite {
                 int c; cachedDnoCounts.TryGetValue(k, out c); cachedDnoCounts[k] = c + 1;
             }
             int totalAll = rows.Count;
-            int totalSel = 0, totalRename = 0, totalPropDirty = 0, totalAttention = 0;
+            int totalSel = 0, totalCodeReq = 0, totalRename = 0, totalPropDirty = 0, totalAttention = 0;
             foreach (var r in rows) {
                 var it = r.Bom;
-                if (it.Selected) totalSel++;
+                if (it.Selected) {
+                    totalSel++;
+                    if (it.IncludeInCodeRequest) totalCodeReq++;
+                }
                 if (r.RenameChanged) totalRename++;
                 if (RowHasPendingPropWrite(r)) totalPropDirty++;
                 int cnt;
@@ -2037,12 +2196,17 @@ namespace TianGongCadSuite {
             shell.Rail.Items[3].Count = totalPropDirty.ToString();
             shell.Rail.Items[4].Count = totalAttention.ToString();
             shell.Rail.Invalidate();
+            string codeReqLabel = totalAll == 0
+                ? "同时生成编码申请表 (.xlsx)"
+                : ("同时生成编码申请表 (" + totalCodeReq + "/" + totalSel + "件)");
+            if (chkCodeReq.Text != codeReqLabel) chkCodeReq.Text = codeReqLabel;
         }
 
         object[] BuildRowValues(WorkbenchRow r, int seq, int totalCols) {
             var it = r.Bom;
             var vals = new object[totalCols];
             vals[ColSel] = it.Selected;
+            vals[ColCodeReq] = it.Selected && it.IncludeInCodeRequest;
             vals[ColSeq] = it.Selected ? seq.ToString() : "";
             vals[ColKind] = r.Rename.Kind;
             vals[ColOldName] = r.Rename.FileName;
@@ -2108,6 +2272,7 @@ namespace TianGongCadSuite {
             else grid.InvalidateRow(rowIndex);
             UpdateActionButtons();
             UpdateSelectionSummary();
+            ScheduleMemorySave();
         }
 
         // 批量粘贴 / 向下填充 / 撤销 / 批量改名后就地刷新所有可见行（保留选区与滚动条，极速无闪烁）
@@ -2129,6 +2294,7 @@ namespace TianGongCadSuite {
             grid.Invalidate();
             UpdateActionButtons();
             UpdateSelectionSummary();
+            ScheduleMemorySave();
         }
 
         // 仅在增删行、切换筛选条件或排序时全量重建可见行（SuspendLayout + AddRange 批量写入）
@@ -2194,6 +2360,7 @@ namespace TianGongCadSuite {
         string BuildRowStatus(WorkbenchRow r) {
             var parts = new List<string>();
             if (!string.IsNullOrEmpty(r.Bom.SubFolder)) parts.Add("[" + r.Bom.SubFolder + "]");
+            if (r.Bom.Selected && chkCodeReq.Checked && !r.Bom.IncludeInCodeRequest) parts.Add("不申编码");
             if (r.RenameProblem.Length > 0) parts.Add("改名冲突：" + r.RenameProblem);
             if (r.Bom.ExportStatus.Length > 0) parts.Add(r.Bom.ExportStatus);
             else if (r.Prop.Problem.Length > 0) parts.Add(r.Prop.Problem);
@@ -2213,6 +2380,11 @@ namespace TianGongCadSuite {
 
             e.CellStyle.BackColor = Ui.Bg;
             e.CellStyle.ForeColor = (col == ColOldName) ? Ui.Muted : ((it.Selected || r.RenameChanged || r.PropDirty) ? Ui.Text : Ui.Muted);
+
+            if (col == ColCodeReq) {
+                if (!it.Selected || r.IsDraftOnly || !it.IncludeInCodeRequest) e.CellStyle.BackColor = Ui.Subtle;
+                return;
+            }
 
             if (col == ColNewName) {
                 if (r.RenameProblem.Length > 0) { e.CellStyle.BackColor = Ui.BadSoft; e.CellStyle.ForeColor = Ui.Bad; }
@@ -2254,6 +2426,14 @@ namespace TianGongCadSuite {
             var it = r.Bom;
             int col = e.ColumnIndex;
 
+            if (col == ColCodeReq) {
+                if (r.IsDraftOnly) { e.ToolTipText = "独立工程图无三维模型，不参与编码申请"; return; }
+                if (!it.Selected) { e.ToolTipText = "未勾选导出；请先在「选」列勾选后再设置是否加入编码申请"; return; }
+                e.ToolTipText = it.IncludeInCodeRequest
+                    ? "本次导出将写入《编码申请-加工件.xlsx》（取消勾选可跳过库内已有编码的标准件）"
+                    : "本次导出不写入《编码申请-加工件.xlsx》（仍会列入《加工件清单》并正常导出图纸）";
+                return;
+            }
             if (col == ColOldName) { e.ToolTipText = r.Rename.Path; return; }
             if (col == ColNewName) {
                 if (r.RenameProblem.Length > 0) e.ToolTipText = r.RenameProblem;
@@ -2319,6 +2499,11 @@ namespace TianGongCadSuite {
             if (e.ColumnIndex == ColSel) {
                 r.Bom.Selected = !r.IsDraftOnly && raw is bool && (bool)raw;
                 RefreshSingleRow(e.RowIndex, true);
+                return;
+            }
+            if (e.ColumnIndex == ColCodeReq) {
+                r.Bom.IncludeInCodeRequest = r.Bom.Selected && !r.IsDraftOnly && raw is bool && (bool)raw;
+                RefreshSingleRow(e.RowIndex, false);
                 return;
             }
             string s = raw == null ? "" : Convert.ToString(raw).Trim();
@@ -2587,7 +2772,7 @@ namespace TianGongCadSuite {
                 bool touchedRename = false;
                 int written = 0;
                 foreach (var cell in targets) {
-                    if (cell.OwningColumn == null || !cell.OwningColumn.Visible || cell.ReadOnly || cell.ColumnIndex == ColSel) continue;
+                    if (cell.OwningColumn == null || !cell.OwningColumn.Visible || cell.ReadOnly || cell.ColumnIndex == ColSel || cell.ColumnIndex == ColCodeReq) continue;
                     var r = grid.Rows[cell.RowIndex].Tag as WorkbenchRow;
                     if (r == null) continue;
                     if (cell.ColumnIndex == ColNewName && r.Rename.Locked.Length > 0) continue;
@@ -2638,7 +2823,7 @@ namespace TianGongCadSuite {
                 var rowVals = clip[dr];
                 for (int dc = 0; dc < rowVals.Length && startCol + dc < visCols.Count; dc++) {
                     var col = visCols[startCol + dc];
-                    if (col.ReadOnly || col.Index == ColSel) continue;
+                    if (col.ReadOnly || col.Index == ColSel || col.Index == ColCodeReq) continue;
                     if (col.Index == ColNewName && r.Rename.Locked.Length > 0) continue;
                     if (IsPropertyColumn(col.Index) && !r.CanWriteProps && col.Index >= FixedColCount) continue;
                     if (col.Index == ColNewName) blockTouchedRename = true;
@@ -2692,6 +2877,7 @@ namespace TianGongCadSuite {
                 if (srcRow == null) continue;
                 string srcText = WorkbenchRules.CellTextByKey(srcRow, ColKey(colIdx), BuildRowStatus(srcRow));
                 bool srcSel = srcRow.Bom.Selected;
+                bool srcCodeReq = srcRow.Bom.IncludeInCodeRequest;
 
                 for (int i = dstStart; i < rowIndices.Count; i++) {
                     var dstRow = grid.Rows[rowIndices[i]].Tag as WorkbenchRow;
@@ -2699,6 +2885,11 @@ namespace TianGongCadSuite {
                     if (colIdx == ColSel) {
                         dstRow.Bom.Selected = srcSel && !dstRow.IsDraftOnly;
                         filled++;
+                    } else if (colIdx == ColCodeReq) {
+                        if (dstRow.Bom.Selected && !dstRow.IsDraftOnly) {
+                            dstRow.Bom.IncludeInCodeRequest = srcCodeReq;
+                            filled++;
+                        }
                     } else {
                         if (colIdx == ColNewName && dstRow.Rename.Locked.Length > 0) continue;
                         if (IsPropertyColumn(colIdx) && !dstRow.CanWriteProps && colIdx >= FixedColCount) continue;
@@ -2720,7 +2911,7 @@ namespace TianGongCadSuite {
             bool touchedRename = false;
             int cleared = 0;
             foreach (DataGridViewCell cell in grid.SelectedCells) {
-                if (cell.OwningColumn == null || !cell.OwningColumn.Visible || cell.ReadOnly || cell.ColumnIndex == ColSel) continue;
+                if (cell.OwningColumn == null || !cell.OwningColumn.Visible || cell.ReadOnly || cell.ColumnIndex == ColSel || cell.ColumnIndex == ColCodeReq) continue;
                 var r = grid.Rows[cell.RowIndex].Tag as WorkbenchRow;
                 if (r == null) continue;
                 if (cell.ColumnIndex == ColNewName) {
@@ -2743,7 +2934,7 @@ namespace TianGongCadSuite {
             bool touchedRename = false;
             int n = 0;
             foreach (DataGridViewCell cell in grid.SelectedCells) {
-                if (cell.OwningColumn == null || !cell.OwningColumn.Visible || cell.ReadOnly || cell.ColumnIndex == ColSel) continue;
+                if (cell.OwningColumn == null || !cell.OwningColumn.Visible || cell.ReadOnly || cell.ColumnIndex == ColSel || cell.ColumnIndex == ColCodeReq) continue;
                 var r = grid.Rows[cell.RowIndex].Tag as WorkbenchRow;
                 if (r == null) continue;
                 if (cell.ColumnIndex == ColNewName && r.Rename.Locked.Length > 0) continue;
@@ -2767,6 +2958,33 @@ namespace TianGongCadSuite {
             PushUndo();
             foreach (var r in visibleRows) r.Bom.Selected = sel && !r.IsDraftOnly;
             RefreshAllVisibleRowsInPlace();
+        }
+
+        void SetPickedRowsCodeRequest(bool include) {
+            if (busy) return;
+            var picked = CollectPickedRows().Where(r => r.Bom.Selected && !r.IsDraftOnly).ToList();
+            if (picked.Count == 0) {
+                SetStatus("选中的行里没有已勾选导出的零件。", Ui.Muted);
+                return;
+            }
+            PushUndo();
+            foreach (var r in picked) r.Bom.IncludeInCodeRequest = include;
+            RefreshAllVisibleRowsInPlace();
+            SetStatus((include ? "已勾选加入编码申请：" : "已排除出编码申请：") + picked.Count + " 个零件（Ctrl+Z 可撤销）。", Ui.Muted);
+        }
+
+        void SelectCodeRequestOnlyWithoutErpCode() {
+            if (busy) return;
+            PushUndo();
+            int inc = 0, exc = 0;
+            foreach (var r in visibleRows) {
+                if (!r.Bom.Selected || r.IsDraftOnly) continue;
+                bool need = string.IsNullOrWhiteSpace(r.Bom.Code);
+                r.Bom.IncludeInCodeRequest = need;
+                if (need) inc++; else exc++;
+            }
+            RefreshAllVisibleRowsInPlace();
+            SetStatus("已按 ERP 编码自动设置编码申请：申请 " + inc + " 件，跳过已有编码 " + exc + " 件。", Ui.Ok);
         }
 
         void SetPickedRowsSelected(bool sel) {
@@ -2832,7 +3050,7 @@ namespace TianGongCadSuite {
             grid.EndEdit();
             var editableCols = new List<KeyValuePair<int, string>>();
             foreach (DataGridViewColumn col in grid.Columns) {
-                if (!col.Visible || col.ReadOnly || col.Index == ColSel || col.Index == ColCat) continue;
+                if (!col.Visible || col.ReadOnly || col.Index == ColSel || col.Index == ColCodeReq || col.Index == ColCat) continue;
                 editableCols.Add(new KeyValuePair<int, string>(col.Index, col.HeaderText));
             }
             if (editableCols.Count == 0) return;
@@ -2860,7 +3078,7 @@ namespace TianGongCadSuite {
                 targetCols.Add(req.ColumnIndex);
             } else {
                 foreach (DataGridViewColumn col in grid.Columns) {
-                    if (!col.Visible || col.ReadOnly || col.Index == ColSel || col.Index == ColCat) continue;
+                    if (!col.Visible || col.ReadOnly || col.Index == ColSel || col.Index == ColCodeReq || col.Index == ColCat) continue;
                     targetCols.Add(col.Index);
                 }
             }
@@ -3053,6 +3271,12 @@ namespace TianGongCadSuite {
             gridMenu.Items.Add("取消勾选选中行", null, (s, ev) => SetPickedRowsSelected(false));
             gridMenu.Items.Add("反选当前可见行", null, (s, ev) => InvertVisibleSelected());
             gridMenu.Items.Add("只勾选缺 .dft 的零件", null, (s, ev) => SelectMissingDraftOnly());
+            if (chkCodeReq.Checked) {
+                gridMenu.Items.Add(new ToolStripSeparator());
+                gridMenu.Items.Add("勾选加入编码申请（选中行）", null, (s, ev) => SetPickedRowsCodeRequest(true));
+                gridMenu.Items.Add("排除出编码申请（选中行，跳过库内标准件）", null, (s, ev) => SetPickedRowsCodeRequest(false));
+                gridMenu.Items.Add("仅无 ERP 编码的零件申请编码", null, (s, ev) => SelectCodeRequestOnlyWithoutErpCode());
+            }
 
             gridMenu.Items.Add(new ToolStripSeparator());
             var openModel = gridMenu.Items.Add("在天工中打开三维模型", null, (s, ev) => OpenFileInCad(r.Rename.Path));
@@ -3369,8 +3593,14 @@ namespace TianGongCadSuite {
                 try {
                     object curDoc = app == null ? null : app.ActiveDocument;
                     string curPath = curDoc == null ? "" : Convert.ToString(curDoc.GetType().InvokeMember("FullName", System.Reflection.BindingFlags.GetProperty, null, curDoc, null));
-                    if (!string.IsNullOrEmpty(curPath)) renameCad.SetRootPath(curPath);
+                    if (!string.IsNullOrEmpty(curPath)) {
+                        renameCad.SetRootPath(curPath);
+                        if (!string.IsNullOrEmpty(currentSourceKey) && !Directory.Exists(currentSourceKey)) {
+                            currentSourceKey = BomMemoryStore.NormalizeKey(curPath);
+                        }
+                    }
                 } catch { }
+                SaveCurrentSourceMemory();
                 ValidateRenames();
                 RebuildGrid();
                 SetStatus(res.Summary(), Ui.Ok);
@@ -3511,6 +3741,8 @@ namespace TianGongCadSuite {
 
             var selectedItems = bomItems.Where(i => i.Selected).ToList();
             SaveRememberedDefaults();
+            SaveCurrentSourceMemory();
+            Choices.Flush();
             BeginBusy("导出加工件清单", true);
             stopRequested = false;
             runBtn.Text = "停止";

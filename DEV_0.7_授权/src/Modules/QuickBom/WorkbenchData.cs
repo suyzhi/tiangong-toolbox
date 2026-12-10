@@ -391,6 +391,7 @@ namespace TianGongCadSuite {
         public WorkbenchRowSnapshot CaptureSnapshot() {
             return new WorkbenchRowSnapshot {
                 Selected = Bom.Selected,
+                IncludeInCodeRequest = Bom.IncludeInCodeRequest,
                 NewBase = Rename.NewBase,
                 EditedProps = new Dictionary<string, string>(Prop.Edited, StringComparer.Ordinal),
                 PartName = Bom.PartName,
@@ -418,6 +419,7 @@ namespace TianGongCadSuite {
         public void RestoreSnapshot(WorkbenchRowSnapshot s) {
             if (s == null) return;
             Bom.Selected = s.Selected;
+            Bom.IncludeInCodeRequest = s.IncludeInCodeRequest;
             Rename.SetNewBase(s.NewBase);
             Prop.Edited.Clear();
             if (s.EditedProps != null) {
@@ -447,6 +449,7 @@ namespace TianGongCadSuite {
 
     public sealed class WorkbenchRowSnapshot {
         public bool Selected;
+        public bool IncludeInCodeRequest = true;
         public string NewBase = "";
         public Dictionary<string, string> EditedProps;
         public string PartName = "";
@@ -982,6 +985,7 @@ namespace TianGongCadSuite {
             }
             switch (colKey) {
                 case "col:sel": return r.Bom.Selected ? "已勾选" : "未勾选";
+                case "col:codereq": return r.Bom.Selected ? (r.Bom.IncludeInCodeRequest ? "申请编码" : "不申请") : "未选导出";
                 case "col:kind": return r.Rename.Kind ?? "";
                 case "col:old": return r.Rename.FileName ?? "";
                 case "col:new": return r.Rename.NewBase ?? "";
@@ -1081,6 +1085,12 @@ namespace TianGongCadSuite {
             if (colKey == "col:sel") {
                 // 升序：已勾选排前面；降序：未勾选排前面
                 int c = b.Bom.Selected.CompareTo(a.Bom.Selected);
+                return sortDir > 0 ? c : -c;
+            }
+            if (colKey == "col:codereq") {
+                int ra = a.Bom.Selected ? (a.Bom.IncludeInCodeRequest ? 2 : 1) : 0;
+                int rb = b.Bom.Selected ? (b.Bom.IncludeInCodeRequest ? 2 : 1) : 0;
+                int c = rb.CompareTo(ra);
                 return sortDir > 0 ? c : -c;
             }
             if (colKey == "prop:数量") {

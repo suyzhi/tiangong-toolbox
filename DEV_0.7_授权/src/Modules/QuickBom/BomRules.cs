@@ -73,26 +73,217 @@ namespace TianGongCadSuite {
         // 6类钣金：钣金件零件类
         // 7类非金属件：非金属零件类
         // 8类型材：型材类、PC板类
-        static readonly Regex ProfileMaterial = new Regex(@"(?:6063|铝型材|型材|\bPC\b|PC板|聚碳酸酯|耐力板|防静电PC)", RegexOptions.IgnoreCase);
-        static readonly Regex ProfileName = new Regex(@"(?:铝型材|型材(?!框架|支架)|PC板|聚碳酸酯|防尘板|封板PC|有机玻璃PC)", RegexOptions.IgnoreCase);
-        static readonly Regex NonMetalMaterial = new Regex(@"(?:POM|赛钢|尼龙|PA6|PA66|MC尼龙|电木|胶木|FR4|玻纤|环氧|PEEK|PTFE|四氟|特氟龙|优力胶|聚氨酯|\bPU\b|橡胶|硅胶|氟胶|PVC|\bPP\b|\bPE\b|HDPE|UHMW|ABS|亚克力|PMMA|有机玻璃|防静电板|合成石|绝缘板|电木板|红胶木|聚甲醛)", RegexOptions.IgnoreCase);
-        static readonly Regex WeldName = new Regex(@"(?:焊接|焊件|焊合)", RegexOptions.IgnoreCase);
-        static readonly Regex SheetName = new Regex(@"(?:钣金|折弯|护罩|罩壳|防尘罩|护板|折边)", RegexOptions.IgnoreCase);
-        static readonly Regex SheetMaterial = new Regex(@"(?:SPCC|SGCC|SECC|ST12|DC01|冷轧板|镀锌板|薄板)", RegexOptions.IgnoreCase);
-        static readonly Regex LatheStrongName = new Regex(@"(?:光轴|转轴|主轴|芯轴|心轴|销轴|定位销|衬套|轴套|隔套|垫套|滚轮|导向柱|导柱|导套|螺柱|柱塞|顶针|法兰盘|法兰轴|转接套)", RegexOptions.IgnoreCase);
-        static readonly Regex LatheWeakName = new Regex(@"(?:轴|销|套|辊|柱|法兰)$", RegexOptions.IgnoreCase);
+        // 注意：.NET 正则默认 Unicode 模式下 \b 把中文当作 \w，导致 \bPC\b 匹配不到「透明PC」「茶色PC」「阻燃pc」；
+        // 因此英文牌号边界一律使用 ASCII 字母数字负向前后瞻 (?<![A-Za-z0-9]) / (?![A-Za-z0-9])。
+        static readonly Regex WeldExplicitName = new Regex(@"(?:焊接|焊件|焊合|焊架|拼焊|焊框|焊座|焊成)", RegexOptions.IgnoreCase);
+        static readonly Regex HeatSinkPlateHint = new Regex(@"导热板", RegexOptions.IgnoreCase);
+        static readonly Regex SteelMaterial = new Regex(
+            @"(?:Q235|Q345|45#|#45|(?<![A-Za-z0-9])(?:C45|S235|S45C|40Cr|42CrMo|35CrMo|42CrMoV|Cr12[A-Za-z0-9]*|SKD11|P20|65Mn|4Cr13|4140|50BV30|60Si2Mn|16MNCR5|31CrMoV9|NM500|S2|T12|A3)(?![A-Za-z0-9])|1\.4404|SUS\d|(?<![A-Za-z0-9])(?:304|316L?|201|440C)(?![A-Za-z0-9])|不锈钢|碳钢|合金钢|模具钢|钨钢|方管|SPCC|SGCC|SECC|ST12|DC01|冷轧板|镀锌)",
+            RegexOptions.IgnoreCase);
+        static readonly Regex SteelStructName = new Regex(@"(?:方管|方通|矩管|矩形管|钢管|圆管|槽钢|角钢|工字钢|扁钢|H型钢|角撑板|加强筋)", RegexOptions.IgnoreCase);
+        static readonly Regex ProfileMaterial = new Regex(
+            @"(?:6063|铝型材|Aluminum\s*Profile|角铝|欧标型材|工业型材|流水线型材|槽铝|(?<![A-Za-z0-9])PC(?![A-Za-z0-9])|PC板|聚碳酸酯|耐力板|防静电PC)",
+            RegexOptions.IgnoreCase);
+        static readonly Regex ProfileAccessoryName = new Regex(
+            @"(?:型材|角铝)(?:安装板|固定板|连接板|转接板|底板|盖板|垫板|压板|固定块|压块|垫块|连接块|转接块|滑块|螺母|堵头|端盖|角件|角码|合页|铰链|脚座|脚杯|支座)",
+            RegexOptions.IgnoreCase);
+        static readonly Regex ProfileStrongName = new Regex(
+            @"(?:铝型材|欧标型材|工业型材|流水线型材|槽铝|角铝|PC板|聚碳酸酯|耐力板|防静电PC|透明PC|茶色PC|阻燃PC|封板PC|PC封板|PC护板|PC门|PC窗|PC罩|PC视窗|有机玻璃PC)",
+            RegexOptions.IgnoreCase);
+        static readonly Regex ProfileCatalogCode = new Regex(@"(?<![A-Za-z0-9])(?:HFS\d|NFSL|G408|103030)", RegexOptions.IgnoreCase);
+        static readonly Regex ProfileGenericName = new Regex(@"型材", RegexOptions.IgnoreCase);
+        static readonly Regex ProfileSectionSpec = new Regex(
+            @"(?:(?<![A-Za-z0-9])(?:1515|2020|2040|2060|2080|3030|3060|3090|4040|4080|40120|40160|4545|4590|5050|50100|6060|8080|80160|9090|100100)(?![0-9])|(?<![0-9])(?:20|30|40|45|50|60|80|90|100)\s*[xX×*]\s*(?:20|30|40|45|50|60|80|90|100|120|160)(?![0-9]))",
+            RegexOptions.IgnoreCase);
+        static readonly Regex NonMetalMaterial = new Regex(
+            @"(?:POM|赛钢|聚甲醛|尼龙|NYLON|PA6G?|PA66|PA12|MC尼龙|MC901|电木|胶木|红胶木|酚醛|FR-?4|玻纤|玻璃纤维|环氧|PEEK|PPSU|(?<![A-Za-z0-9])PSU(?![A-Za-z0-9])|PTFE|四氟|特氟龙|优力胶|优力橡胶|聚氨酯|PUA\d*|(?<![A-Za-z0-9])(?:PU|PUR)(?![A-Za-z0-9])|橡胶|硅胶|氟胶|PVC|(?<![A-Za-z0-9])(?:PP|PE|PET|PI|PLA|TPU|TPE|ABS)(?![A-Za-z0-9])|PE\d{3,4}|HDPE|UHMW|PE-HMW|聚乙烯|聚丙烯|聚氯乙烯|亚克力|PMMA|有机玻璃|防静电板|合成石|绝缘板|陶瓷|高透玻璃|钢化玻璃|玻璃|碳纤维)",
+            RegexOptions.IgnoreCase);
+        static readonly Regex NonMetalName = new Regex(
+            @"(?:亚克力|电木|尼龙|优力胶|聚氨酯|橡胶垫|硅胶垫|特氟龙|四氟|绝缘垫|绝缘块|防静电垫|玻纤板|合成石|有机玻璃|赛钢|(?<![A-Za-z0-9])POM(?![A-Za-z0-9]))",
+            RegexOptions.IgnoreCase);
+        static readonly Regex LatheMaterial = new Regex(@"(?:光轴|硬光轴|空心光轴|Light\s*shaft|螺杆)", RegexOptions.IgnoreCase);
+        static readonly Regex BlockOrPlateSuffix = new Regex(@"(?:座|块|板|架|支架|支座|底座|压板|夹块|箱|壳|罩|盒|槽)$", RegexOptions.IgnoreCase);
+        static readonly Regex LatheStrongName = new Regex(
+            @"(?:光轴|转轴|主轴|芯轴|心轴|销轴|台阶轴|传动轴|花键轴|滚轴|辊轴|定位销|圆柱销|衬套|轴套|隔套|垫套|铜套|钢套|导套|定位套|导向套|转接套|滚轮|压轮|导轮|靠轮|滚筒|辊筒|导向柱|导柱|螺柱|螺杆|丝杆|丝杠|顶杆|推杆|拉杆|柱塞|顶针|法兰盘|法兰轴|衬圈|隔圈|圆螺母|锁紧螺母|调节螺母|堵头|喷嘴|吸嘴)",
+            RegexOptions.IgnoreCase);
+        static readonly Regex LatheWeakName = new Regex(@"(?:轴|销|套|辊|柱|杆|轮|法兰)$", RegexOptions.IgnoreCase);
+        static readonly Regex SheetStrongName = new Regex(
+            @"(?:钣金|折弯|护罩|罩壳|防尘罩|防护罩|折边|翻边|包边|电控箱|接线盒|机箱|线槽|走线槽|接油盘|接料盘|接水盘|水盘|料斗|漏斗)",
+            RegexOptions.IgnoreCase);
+        static readonly Regex SheetWeakName = new Regex(@"(?:护板|封板|侧板|挡板|门板|盖板|托盘|挡水板)", RegexOptions.IgnoreCase);
+        static readonly Regex SheetMaterial = new Regex(@"(?:SPCC|SGCC|SECC|ST12|DC01|冷轧板|镀锌板|镀锌花纹板|不锈钢花纹板|铝花纹板|花纹板|薄板)", RegexOptions.IgnoreCase);
+        static readonly Regex FastenerOrHardwareChild = new Regex(
+            @"(?:螺钉|螺栓|螺母|垫圈|平垫|弹垫|销钉|圆柱销|轴承|弹簧|卡簧|挡圈|铆钉|角件|角码|端盖|堵头|脚杯|脚轮|万向轮|合页|铰链|把手|拉手|滑块|T型螺母|船型螺母|弹性螺母|连接件|锁扣|插销|磁吸|门碰|气缸|电机|传感器|接头|导轨|丝杆|联轴器|MISUMI|GB╱T|GB/T|GB\s*\d|ISO|DIN|JIS|ANSI|SMC|FESTO|AIRTAC|THK|HIWIN|NSK|SKF|OMRON|KEYENCE|SICK|IGUS|Screw|Bolt|Nut|Washer|Bearing)",
+            RegexOptions.IgnoreCase);
+        static readonly Regex CompanyDrawingPrefixStrip = new Regex(@"^[A-Za-z]{2,6}\d{2}\.\d{2}[A-Za-z0-9]*-[A-Za-z0-9-]+", RegexOptions.IgnoreCase);
+
+        static string StripDrawingPrefix(string fileBase) {
+            if (string.IsNullOrEmpty(fileBase)) return "";
+            return CompanyDrawingPrefixStrip.Replace(fileBase, "").Trim();
+        }
+
+        static bool IsSteelMaterial(string mat) {
+            return !string.IsNullOrEmpty(mat) && SteelMaterial.IsMatch(mat);
+        }
+
+        // 判定装配子件是否属于铝型材（供装配体子件投票区分「铝型材框架组件」与「钢制焊接框架」）
+        public static bool IsExtrusionProfileChild(string filePath, string partName, string material, bool geometryIsProfile) {
+            string mat = (material ?? "").Trim();
+            string name = (partName ?? "").Trim();
+            string fileBase = "";
+            try { fileBase = Path.GetFileNameWithoutExtension(filePath ?? "") ?? ""; } catch { }
+            string specText = name + " " + StripDrawingPrefix(fileBase);
+            if (HeatSinkPlateHint.IsMatch(mat) || HeatSinkPlateHint.IsMatch(name)) return false;
+            if (ProfileAccessoryName.IsMatch(name)) return false;
+            if (IsSteelMaterial(mat) || SteelStructName.IsMatch(specText)) return false;
+            if (ProfileMaterial.IsMatch(mat)) return true;
+            if (ProfileStrongName.IsMatch(name) || ProfileStrongName.IsMatch(fileBase)) return true;
+            if (ProfileCatalogCode.IsMatch(specText)) return true;
+            if (ProfileGenericName.IsMatch(name) || ProfileGenericName.IsMatch(fileBase)) return true;
+            if (ProfileSectionSpec.IsMatch(specText) && !NonMetalMaterial.IsMatch(mat) && !SheetMaterial.IsMatch(mat)) return true;
+            if (geometryIsProfile && !NonMetalMaterial.IsMatch(mat)) return true;
+            return false;
+        }
+
+        // 判定装配子件是否属于钢制结构件/方管焊接子件
+        public static bool IsSteelWeldChild(string filePath, string partName, string material) {
+            string mat = (material ?? "").Trim();
+            string name = (partName ?? "").Trim();
+            string fileBase = "";
+            try { fileBase = Path.GetFileNameWithoutExtension(filePath ?? "") ?? ""; } catch { }
+            string all = name + " " + fileBase;
+            if (WeldExplicitName.IsMatch(all) || SteelStructName.IsMatch(all)) return true;
+            if (IsSteelMaterial(mat)) return true;
+            return false;
+        }
+
+        public static bool IsFastenerOrHardwareName(string filePath, string partName) {
+            string dir = "";
+            string fileBase = "";
+            try {
+                dir = Path.GetDirectoryName(filePath ?? "") ?? "";
+                fileBase = Path.GetFileNameWithoutExtension(filePath ?? "") ?? "";
+            } catch { }
+            if (dir.IndexOf("Standard Parts", StringComparison.OrdinalIgnoreCase) >= 0 || dir.IndexOf("标准件", StringComparison.Ordinal) >= 0) return true;
+            string all = (partName ?? "") + " " + fileBase;
+            return FastenerOrHardwareChild.IsMatch(all) || VendorPrefix.IsMatch(fileBase) || BearingCode.IsMatch(fileBase);
+        }
+
+        // 汇总装配体所有下属结构子件的型材/钢焊倾向（纯逻辑，tests/pure 可直接测）
+        public static void SummarizeAssemblyChildren(
+            string asmPath,
+            IDictionary<string, List<string>> childrenOf,
+            IDictionary<string, BomItem> itemByPath,
+            out int structuralCount,
+            out int profileCount,
+            out int steelWeldCount) {
+            structuralCount = 0;
+            profileCount = 0;
+            steelWeldCount = 0;
+            if (string.IsNullOrEmpty(asmPath) || childrenOf == null) return;
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AccumulateAssemblyChildSignals(asmPath, childrenOf, itemByPath, visited, ref structuralCount, ref profileCount, ref steelWeldCount);
+        }
+
+        static void AccumulateAssemblyChildSignals(
+            string asmPath,
+            IDictionary<string, List<string>> childrenOf,
+            IDictionary<string, BomItem> itemByPath,
+            HashSet<string> visited,
+            ref int structuralCount,
+            ref int profileCount,
+            ref int steelWeldCount) {
+            if (!visited.Add(asmPath)) return;
+            List<string> kids;
+            if (!childrenOf.TryGetValue(asmPath, out kids) || kids == null) return;
+            for (int i = 0; i < kids.Count; i++) {
+                string k = kids[i];
+                if (string.IsNullOrEmpty(k)) continue;
+                if (k.EndsWith(".asm", StringComparison.OrdinalIgnoreCase) && childrenOf.ContainsKey(k)) {
+                    AccumulateAssemblyChildSignals(k, childrenOf, itemByPath, visited, ref structuralCount, ref profileCount, ref steelWeldCount);
+                    continue;
+                }
+                BomItem child = null;
+                if (itemByPath != null) itemByPath.TryGetValue(k, out child);
+                string pn = child != null ? child.PartName : "";
+                string mt = child != null ? child.Material : "";
+                bool geomProf = child != null && child.GeometryIsProfile;
+                if (IsFastenerOrHardwareName(k, pn)) continue;
+                structuralCount++;
+                if (IsExtrusionProfileChild(k, pn, mt, geomProf)) profileCount++;
+                else if (IsSteelWeldChild(k, pn, mt)) steelWeldCount++;
+            }
+        }
 
         public static int ClassifyCategory(BomItem item, out string reason) {
             reason = "";
             if (item == null) return 4;
             string mat = (item.Material ?? "").Trim();
             string name = (item.PartName ?? "").Trim();
+            string fileBase = "";
+            try { fileBase = Path.GetFileNameWithoutExtension(item.ModelPath ?? "") ?? ""; } catch { }
+            string strippedFileBase = StripDrawingPrefix(fileBase);
+            string combinedName = strippedFileBase.Length > 0 ? (name + " " + strippedFileBase) : name;
+            string fullNameText = fileBase.Length > 0 && !string.Equals(fileBase, name, StringComparison.OrdinalIgnoreCase)
+                ? (name + " " + fileBase) : name;
             bool hasMetrics = item.MetricsLoaded && (item.MaxLengthMm > 0 || item.MassKg > 0);
             string metricTag = BuildMetricTag(item);
+            bool steelMat = IsSteelMaterial(mat);
+            bool steelStruct = SteelStructName.IsMatch(fullNameText);
+            bool heatSinkPlate = HeatSinkPlateHint.IsMatch(mat) || HeatSinkPlateHint.IsMatch(name);
+            bool profileAccessory = ProfileAccessoryName.IsMatch(name);
 
-            // 1. 焊接件（.asm 装配体，或名字明确标为焊接件）
-            if (item.IsAssembly || WeldName.IsMatch(name)) {
-                // 铝型材框架本身如果不是焊件而是型材单根，通常不会是 .asm；如果是型材单根 .par 下面判为 8
+            // 1. 名称明确标为焊接件（如「焊接框架」「方管焊件」「拼焊底座」）-> 1类大焊接件 / 2类焊接小件
+            if (WeldExplicitName.IsMatch(fullNameText)) {
+                if (hasMetrics && (item.MaxLengthMm > 1200.0 || item.MassKg > 100.0)) {
+                    reason = "大焊接件" + metricTag;
+                    return 1;
+                }
+                reason = "小焊接件（按名称）" + metricTag;
+                return 2;
+            }
+
+            // 2. 型材类 / PC板类 -> 8（必须在 .asm 焊接件兜底之前判定，防止铝型材框架/型材支架装配体被误判为焊接件！）
+            if (!heatSinkPlate && ProfileMaterial.IsMatch(mat)) {
+                reason = "型材/PC板（按材料 " + mat + "）" + metricTag;
+                return 8;
+            }
+            if (!heatSinkPlate && !profileAccessory) {
+                if (ProfileStrongName.IsMatch(name) || ProfileStrongName.IsMatch(fileBase)) {
+                    reason = "型材/PC板（按名称）" + metricTag;
+                    return 8;
+                }
+                if (!steelMat && !steelStruct && ProfileCatalogCode.IsMatch(combinedName)) {
+                    reason = "铝型材（按型材型号）" + metricTag;
+                    return 8;
+                }
+                if (!steelMat && !steelStruct && (ProfileGenericName.IsMatch(name) || ProfileGenericName.IsMatch(fileBase))) {
+                    reason = (item.IsAssembly ? "型材组件（按名称）" : "型材（按名称）") + metricTag;
+                    return 8;
+                }
+                if (!steelMat && !steelStruct && !item.IsSheetMetal && !NonMetalMaterial.IsMatch(mat) && !SheetMaterial.IsMatch(mat)
+                    && ProfileSectionSpec.IsMatch(combinedName)) {
+                    reason = "铝型材（按型材截面规格）" + metricTag;
+                    return 8;
+                }
+            }
+            if (!steelMat && !steelStruct && !item.IsSheetMetal && !NonMetalMaterial.IsMatch(mat) && item.GeometryIsProfile) {
+                reason = "铝型材（三维 T 型槽特征）" + metricTag;
+                return 8;
+            }
+            if (item.IsAssembly && !steelMat && !steelStruct
+                && item.AssemblyProfileChildCount > 0
+                && item.AssemblyProfileChildCount >= item.AssemblyWeldSteelChildCount) {
+                reason = "型材组件（含 " + item.AssemblyProfileChildCount + " 个型材子件）" + metricTag;
+                return 8;
+            }
+
+            // 3. 非型材的 .asm 装配体 -> 1类大焊接件 / 2类小焊接件（若整件为非金属组件则归 7 类）
+            if (item.IsAssembly) {
+                if (NonMetalMaterial.IsMatch(mat) && item.AssemblyWeldSteelChildCount == 0) {
+                    reason = "非金属组件（材料 " + mat + "）" + metricTag;
+                    return 7;
+                }
                 if (hasMetrics && (item.MaxLengthMm > 1200.0 || item.MassKg > 100.0)) {
                     reason = "大焊接件" + metricTag;
                     return 1;
@@ -101,49 +292,64 @@ namespace TianGongCadSuite {
                 return 2;
             }
 
-            // 2. 型材类 / PC板类 -> 8
-            if (ProfileMaterial.IsMatch(mat) || ProfileName.IsMatch(name)) {
-                reason = "型材/PC板（按材料或名称）";
-                return 8;
-            }
-
-            // 3. 非金属件 -> 7
+            // 4. 非金属件 -> 7
             if (NonMetalMaterial.IsMatch(mat)) {
-                reason = "非金属（材料 " + mat + "）";
+                reason = "非金属（材料 " + mat + "）" + metricTag;
+                return 7;
+            }
+            if (mat.Length == 0 && NonMetalName.IsMatch(name)) {
+                reason = "非金属（按名称）" + metricTag;
                 return 7;
             }
 
-            // 4. 钣金件 -> 6（.psm 文件明确是钣金）
+            // 5. 钣金件 -> 6（.psm 文件明确是钣金）
             if (item.IsSheetMetal) {
                 reason = "钣金件（.psm）" + metricTag;
                 return 6;
             }
 
-            // 5. 车床件 -> 5（回转体特征或明确车床件名称）
-            if (LatheStrongName.IsMatch(name)) {
+            // 6. 车床件 -> 5（光轴类材料、三维回转体特征、明确车床件名称、或弱名称 + 回转外形）
+            bool blockOrPlate = BlockOrPlateSuffix.IsMatch(name);
+            if (!blockOrPlate && LatheMaterial.IsMatch(mat)) {
+                reason = "车床件（材料 " + mat + "）" + metricTag;
+                return 5;
+            }
+            if (item.GeometryIsLathe && !SheetStrongName.IsMatch(name) && !SheetMaterial.IsMatch(mat)) {
+                reason = "车床件（三维回转体特征）" + metricTag;
+                return 5;
+            }
+            if (!blockOrPlate && LatheStrongName.IsMatch(name)) {
                 reason = "车床件（按名称）" + metricTag;
                 return 5;
             }
-            if (LatheWeakName.IsMatch(name) && hasMetrics && IsCylindricalBox(item)) {
+            if (!blockOrPlate && LatheWeakName.IsMatch(name) && hasMetrics && IsCylindricalBox(item)) {
                 reason = "车床件（回转外形）" + metricTag;
                 return 5;
             }
 
-            // 6. 薄板/折弯件 -> 6（厚度 < 6mm 且名字/材料像钣金，或厚度 < 6mm 无表面处理要求）
+            // 7. 钣金件（非 .psm 的薄板/折弯件） -> 6
             bool hasSurface = !string.IsNullOrWhiteSpace(item.SurfaceTreatment)
                 && !string.Equals(item.SurfaceTreatment.Trim(), "无", StringComparison.Ordinal)
                 && !string.Equals(item.SurfaceTreatment.Trim(), "/", StringComparison.Ordinal)
                 && !string.Equals(item.SurfaceTreatment.Trim(), "-", StringComparison.Ordinal);
-            if (SheetName.IsMatch(name) && (!hasMetrics || item.MinThickMm <= 6.0 || item.MinThickMm == 0)) {
+            if (SheetStrongName.IsMatch(name)) {
                 reason = "钣金件（按名称）" + metricTag;
                 return 6;
             }
-            if (hasMetrics && item.MinThickMm > 0 && item.MinThickMm < 6.0 && (SheetMaterial.IsMatch(mat) || !hasSurface)) {
+            if (SheetMaterial.IsMatch(mat)) {
+                reason = "钣金件（材料 " + mat + "）" + metricTag;
+                return 6;
+            }
+            if (SheetWeakName.IsMatch(name) && (!hasMetrics || item.MinThickMm <= 6.0 || item.MinThickMm == 0)) {
+                reason = "钣金件（薄板名称）" + metricTag;
+                return 6;
+            }
+            if (hasMetrics && item.MinThickMm > 0 && item.MinThickMm < 6.0 && !hasSurface) {
                 reason = "钣金件（薄板 " + item.MinThickMm.ToString("0.#", CultureInfo.InvariantCulture) + "mm）";
                 return 6;
             }
 
-            // 7. 机加件：长度 > 800mm -> 3类大板；否则 -> 4类小机加件
+            // 8. 机加件：长度 > 800mm -> 3类大板；否则 -> 4类小机加件
             if (hasMetrics && item.MaxLengthMm > 800.0) {
                 reason = "机加大板" + metricTag;
                 return 3;
@@ -455,18 +661,19 @@ namespace TianGongCadSuite {
             return SanitizeFileName(string.Join("-", parts.ToArray()));
         }
 
-        // 加工件清单表格：SK26.01-C10-01-按钮盒支架加工件清单-苏英治-20261121.xlsx
+        // 加工件清单表格：SK26.01-C10-01-加工件清单（线缆架子）-苏英治-20261210.xlsx（与标准清单文件夹同名）
         public static string SuggestListFileName(BomHeader h) {
-            if (h == null) return "加工件清单-" + DateTime.Today.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".xlsx";
-            var parts = new List<string>();
-            AddIfNonEmpty(parts, h.ProjectCode);
-            AddIfNonEmpty(parts, h.StationNo);
-            AddIfNonEmpty(parts, h.SequenceNo);
-            string mid = (string.IsNullOrWhiteSpace(h.ListTitle) ? "" : h.ListTitle.Trim()) + "加工件清单";
-            parts.Add(mid);
-            AddIfNonEmpty(parts, h.EngineerName);
-            parts.Add(h.IssueDate.ToString("yyyyMMdd", CultureInfo.InvariantCulture));
-            return SanitizeFileName(string.Join("-", parts.ToArray())) + ".xlsx";
+            return SuggestFolderName(h) + ".xlsx";
+        }
+
+        public static List<BomItem> FilterCodeRequestItems(IList<BomItem> items) {
+            var list = new List<BomItem>();
+            if (items == null) return list;
+            for (int i = 0; i < items.Count; i++) {
+                var it = items[i];
+                if (it != null && it.Selected && it.IncludeInCodeRequest) list.Add(it);
+            }
+            return list;
         }
 
         public static string SuggestCodeFileName() {
@@ -648,6 +855,9 @@ namespace TianGongCadSuite {
                 if (needDraft && !item.HasDraft) {
                     issues.Add(new BomIssue { Blocking = false, Item = item, Message = (dno.Length > 0 ? dno : item.ModelFileName) + "：缺少同名工程图（.dft），将跳过 .dft/.dwg/.jpg/.pdf" });
                 }
+            }
+            if (options != null && options.IncludeCodeRequest && FilterCodeRequestItems(selected).Count == 0) {
+                issues.Add(new BomIssue { Blocking = false, Message = "已勾选「生成编码申请表」，但所有勾选零件均未勾选「编码申请」，本次将跳过生成《编码申请-加工件.xlsx》" });
             }
             return issues;
         }

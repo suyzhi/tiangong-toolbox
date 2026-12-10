@@ -30,6 +30,8 @@ namespace TianGongCadSuite {
             TestWindowBoundsAndUxRules();
             TestProcessingListXlsx();
             TestCodeRequestXlsxAndDictionaries();
+            TestCodeRequestSelection();
+            TestSourceMemoryStore();
             Console.WriteLine("QuickBomPureTests PASSED " + passed);
         }
 
@@ -71,11 +73,79 @@ namespace TianGongCadSuite {
             var pom = new BomItem { ModelPath = "SK26.01-SD-15-025.par", PartName = "导向块", Material = "POM", MaxLengthMm = 120, MidDimMm = 40, MinThickMm = 15, MetricsLoaded = true };
             Check(BomRules.ClassifyCategory(pom, out why) == 7, "POM part -> cat 7 (" + why + ")");
 
-            // 8类型材 / PC板
+            // 8类型材 / PC板（覆盖单根型材、型材框架装配体、子件投票、三维 T 型槽、中文前缀 PC）
             var pc = new BomItem { ModelPath = "SK26.01-SD-15-026.par", PartName = "安全围栏PC板", Material = "PC", MaxLengthMm = 600, MidDimMm = 400, MinThickMm = 5, MetricsLoaded = true };
             Check(BomRules.ClassifyCategory(pc, out why) == 8, "PC plate -> cat 8 (" + why + ")");
             var alu = new BomItem { ModelPath = "SK26.01-SD-15-027.par", PartName = "40x40铝型材", Material = "6063-T5", MaxLengthMm = 1100, MidDimMm = 40, MinThickMm = 40, MetricsLoaded = true };
             Check(BomRules.ClassifyCategory(alu, out why) == 8, "6063 extrusion -> cat 8 (" + why + ")");
+
+            // 重点回归：型材装配体（.asm）绝不能被误判为 1/2 焊接件！
+            var profAsmMat = new BomItem { ModelPath = "SK26.01-C10-01.asm", PartName = "线缆架子", Material = "6063-T5", MaxLengthMm = 1400, MassKg = 30, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profAsmMat, out why) == 8, "profile .asm with 6063-T5 -> cat 8, NOT weldment (" + why + ")");
+            var profAsmName = new BomItem { ModelPath = "线缆型材架子.asm", PartName = "铝型材框架", Material = "", MaxLengthMm = 1600, MassKg = 40, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profAsmName, out why) == 8, "profile frame .asm -> cat 8, NOT weldment (" + why + ")");
+            var profAsmBracket = new BomItem { ModelPath = "SK26.01-XC-002.asm", PartName = "4040型材支架", Material = "", MaxLengthMm = 800, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profAsmBracket, out why) == 8, "profile bracket .asm -> cat 8, NOT weldment (" + why + ")");
+            var profAsmByChildren = new BomItem { ModelPath = "SK26.01-XC-003.asm", PartName = "线缆架子", Material = "", AssemblyChildCount = 6, AssemblyProfileChildCount = 4, AssemblyWeldSteelChildCount = 2, MaxLengthMm = 1350, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profAsmByChildren, out why) == 8, "generic-named .asm with profile children -> cat 8 (" + why + ")");
+            var profParSpec = new BomItem { ModelPath = "40X40AXR0.5.par", PartName = "立柱", Material = "", MaxLengthMm = 1000, MidDimMm = 40, MinThickMm = 40, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profParSpec, out why) == 8, "40X40AXR0.5 profile filename -> cat 8 (" + why + ")");
+            var profParGeom = new BomItem { ModelPath = "SK26.01-XC-005.par", PartName = "横梁", Material = "6061-T6", GeometryIsProfile = true, MaxLengthMm = 900, MidDimMm = 40, MinThickMm = 40, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profParGeom, out why) == 8, "T-slot 3D geometry profile with 6061 -> cat 8 (" + why + ")");
+            var profPcCn = new BomItem { ModelPath = "SK26.01-XC-006.par", PartName = "防护护板", Material = "透明PC", MaxLengthMm = 500, MidDimMm = 300, MinThickMm = 5, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profPcCn, out why) == 8, "透明PC material -> cat 8 (" + why + ")");
+            var profPcBrown = new BomItem { ModelPath = "SK26.01-XC-007.par", PartName = "视窗封板", Material = "茶色PC", MaxLengthMm = 400, MidDimMm = 300, MinThickMm = 4, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profPcBrown, out why) == 8, "茶色PC material -> cat 8 (" + why + ")");
+            var profAngle = new BomItem { ModelPath = "SK26.01-XC-008.par", PartName = "边条", Material = "外购角铝", MaxLengthMm = 600, MidDimMm = 30, MinThickMm = 30, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profAngle, out why) == 8, "外购角铝 -> cat 8 (" + why + ")");
+
+            // 反向护栏：钢方管焊接框架、型材安装板、6063导热板 绝不误判为 8-铝型材
+            var steelWeldFrame = new BomItem { ModelPath = "SK26.01-SD-15-030.asm", PartName = "方管型材焊接框架", Material = "Q235-B", MaxLengthMm = 1500, MassKg = 60, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(steelWeldFrame, out why) == 1, "explicit welded steel frame -> cat 1 (" + why + ")");
+            var profMountPlate = new BomItem { ModelPath = "SK26.01-SD-15-031.par", PartName = "型材安装板", Material = "6061-T6", SurfaceTreatment = "本色阳极氧化", MaxLengthMm = 120, MidDimMm = 60, MinThickMm = 10, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(profMountPlate, out why) == 4, "型材安装板 (6061-T6) -> cat 4, NOT profile (" + why + ")");
+            var heatSink = new BomItem { ModelPath = "SK26.01-SD-15-033.par", PartName = "导热板", Material = "6063-T5（导热板）", MaxLengthMm = 300, MidDimMm = 200, MinThickMm = 15, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(heatSink, out why) == 4, "6063-T5（导热板） -> cat 4, NOT profile (" + why + ")");
+            var steelTube = new BomItem { ModelPath = "SK26.01-SD-15-034.par", PartName = "40x40方管", Material = "Q235-B", MaxLengthMm = 600, MidDimMm = 40, MinThickMm = 40, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(steelTube, out why) == 4, "Q235-B 40x40方管 -> cat 4, NOT aluminum profile (" + why + ")");
+
+            // 装配子件汇总测试：忽略螺钉/角件，统计铝型材子件 vs 钢件子件
+            var childMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\asm\线缆架子.asm", new List<string> {
+                    @"D:\asm\4040立柱.par", @"D:\asm\4040横梁.par", @"D:\asm\连接板.par",
+                    @"D:\asm\GB_T 70.1 M8x20 螺钉.par", @"D:\asm\4040角件.par"
+                }}
+            };
+            var itemLookup = new Dictionary<string, BomItem>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\asm\4040立柱.par", new BomItem { ModelPath = @"D:\asm\4040立柱.par", PartName = "立柱", Material = "6063-T5" } },
+                { @"D:\asm\4040横梁.par", new BomItem { ModelPath = @"D:\asm\4040横梁.par", PartName = "横梁", Material = "自制铝型材" } },
+                { @"D:\asm\连接板.par", new BomItem { ModelPath = @"D:\asm\连接板.par", PartName = "连接板", Material = "Q235-B" } }
+            };
+            int sc, pcCnt, wcCnt;
+            BomRules.SummarizeAssemblyChildren(@"D:\asm\线缆架子.asm", childMap, itemLookup, out sc, out pcCnt, out wcCnt);
+            Check(sc == 3 && pcCnt == 2 && wcCnt == 1, "SummarizeAssemblyChildren ignores fasteners/corner brackets and counts 2 profile vs 1 steel (got " + sc + "/" + pcCnt + "/" + wcCnt + ")");
+
+            // ERP 非金属材料全覆盖回归（过去遗漏的 NYLON / FR-4 / PET / PE白色 / PPSU / 陶瓷 / PUA80 等）
+            foreach (string nm in new[] { "NYLON 66黑色", "玻璃纤维FR-4", "PET白色", "PE白色", "PE1000 绿色", "超高分子量聚乙烯", "PPSU（等离子清洗专用）", "99氧化铝陶瓷", "高透玻璃", "PLA-CF and TPU", "PUA80黄色优力胶" }) {
+                var nmItem = new BomItem { ModelPath = "SK26.01-NM-001.par", PartName = "零件", Material = nm };
+                Check(BomRules.ClassifyCategory(nmItem, out why) == 7, "ERP non-metal '" + nm + "' -> cat 7 (" + why + ")");
+            }
+
+            // 车床件增强与误判防护：光轴材料 + 三维回转特征 -> 5；导柱固定块 / 轴承座 -> 4（不误判车床件）
+            var shaftMat = new BomItem { ModelPath = "SK26.01-LT-001.par", PartName = "限位杆", Material = "光轴φ20" };
+            Check(BomRules.ClassifyCategory(shaftMat, out why) == 5, "光轴φ20 material -> cat 5 (" + why + ")");
+            var latheGeom = new BomItem { ModelPath = "SK26.01-LT-002.par", PartName = "压头", Material = "45#", GeometryIsLathe = true };
+            Check(BomRules.ClassifyCategory(latheGeom, out why) == 5, "3D lathe geometry -> cat 5 (" + why + ")");
+            var pinBlock = new BomItem { ModelPath = "SK26.01-LT-003.par", PartName = "导柱固定块", Material = "45#", MaxLengthMm = 100, MidDimMm = 80, MinThickMm = 30, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(pinBlock, out why) == 4, "导柱固定块 -> cat 4, NOT lathe (" + why + ")");
+            var bearingHouse = new BomItem { ModelPath = "SK26.01-LT-004.par", PartName = "轴承座", Material = "45#", MaxLengthMm = 120, MidDimMm = 80, MinThickMm = 50, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(bearingHouse, out why) == 4, "轴承座 -> cat 4, NOT lathe (" + why + ")");
+
+            // 钣金折弯件（L 形折弯导致包围盒最小边 > 6mm）仍应判 6-钣金件
+            var bentGuard = new BomItem { ModelPath = "SK26.01-SM-001.par", PartName = "防尘护罩", Material = "SUS304", MaxLengthMm = 300, MidDimMm = 200, MinThickMm = 80, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(bentGuard, out why) == 6, "bent sheet guard with 80mm bbox -> cat 6 (" + why + ")");
+            var patternSheet = new BomItem { ModelPath = "SK26.01-SM-002.par", PartName = "踏板", Material = "镀锌花纹板", MaxLengthMm = 600, MidDimMm = 300, MinThickMm = 5, MetricsLoaded = true };
+            Check(BomRules.ClassifyCategory(patternSheet, out why) == 6, "镀锌花纹板 -> cat 6 (" + why + ")");
         }
 
         static void TestCategoryParsing() {
@@ -120,7 +190,13 @@ namespace TianGongCadSuite {
             string folder = BomRules.SuggestFolderName(h);
             Check(folder == "SK26.01-C10-01-加工件清单（按钮盒支架）-苏英治-20261118", "folder name=" + folder);
             string xlsx = BomRules.SuggestListFileName(h);
-            Check(xlsx == "SK26.01-C10-01-按钮盒支架加工件清单-苏英治-20261118.xlsx", "list name=" + xlsx);
+            Check(xlsx == "SK26.01-C10-01-加工件清单（按钮盒支架）-苏英治-20261118.xlsx", "list name matches 加工件清单（XXX） format=" + xlsx);
+            var hCable = new BomHeader {
+                ProjectCode = "SK26.01", StationNo = "C10", SequenceNo = "01",
+                ListTitle = "线缆架子", EngineerName = "苏英治", IssueDate = new DateTime(2026, 12, 10)
+            };
+            Check(BomRules.SuggestListFileName(hCable) == "SK26.01-C10-01-加工件清单（线缆架子）-苏英治-20261210.xlsx",
+                "list name matches user sample SK26.01-C10-01-加工件清单（线缆架子）-苏英治-20261210.xlsx");
 
             // 浏览选目录自动拼标准名（不丢标准格式、不重复套娃、支持盘符根目录）
             string baseDir;
@@ -784,6 +860,131 @@ namespace TianGongCadSuite {
                     Check(s1.Contains("VLOOKUP(AK5,八大类!$A:$B,2,FALSE)"), "AJ5 category VLOOKUP formula");
                     Check(sst.Contains("焊接小件") && sst.Contains("非金属件") && sst.Contains("SK26.01-SD-15-009"), "sharedStrings populated for code request");
                 }
+            } finally {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        static void TestCodeRequestSelection() {
+            var a = new BomItem { Selected = true, IncludeInCodeRequest = true, PartName = "新加工件", DrawingNo = "SK26.01-C10-001", Material = "Q235-B", Quantity = 2, Category = 4 };
+            var b = new BomItem { Selected = true, IncludeInCodeRequest = false, PartName = "库内公司标准件", DrawingNo = "SK-STD-008", Material = "45#", Quantity = 4, Category = 4, Code = "JF00001234" };
+            var c = new BomItem { Selected = false, IncludeInCodeRequest = true, PartName = "未选导出零件", DrawingNo = "SK26.01-C10-003", Material = "45#", Quantity = 1, Category = 4 };
+
+            var all = new List<BomItem> { a, b, c };
+            var filtered = BomRules.FilterCodeRequestItems(all);
+            Check(filtered.Count == 1 && filtered[0] == a, "FilterCodeRequestItems keeps only Selected && IncludeInCodeRequest");
+
+            // 全部排除出编码申请时 Validate 给非阻塞提示
+            var warnOpt = new BomOptions { IncludeCodeRequest = true };
+            var onlyExcluded = new List<BomItem> { b };
+            var warnIssues = BomRules.Validate(onlyExcluded, warnOpt);
+            Check(warnIssues.Any(x => !x.Blocking && x.Message.Contains("编码申请")),
+                "Validate emits non-blocking warning when IncludeCodeRequest=true but no items checked for code request");
+
+            // 验证写出《编码申请-加工件.xlsx》只包含筛选后的 1 个零件，不含库内标准件 SK-STD-008
+            string tmpDir = Path.Combine(Path.GetTempPath(), "tg-bom-codereq-sel-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try {
+                string outFile = Path.Combine(tmpDir, "编码申请-加工件.xlsx");
+                BomXlsxWriter.WriteCodeRequest(outFile, filtered, "");
+                using (var z = ZipFile.OpenRead(outFile)) {
+                    string sst = ReadEntry(z, "xl/sharedStrings.xml");
+                    Check(sst.Contains("SK26.01-C10-001") && sst.Contains("新加工件"), "code request includes checked item");
+                    Check(!sst.Contains("SK-STD-008") && !sst.Contains("库内公司标准件"), "code request excludes unchecked company standard part");
+                }
+            } finally {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        static void TestSourceMemoryStore() {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "tg-bom-mem-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try {
+                string storePath = Path.Combine(tmpDir, "quickbom-memory.tsv");
+                string asmA = @"D:\桌面\SK26.01\机器人线缆型材架子\线缆架子.asm";
+                string asmB = @"D:\桌面\SK26.01\另一机构\底座.asm";
+
+                var hA = new BomHeader {
+                    Customer = "丰田雷克萨斯",
+                    ProjectCode = "SK26.01",
+                    ProjectName = "金山PACK线",
+                    LineNo = "L2",
+                    StationNo = "C10",
+                    SequenceNo = "03",
+                    MechanismNo = "SK26.01-XC-01",
+                    ListTitle = "线缆架子",
+                    EngineerRegion = "上海",
+                    EngineerName = "苏英治",
+                    IssueDate = new DateTime(2026, 12, 10),
+                    DeliveryDate = new DateTime(2026, 12, 25)
+                };
+                var item1 = new BomItem {
+                    ModelPath = @"D:\桌面\SK26.01\机器人线缆型材架子\SK26.01-XC-01-001.par",
+                    Selected = true, IncludeInCodeRequest = true, Category = 8, CategoryManual = true,
+                    Material = "6063-T5", BaselineMaterial = "",
+                    Quantity = 6, OccCount = 2,
+                    ChangeReason = "设变", BaselineChangeReason = "正常设计",
+                    Remark = "加急", BaselineRemark = "",
+                    Code = "JF99001", BaselineCode = "",
+                    LookupDrawingNo = "LD-01", LookupPartName = "LN-01", TagCode = "TAG-01"
+                };
+                var item2 = new BomItem {
+                    ModelPath = @"D:\桌面\SK26.01\机器人线缆型材架子\SK-STD-008.par",
+                    Selected = true, IncludeInCodeRequest = false, Category = 4,
+                    Material = "45#", BaselineMaterial = "45#",
+                    Quantity = 0, QuantityBlank = true, OccCount = 4
+                };
+                var item3 = new BomItem {
+                    ModelPath = @"D:\桌面\SK26.01\机器人线缆型材架子\辅助件.par",
+                    Selected = false, IncludeInCodeRequest = false, Category = 4,
+                    Material = "Q235-B", BaselineMaterial = "Q235-B"
+                };
+
+                var capA = BomMemoryStore.Capture(asmA, hA, true, @"D:\交付\线缆架子", @"D:\交付\线缆架子\SK26.01-C10-03-加工件清单（线缆架子）-苏英治-20261210", false, new[] { item1, item2, item3 });
+                BomMemoryStore.Save(storePath, capA);
+
+                var hB = new BomHeader { Customer = "其他客户", ProjectCode = "SK99.01", StationNo = "A01", ListTitle = "底座", EngineerName = "张三", DeliveryDate = new DateTime(2027, 1, 5) };
+                var capB = BomMemoryStore.Capture(asmB, hB, false, "", @"E:\手工目录", true, new List<BomItem>());
+                BomMemoryStore.Save(storePath, capB);
+
+                // 重新载入装配 A：表头、交期、自定义下发日、输出父目录与全部行状态均精确恢复
+                var loadedA = BomMemoryStore.Load(storePath, asmA);
+                Check(loadedA != null, "BomMemoryStore loads saved assembly A");
+                var restoredHeader = new BomHeader { ProjectCode = "DEFAULT", ListTitle = "线缆架子总装配" };
+                bool customIssue; string outBase, outFolder; bool outManual;
+                BomMemoryStore.ApplyHeader(loadedA, restoredHeader, out customIssue, out outBase, out outFolder, out outManual);
+                Check(restoredHeader.Customer == "丰田雷克萨斯" && restoredHeader.ProjectCode == "SK26.01" && restoredHeader.ProjectName == "金山PACK线"
+                    && restoredHeader.LineNo == "L2" && restoredHeader.StationNo == "C10" && restoredHeader.SequenceNo == "03"
+                    && restoredHeader.MechanismNo == "SK26.01-XC-01" && restoredHeader.ListTitle == "线缆架子"
+                    && restoredHeader.EngineerName == "苏英治" && restoredHeader.DeliveryDate == new DateTime(2026, 12, 25)
+                    && customIssue && restoredHeader.IssueDate == new DateTime(2026, 12, 10),
+                    "ApplyHeader restores all remembered fields for assembly A");
+                Check(outBase == @"D:\交付\线缆架子" && !outManual, "ApplyHeader restores outputBaseDir and keeps standard auto-naming");
+
+                // 恢复行状态：item1 CAD材料未变 -> 恢复手动材料/八大类/数量/变更/备注/编码；item2 CAD材料被用户在天工里改成 SUS304 -> 新CAD材料优先，但仍恢复不申编码与数量留空
+                var fresh1 = new BomItem { ModelPath = item1.ModelPath, Selected = false, IncludeInCodeRequest = false, Material = "", BaselineMaterial = "", OccCount = 2, Quantity = 2 };
+                var fresh2 = new BomItem { ModelPath = item2.ModelPath, Selected = true, IncludeInCodeRequest = true, Material = "SUS304", BaselineMaterial = "SUS304", OccCount = 4, Quantity = 4 };
+                var fresh3 = new BomItem { ModelPath = item3.ModelPath, Selected = true, IncludeInCodeRequest = true, Material = "Q235-B", BaselineMaterial = "Q235-B" };
+                int hit = BomMemoryStore.ApplyRows(loadedA, new[] { fresh1, fresh2, fresh3 });
+                Check(hit == 3, "ApplyRows matched all 3 rows");
+                Check(fresh1.Selected && fresh1.IncludeInCodeRequest && fresh1.Category == 8 && fresh1.CategoryManual
+                    && fresh1.Material == "6063-T5" && fresh1.Quantity == 6 && fresh1.ChangeReason == "设变"
+                    && fresh1.Remark == "加急" && fresh1.Code == "JF99001" && fresh1.LookupDrawingNo == "LD-01"
+                    && fresh1.LookupPartName == "LN-01" && fresh1.TagCode == "TAG-01",
+                    "ApplyRows restores item1 edited BOM fields");
+                Check(fresh2.Selected && !fresh2.IncludeInCodeRequest && fresh2.QuantityBlank && fresh2.Material == "SUS304",
+                    "ApplyRows preserves fresh CAD material SUS304 while restoring IncludeInCodeRequest=false and QuantityBlank=true");
+                Check(!fresh3.Selected && !fresh3.IncludeInCodeRequest, "ApplyRows restores unchecked Selected=false");
+
+                // 装配 B 相互独立，且支持手填完整输出目录恢复
+                var loadedB = BomMemoryStore.Load(storePath, asmB);
+                Check(loadedB != null, "BomMemoryStore keeps assembly B isolated");
+                var restoredB = new BomHeader();
+                BomMemoryStore.ApplyHeader(loadedB, restoredB, out customIssue, out outBase, out outFolder, out outManual);
+                Check(restoredB.ListTitle == "底座" && !customIssue && restoredB.IssueDate == DateTime.Today
+                    && outManual && outFolder == @"E:\手工目录",
+                    "Assembly B restores manual outputFolder and rolls non-custom IssueDate to Today");
             } finally {
                 try { Directory.Delete(tmpDir, true); } catch { }
             }

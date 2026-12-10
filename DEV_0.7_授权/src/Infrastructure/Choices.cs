@@ -16,6 +16,8 @@ namespace TianGongCadSuite {
         static bool dirty;
         static bool exitHooked;
 
+        internal static bool IsTestRun { get { return TestRun; } }
+
         static bool TestRun {
             get {
 #if TG_DEV_BUILD

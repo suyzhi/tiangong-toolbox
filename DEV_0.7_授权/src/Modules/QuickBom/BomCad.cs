@@ -186,6 +186,24 @@ namespace TianGongCadSuite {
                 items.Add(item);
             }
 
+            // 汇总每个装配体下属结构子件的型材 / 钢焊倾向，防止铝型材框架/支架装配体被误判为焊接件
+            var itemByPath = new Dictionary<string, BomItem>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < items.Count; i++) {
+                if (!string.IsNullOrEmpty(items[i].ModelPath) && !itemByPath.ContainsKey(items[i].ModelPath)) {
+                    itemByPath[items[i].ModelPath] = items[i];
+                }
+            }
+            for (int i = 0; i < items.Count; i++) {
+                var it = items[i];
+                if (!it.IsAssembly) continue;
+                int sc, pc, wc;
+                BomRules.SummarizeAssemblyChildren(it.ModelPath, childrenOf, itemByPath, out sc, out pc, out wc);
+                it.AssemblyChildCount = sc;
+                it.AssemblyProfileChildCount = pc;
+                it.AssemblyWeldSteelChildCount = wc;
+                ApplyAutoCategory(it);
+            }
+
             // 已勾选的排前面，同组按图号排序
             return items
                 .OrderByDescending(x => x.Selected)
@@ -338,6 +356,11 @@ namespace TianGongCadSuite {
             if (string.IsNullOrWhiteSpace(item.DrawingNo)) item.DrawingNo = Path.GetFileNameWithoutExtension(modelPath ?? "");
             if (string.IsNullOrWhiteSpace(item.PartName)) item.PartName = item.DrawingNo;
             if (item.PropQuantity > 0) item.Quantity = item.PropQuantity;
+            item.BaselineMaterial = item.Material ?? "";
+            item.BaselineChangeReason = item.ChangeReason ?? "正常设计";
+            item.BaselineRemark = item.Remark ?? "";
+            item.BaselineCode = item.Code ?? "";
+            item.IncludeInCodeRequest = string.IsNullOrWhiteSpace(item.Code);
             return item;
         }
 
@@ -432,7 +455,7 @@ namespace TianGongCadSuite {
             string code = FirstNonEmpty(custom, "编码", "物料编码", "ERP编码");
             if (code.Length > 0) item.Code = code;
 
-            string catText = FirstNonEmpty(custom, "八大类类别", "八大类");
+            string catText = FirstNonEmpty(custom, "八大类类别", "零件八大类", "八大类");
             int cat = BomRules.ParseCategory(catText);
             if (cat >= 1 && cat <= 8) {
                 item.Category = cat;
@@ -553,7 +576,11 @@ namespace TianGongCadSuite {
                 for (int i = 0; i < items.Count; i++) {
                     if (shouldStop != null && shouldStop()) break;
                     var item = items[i];
-                    if (item.MetricsLoaded || !File.Exists(item.ModelPath)) continue;
+                    if (item.MetricsLoaded) {
+                        ApplyAutoCategory(item);
+                        continue;
+                    }
+                    if (!File.Exists(item.ModelPath)) continue;
                     if (pulse != null) pulse("读取尺寸与重量 " + (i + 1) + "/" + items.Count + "：" + item.ModelFileName);
 
                     object existing = FindOpenDoc(item.ModelPath);
@@ -611,6 +638,8 @@ namespace TianGongCadSuite {
                     double x0 = double.MaxValue, y0 = double.MaxValue, z0 = double.MaxValue;
                     double x1 = double.MinValue, y1 = double.MinValue, z1 = double.MinValue;
                     int cnt = 0;
+                    int sc = 0, pc = 0, wc = 0;
+                    bool collectChildHints = item.AssemblyChildCount == 0;
                     foreach (A.Occurrence occ in asm.Occurrences) {
                         try {
                             if (!occ.Visible || occ.DisplayAsReference) continue;
@@ -619,7 +648,33 @@ namespace TianGongCadSuite {
                             if (lx < x0) x0 = lx; if (ly < y0) y0 = ly; if (lz < z0) z0 = lz;
                             if (hx > x1) x1 = hx; if (hy > y1) y1 = hy; if (hz > z1) z1 = hz;
                             cnt++;
+                            if (collectChildHints) {
+                                string cf = "";
+                                try { cf = occ.OccurrenceFileName ?? ""; } catch { }
+                                if (cf.Length > 0 && !BomRules.IsFastenerOrHardwareName(cf, "")) {
+                                    string cmat = "", cpn = "";
+                                    try {
+                                        object cdoc = occ.OccurrenceDocument;
+                                        if (cdoc != null) {
+                                            var cc = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                            string ca = "";
+                                            ReadDocProps(cdoc, cc, ref cmat, ref ca);
+                                            cpn = FirstNonEmpty(cc, "零件名称", "零件名", "名称");
+                                        }
+                                    } catch { }
+                                    if (!BomRules.IsFastenerOrHardwareName(cf, cpn)) {
+                                        sc++;
+                                        if (BomRules.IsExtrusionProfileChild(cf, cpn, cmat, false)) pc++;
+                                        else if (BomRules.IsSteelWeldChild(cf, cpn, cmat)) wc++;
+                                    }
+                                }
+                            }
                         } catch { }
+                    }
+                    if (collectChildHints && sc > 0) {
+                        item.AssemblyChildCount = sc;
+                        item.AssemblyProfileChildCount = pc;
+                        item.AssemblyWeldSteelChildCount = wc;
                     }
                     if (cnt > 0 && x1 >= x0) {
                         dx = (x1 - x0) * 1000.0; dy = (y1 - y0) * 1000.0; dz = (z1 - z0) * 1000.0;
@@ -658,6 +713,10 @@ namespace TianGongCadSuite {
                 if (bcnt > 0 && x1 >= x0) {
                     dx = (x1 - x0) * 1000.0; dy = (y1 - y0) * 1000.0; dz = (z1 - z0) * 1000.0;
                     gotAny = true;
+                    item.SolidBodyCount = bcnt;
+                    if (doc is P.PartDocument) {
+                        TryInspectPartGeometry(doc, bodies, new[] { x0, y0, z0, x1, y1, z1 }, item);
+                    }
                 }
             }
 
@@ -671,6 +730,26 @@ namespace TianGongCadSuite {
                 item.MetricsLoaded = true;
             }
             return gotAny;
+        }
+
+        // 轻量三维实体特征判别：复用一键出图的 T 型槽铝型材 / 车床回转体识别（限制实体与面数，避免超复杂导入件拖慢）
+        static void TryInspectPartGeometry(object doc, List<G.Body> bodies, double[] range, BomItem item) {
+            if (doc == null || bodies == null || bodies.Count == 0 || bodies.Count > 4 || range == null || range.Length < 6 || item == null) return;
+            try {
+                int totalFaces = 0;
+                for (int i = 0; i < bodies.Count; i++) {
+                    var faces = (G.Faces)bodies[i].get_Faces(G.FeatureTopologyQueryTypeConstants.igQueryAll);
+                    totalFaces += faces.Count;
+                    if (totalFaces > 1500) return;
+                }
+                var facts = DrawingModelRead.Facts(doc, range);
+                if (facts == null) return;
+                if (facts.PartKind == DrawingPartKind.ProfileSingle) {
+                    item.GeometryIsProfile = true;
+                } else if (facts.PartKind == DrawingPartKind.Lathe) {
+                    item.GeometryIsLathe = true;
+                }
+            } catch { }
         }
 
         static double ReadModelMass(P.Model model) {
@@ -951,16 +1030,22 @@ namespace TianGongCadSuite {
                     }
                 }
 
-                // 4. 可选生成《编码申请-加工件.xlsx》
+                // 4. 可选生成《编码申请-加工件.xlsx》（仅包含同时勾选「选」和「编码申请」的零件，允许跳过库内已有编码的标准件）
                 if (!summary.Cancelled && options.IncludeCodeRequest) {
-                    if (onProgress != null) onProgress(selectedItems.Count, selectedItems.Count, "正在生成《编码申请-加工件》表格…");
-                    string codePath = Path.Combine(options.OutputFolder, BomRules.SuggestCodeFileName());
-                    try {
-                        BomXlsxWriter.WriteCodeRequest(codePath, selectedItems, options.CustomCodeTemplate);
-                        summary.CodeXlsxPath = codePath;
-                    } catch (Exception e) {
-                        summary.Errors.Add("生成编码申请表失败：" + e.Message);
-                        Log.Write("BomWriteCode", e);
+                    var codeItems = BomRules.FilterCodeRequestItems(selectedItems);
+                    summary.CodeRequestItemsCount = codeItems.Count;
+                    if (codeItems.Count == 0) {
+                        summary.Warnings.Add("未勾选需要申请编码的零件，已跳过生成《编码申请-加工件.xlsx》");
+                    } else {
+                        if (onProgress != null) onProgress(selectedItems.Count, selectedItems.Count, "正在生成《编码申请-加工件》表格（" + codeItems.Count + " 件）…");
+                        string codePath = Path.Combine(options.OutputFolder, BomRules.SuggestCodeFileName());
+                        try {
+                            BomXlsxWriter.WriteCodeRequest(codePath, codeItems, options.CustomCodeTemplate);
+                            summary.CodeXlsxPath = codePath;
+                        } catch (Exception e) {
+                            summary.Errors.Add("生成编码申请表失败：" + e.Message);
+                            Log.Write("BomWriteCode", e);
+                        }
                     }
                 }
 

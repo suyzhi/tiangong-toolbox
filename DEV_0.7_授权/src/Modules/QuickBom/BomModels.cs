@@ -22,6 +22,7 @@ namespace TianGongCadSuite {
 
     public sealed class BomItem {
         public bool Selected = true;
+        public bool IncludeInCodeRequest = true; // 是否写入《编码申请-加工件.xlsx》（库内标准件/已有编码可取消勾选）
         public string ModelPath = "";           // 三维模型完整路径（.par / .psm / .asm）
         public string DraftPath = "";           // 同名工程图完整路径（.dft），没有则为空
         public string SubFolder = "";           // 递归扫描文件夹时的相对子目录（根目录为空）
@@ -56,6 +57,18 @@ namespace TianGongCadSuite {
         public double MinThickMm;               // 包围盒最小边（mm）
         public double MassKg;                   // 质量（kg）
         public bool MetricsLoaded;              // 是否已读取尺寸/质量
+        public bool GeometryIsProfile;          // 三维实体检测到铝型材 T 型槽拉伸特征
+        public bool GeometryIsLathe;            // 三维实体检测到车床回转体特征
+        public int SolidBodyCount;              // 实体数
+        public int AssemblyChildCount;          // 装配体下属结构子件数（排除紧固件/角件等标准件）
+        public int AssemblyProfileChildCount;   // 装配体下属铝型材/PC子件数
+        public int AssemblyWeldSteelChildCount; // 装配体下属钢件/方管焊接子件数
+
+        // 首次从 CAD 读出的基线值（供装配记忆区分「表格手动改过」与「CAD 模型本身改过」）
+        public string BaselineMaterial = "";
+        public string BaselineChangeReason = "正常设计";
+        public string BaselineRemark = "";
+        public string BaselineCode = "";
 
         public string SkipReason = "";          // 默认未勾选原因（外购件 / 标准件 / 焊件子零件）
         public string ReadProblem = "";         // 读取属性出错说明
@@ -121,6 +134,7 @@ namespace TianGongCadSuite {
         public string OutputFolder = "";
         public string ListXlsxPath = "";
         public string CodeXlsxPath = "";
+        public int CodeRequestItemsCount;
         public string ZipPath = "";
         public int ItemsTotal;
         public int ItemsComplete;
@@ -139,7 +153,7 @@ namespace TianGongCadSuite {
             if (FilesSkipped > 0) s += "，跳过已存在 " + FilesSkipped + " 个";
             if (FilesFailed > 0) s += "，失败 " + FilesFailed + " 项";
             if (!string.IsNullOrEmpty(ListXlsxPath)) s += "；已生成加工件清单";
-            if (!string.IsNullOrEmpty(CodeXlsxPath)) s += " + 编码申请表";
+            if (!string.IsNullOrEmpty(CodeXlsxPath)) s += " + 编码申请表" + (CodeRequestItemsCount > 0 ? "（" + CodeRequestItemsCount + "件）" : "");
             if (!string.IsNullOrEmpty(ZipPath)) s += " + ZIP";
             s += "（" + (ElapsedMs / 1000.0).ToString("0.0") + " 秒）";
             return s;

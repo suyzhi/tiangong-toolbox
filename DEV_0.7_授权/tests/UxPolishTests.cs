@@ -417,6 +417,141 @@ namespace TianGongCadSuite {
 
                 qb.TestForceClose();
             }
+
+            VerifyQuickBomMemoryAndCodeRequestSelection(modelDir);
+        }
+
+        static void VerifyQuickBomMemoryAndCodeRequestSelection(string modelDir) {
+            string memDir = Path.Combine(Path.GetTempPath(), "tg-ux-mem-" + Guid.NewGuid().ToString("N"));
+            string customBase = Path.Combine(memDir, "定制交付位置");
+            string otherModelDir = Path.Combine(memDir, "其他装配目录");
+            string memStorePath = Path.Combine(memDir, "quickbom-memory.tsv");
+            Directory.CreateDirectory(customBase);
+            Directory.CreateDirectory(otherModelDir);
+            File.WriteAllText(Path.Combine(otherModelDir, "SK99.01-ZZ-01-001.par"), "");
+            File.WriteAllText(Path.Combine(otherModelDir, "SK99.01-ZZ-01-001.dft"), "");
+
+            try {
+                // 会话 1：加载 modelDir，修改表头字段、交期、输出目录、取消某行「编码申请」、手改八大类与备注，然后关闭窗口
+                using (var qb1 = new QuickBomForm(null)) {
+                    qb1.MemoryStorePathOverride = memStorePath;
+                    qb1.LoadFolder(modelDir, true);
+
+                    var grid = (DataGridView)typeof(QuickBomForm).GetField("grid", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var chkCodeReq = (CheckBox)typeof(QuickBomForm).GetField("chkCodeReq", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var colCodeReq = (int)typeof(QuickBomForm).GetField("ColCodeReq", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+                    var rows = (List<WorkbenchRow>)typeof(QuickBomForm).GetField("rows", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+
+                    // 勾选「同时生成编码申请表」后，「编码申请」列在属性视图/清单视图均立即可见；取消勾选则隐藏
+                    qb1.TestSwitchCols(2);
+                    chkCodeReq.Checked = false;
+                    Check(!grid.Columns[colCodeReq].Visible, "ColCodeReq hidden when chkCodeReq is unchecked");
+                    chkCodeReq.Checked = true;
+                    Check(grid.Columns[colCodeReq].Visible, "ColCodeReq visible in 属性 view when chkCodeReq is checked");
+                    qb1.TestSwitchCols(3);
+                    Check(grid.Columns[colCodeReq].Visible, "ColCodeReq visible in 清单 view when chkCodeReq is checked");
+
+                    // 把第一个勾选零件排除出编码申请（模拟库内标准件），同时验证计数文案与 Ctrl+Z 撤销
+                    var selectedRows = new List<WorkbenchRow>();
+                    foreach (var r in rows) if (r.Bom.Selected) selectedRows.Add(r);
+                    Check(selectedRows.Count >= 2, "Test folder has at least 2 selected parts for code request check");
+
+                    var tbCustomer = (TextBox)typeof(QuickBomForm).GetField("tbCustomer", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var tbStation = (TextBox)typeof(QuickBomForm).GetField("tbStationNo", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var tbSeq = (TextBox)typeof(QuickBomForm).GetField("tbSeqNo", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var tbTitle = (TextBox)typeof(QuickBomForm).GetField("tbListTitle", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var tbEng = (TextBox)typeof(QuickBomForm).GetField("tbEngineer", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var dpDelivery = (DateTimePicker)typeof(QuickBomForm).GetField("dpDelivery", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var tbOut = (TextBox)typeof(QuickBomForm).GetField("tbOutput", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb1);
+                    var restoreMethod = typeof(QuickBomForm).GetMethod("RestoreStandardOutputName", BindingFlags.Instance | BindingFlags.NonPublic);
+                    var refreshMethod = typeof(QuickBomForm).GetMethod("RefreshAllVisibleRowsInPlace", BindingFlags.Instance | BindingFlags.NonPublic);
+                    var saveMemMethod = typeof(QuickBomForm).GetMethod("SaveCurrentSourceMemory", BindingFlags.Instance | BindingFlags.NonPublic);
+
+                    tbCustomer.Text = "丰田雷克萨斯";
+                    tbStation.Text = "C10";
+                    tbSeq.Text = "05";
+                    tbTitle.Text = "线缆架子";
+                    tbEng.Text = "苏英治";
+                    dpDelivery.Value = new DateTime(2026, 12, 28);
+                    tbOut.Text = customBase;
+                    restoreMethod.Invoke(qb1, null);
+
+                    selectedRows[0].Bom.IncludeInCodeRequest = false;
+                    selectedRows[0].Bom.Remark = "库内标准件不申编码";
+                    selectedRows[1].Bom.Category = 8;
+                    selectedRows[1].Bom.CategoryManual = true;
+                    refreshMethod.Invoke(qb1, null);
+                    Check(chkCodeReq.Text.Contains((selectedRows.Count - 1) + "/" + selectedRows.Count),
+                        "chkCodeReq displays live code-request count (" + chkCodeReq.Text + ")");
+
+                    // 同时验证 BomCad.Export 生成的加工件清单采用 加工件清单（线缆架子） 命名，且编码申请表只包含勾选申请的零件
+                    string expDir = Path.Combine(memDir, "export_check");
+                    var header = new BomHeader {
+                        Customer = tbCustomer.Text, ProjectCode = "SK26.01", StationNo = tbStation.Text,
+                        SequenceNo = tbSeq.Text, ListTitle = tbTitle.Text, EngineerName = tbEng.Text,
+                        IssueDate = new DateTime(2026, 12, 10), DeliveryDate = dpDelivery.Value
+                    };
+                    var expOpt = new BomOptions {
+                        OutputFolder = expDir, IncludeProcessingList = true, IncludeCodeRequest = true,
+                        IncludeNative3d = false, IncludeDraft = false, IncludeDwg = false, IncludeJpg = false, IncludePdf = false, IncludeStep = false
+                    };
+                    var bomList = new List<BomItem>();
+                    foreach (var r in selectedRows) bomList.Add(r.Bom);
+                    var sum = new BomCad(null).Export(header, bomList, expOpt, null, null, () => false);
+                    Check(Path.GetFileName(sum.ListXlsxPath) == "SK26.01-C10-05-加工件清单（线缆架子）-苏英治-20261210.xlsx",
+                        "Exported processing list uses 加工件清单（XXX） naming: " + Path.GetFileName(sum.ListXlsxPath));
+                    Check(sum.CodeRequestItemsCount == selectedRows.Count - 1 && File.Exists(sum.CodeXlsxPath),
+                        "Exported code request count excludes unchecked part (" + sum.CodeRequestItemsCount + ")");
+                    using (var z = System.IO.Compression.ZipFile.OpenRead(sum.CodeXlsxPath))
+                    using (var sr = new StreamReader(z.GetEntry("xl/sharedStrings.xml").Open(), Encoding.UTF8)) {
+                        string sst = sr.ReadToEnd();
+                        Check(!sst.Contains(selectedRows[0].Bom.DrawingNo), "CodeRequest excludes unchecked standard part " + selectedRows[0].Bom.DrawingNo);
+                        Check(sst.Contains(selectedRows[1].Bom.DrawingNo), "CodeRequest includes checked part " + selectedRows[1].Bom.DrawingNo);
+                    }
+
+                    saveMemMethod.Invoke(qb1, null);
+                    qb1.TestForceClose();
+                }
+
+                // 会话 2：重新打开同一个 modelDir，验证表头、交期、输出父目录、以及行内不申编码/备注/手动八大类全部自动恢复；
+                // 再切到另一个 otherModelDir，验证不会把 modelDir 的输出目录和表头污染到其他装配！
+                using (var qb2 = new QuickBomForm(null)) {
+                    qb2.MemoryStorePathOverride = memStorePath;
+                    qb2.LoadFolder(modelDir, true);
+
+                    var tbCustomer = (TextBox)typeof(QuickBomForm).GetField("tbCustomer", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                    var tbStation = (TextBox)typeof(QuickBomForm).GetField("tbStationNo", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                    var tbSeq = (TextBox)typeof(QuickBomForm).GetField("tbSeqNo", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                    var tbTitle = (TextBox)typeof(QuickBomForm).GetField("tbListTitle", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                    var tbEng = (TextBox)typeof(QuickBomForm).GetField("tbEngineer", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                    var dpDelivery = (DateTimePicker)typeof(QuickBomForm).GetField("dpDelivery", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                    var tbOut = (TextBox)typeof(QuickBomForm).GetField("tbOutput", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                    var rows = (List<WorkbenchRow>)typeof(QuickBomForm).GetField("rows", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+
+                    Check(tbCustomer.Text == "丰田雷克萨斯" && tbStation.Text == "C10" && tbSeq.Text == "05"
+                        && tbTitle.Text == "线缆架子" && tbEng.Text == "苏英治"
+                        && dpDelivery.Value.Date == new DateTime(2026, 12, 28),
+                        "QuickBomForm restores remembered header fields and delivery date on reopening same source");
+                    Check(tbOut.Text.StartsWith(customBase, StringComparison.OrdinalIgnoreCase) && tbOut.Text.Contains("加工件清单（线缆架子）"),
+                        "QuickBomForm restores remembered output base directory with standard naming: " + tbOut.Text);
+
+                    bool sawExcluded = false, sawManualCat8 = false;
+                    foreach (var r in rows) {
+                        if (r.Bom.Selected && !r.Bom.IncludeInCodeRequest && r.Bom.Remark == "库内标准件不申编码") sawExcluded = true;
+                        if (r.Bom.Selected && r.Bom.Category == 8 && r.Bom.CategoryManual) sawManualCat8 = true;
+                    }
+                    Check(sawExcluded && sawManualCat8, "QuickBomForm restores per-row IncludeInCodeRequest, Remark, and manual Category");
+
+                    // 切换到全新的其他目录，不能泄漏上一个目录的定制输出位置与清单名称
+                    qb2.LoadFolder(otherModelDir, true);
+                    Check(!tbOut.Text.StartsWith(customBase, StringComparison.OrdinalIgnoreCase) && tbTitle.Text != "线缆架子",
+                        "Switching to a brand-new folder does not leak previous assembly memory: " + tbOut.Text);
+
+                    qb2.TestForceClose();
+                }
+            } finally {
+                try { Directory.Delete(memDir, true); } catch { }
+            }
         }
 
         sealed class FakeDocType {
