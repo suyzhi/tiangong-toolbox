@@ -21,6 +21,7 @@ namespace TianGongCadSuite {
         LineupModelCatalog catalog;
 
         ContextMenuStrip addMenu, kitMenu, moreMenu;
+        Button importSourceBtn;
         Button moreMenuBtn;
         ToolStripMenuItem fullFieldMenuItem;
         Panel searchHostPanel;
@@ -177,7 +178,7 @@ namespace TianGongCadSuite {
             moreMenu.Items.Add(modelSub);
 
             var ioSub = new ToolStripMenuItem("导入 / 导出");
-            AddSubItem(ioSub, "导入已有 Excel (.xlsx / .xls)…", ImportXlsxDialog);
+            AddSubItem(ioSub, "导入本地 / 加密 Lineup Excel (.xlsx / .xlsm / .xls)…", ImportXlsxDialog);
             AddSubItem(ioSub, "从剪贴板粘贴整张清单", () => ImportText(ClipboardUtil.GetText(), '\t'));
             AddSubItem(ioSub, "导入 CSV / TSV 文本…", () => {
                 using (var d = new OpenFileDialog { Filter = "表格文本|*.tsv;*.txt;*.csv" })
@@ -214,6 +215,12 @@ namespace TianGongCadSuite {
             searchHostPanel.Controls.Add(search);
             searchHostPanel.Controls.Add(searchClearBtn);
 
+            importSourceBtn = Ui.Small("导入原表…");
+            ((FlatButton)importSourceBtn).SetFore(Ui.Accent);
+            importSourceBtn.Margin = Ui.SPad(0, 4, 6, 0);
+            importSourceBtn.Click += (s, e) => Try(ImportXlsxDialog);
+            tips.SetToolTip(importSourceBtn, "导入或重新同步本地 / 加密 Lineup Excel 表格（保留已有 3D 绑定与位置图箭头）");
+
             moreMenuBtn = Ui.Ghost("更多 ▾");
             ((FlatButton)moreMenuBtn).SetFore(Ui.Text2);
             moreMenuBtn.Margin = Ui.SPad(0, 4, 0, 0);
@@ -221,6 +228,7 @@ namespace TianGongCadSuite {
             tips.SetToolTip(moreMenuBtn, "显示完整字段、导入/导出 Excel、型号库管理与批量编辑");
 
             rightTools.Controls.Add(searchHostPanel);
+            rightTools.Controls.Add(importSourceBtn);
             rightTools.Controls.Add(moreMenuBtn);
 
             bar.Controls.Add(workspaceFlow);
@@ -372,7 +380,7 @@ namespace TianGongCadSuite {
             AddMenuItem(addMenu, "加入 CAD 当前选中的零件", () => AddSelectedModels());
             AddMenuItem(addMenu, "新建一条空白记录", AddEmpty);
             addMenu.Items.Add(new ToolStripSeparator());
-            AddMenuItem(addMenu, "导入已有 Excel (.xlsx / .xls)…", ImportXlsxDialog);
+            AddMenuItem(addMenu, "导入本地 / 加密 Lineup Excel (.xlsx / .xlsm / .xls)…", ImportXlsxDialog);
             AddMenuItem(addMenu, "从剪贴板粘贴整张清单", () => ImportText(ClipboardUtil.GetText(), '\t'));
 
             kitMenu = Ui.Menu();
@@ -730,6 +738,7 @@ namespace TianGongCadSuite {
                 }
                 LayoutTopStepBar();
 
+                RefreshEmbedFooterButtons();
                 RefreshGuideBanner(audit);
             } catch (Exception ex) { Log.Write("LineupHeader", ex.Message); }
         }
@@ -982,9 +991,9 @@ namespace TianGongCadSuite {
                 var cylinders = p.Records.Where(r => r.Category == "气缸" && !string.IsNullOrWhiteSpace(r.Number)).ToList();
                 if (cylinders.Count == 0) throw new InvalidOperationException("请先录入并编号气缸。");
                 using (var dialog = new Form()) {
-                    Ui.Shell(dialog, "选择气缸生成 H/W 传感器", 520, 400, 420, 320);
-                    var clb = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, BorderStyle = BorderStyle.FixedSingle };
-                    foreach (var c in cylinders) clb.Items.Add(c, true);
+                    Ui.Shell(dialog, "选择气缸生成 H/W 传感器", 580, 420, 460, 320);
+                    var clb = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, BorderStyle = BorderStyle.FixedSingle, HorizontalScrollbar = true };
+                    foreach (var c in cylinders) clb.Items.Add(LineupWorkflowOps.FormatRecordLabel(p, c), true);
                     var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(16, 12, 16, 8), BackColor = Ui.Bg };
                     body.Controls.Add(clb);
                     var footer = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(56), Padding = Ui.SPad(16, 0, 16, 0) };
@@ -1110,7 +1119,13 @@ namespace TianGongCadSuite {
 
         void ImportXlsxDialog() {
             if (ioBusy) return;
-            using (var d = new OpenFileDialog { Filter = "Excel Lineup 工作簿|*.xlsx;*.xlsm;*.xls", Title = "选择 Lineup Excel 文件（支持明文与加密表格）" }) {
+            using (var d = new OpenFileDialog { Filter = "Excel Lineup 工作簿|*.xlsx;*.xlsm;*.xls", Title = "选择本地 / 加密 Lineup Excel 文件（支持公司透明加密）" }) {
+                string linked = project != null ? (project.SourceWorkbookPath ?? "").Trim() : "";
+                if (linked.Length > 0) {
+                    string dir = Path.GetDirectoryName(linked);
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) d.InitialDirectory = dir;
+                    if (File.Exists(linked)) d.FileName = Path.GetFileName(linked);
+                }
                 if (d.ShowDialog(this) == DialogResult.OK) {
                     ioBusy = true;
                     status.Text = "正在读取 Excel 工作簿（加密表格将通过本机 Excel / WPS 只读加载）…";
@@ -1125,6 +1140,348 @@ namespace TianGongCadSuite {
                     }
                 }
             }
+        }
+
+        void RefreshEmbedFooterButtons() {
+            if (project == null) return;
+            string src = (project.SourceWorkbookPath ?? "").Trim();
+            bool hasSrc = src.Length > 0;
+            bool srcExists = hasSrc && File.Exists(src);
+            bool hasPages = project.CadPages != null && project.CadPages.Count > 0;
+            bool canRollback = project.LastEmbedBatch != null
+                && !string.IsNullOrWhiteSpace(project.LastEmbedBatch.BatchTag)
+                && !string.IsNullOrWhiteSpace(project.LastEmbedBatch.WorkbookPath)
+                && File.Exists(project.LastEmbedBatch.WorkbookPath);
+
+            if (importSourceBtn != null) {
+                string wantText = srcExists ? "↻ 同步原表" : "导入原表…";
+                if (importSourceBtn.Text != wantText) {
+                    importSourceBtn.Text = wantText;
+                    Ui.FitButton(importSourceBtn);
+                }
+                tips.SetToolTip(importSourceBtn, srcExists
+                    ? ("已关联原表：" + src + "\n点击可重新导入同步最新本地 Excel（保留 3D 绑定与位置图箭头）")
+                    : "导入本地 / 加密 Lineup Excel 表格（记住原表，标完图可直接嵌回）");
+            }
+
+            // 步骤②底栏直接提供「嵌入原表格」与「撤回刚嵌入」；步骤③已在卡片 3 顶部专属原表栏中提供，避免同屏出现两套重复按钮
+            if (btnFooterEmbed != null) {
+                bool showEmbed = currentStep == 1;
+                btnFooterEmbed.Visible = showEmbed;
+                btnFooterEmbed.Enabled = hasPages;
+                string lbl = srcExists ? "嵌入原表格" : "嵌入到已有表…";
+                if (btnFooterEmbed.Text != lbl) {
+                    btnFooterEmbed.Text = lbl;
+                    Ui.FitButton(btnFooterEmbed);
+                }
+                tips.SetToolTip(btnFooterEmbed, srcExists
+                    ? ("将标好的 CAD 位置图直接追加嵌入到：\n" + src + "\n（仅动 LineUP第三版_CAD，原表其余页签与宏不动）")
+                    : "选择一份本地 / 加密 Lineup Excel 表格，将当前位置图直接嵌入其 LineUP第三版_CAD 页签");
+            }
+            if (btnFooterRollback != null) {
+                bool showRb = currentStep == 1 && canRollback;
+                btnFooterRollback.Visible = showRb;
+                if (showRb) {
+                    Ui.FitButton(btnFooterRollback);
+                    tips.SetToolTip(btnFooterRollback,
+                        "精确撤回刚嵌入「" + Path.GetFileName(project.LastEmbedBatch.WorkbookPath) + "」第 "
+                        + project.LastEmbedBatch.StartRow + "～" + project.LastEmbedBatch.EndRow + " 行的图页、图片与箭头");
+                }
+            }
+            if (footer != null) footer.PerformLayout();
+        }
+
+        void ChangeSourceWorkbookDialog(IWin32Window owner) {
+            owner = owner ?? this;
+            using (var d = new OpenFileDialog { Filter = "Excel Lineup 工作簿|*.xlsx;*.xlsm;*.xls", Title = "选择要回写嵌入的目标 Lineup Excel 表格" }) {
+                string cur = (project.SourceWorkbookPath ?? "").Trim();
+                if (cur.Length > 0) {
+                    string dir = Path.GetDirectoryName(cur);
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) d.InitialDirectory = dir;
+                    if (File.Exists(cur)) d.FileName = Path.GetFileName(cur);
+                }
+                if (d.ShowDialog(owner) != DialogResult.OK) return;
+                string full = Path.GetFullPath(d.FileName);
+                var next = project.Copy();
+                next.SourceWorkbookPath = full;
+                if (next.LastEmbedBatch != null && !string.Equals(next.LastEmbedBatch.WorkbookPath ?? "", full, StringComparison.OrdinalIgnoreCase)) {
+                    next.LastEmbedBatch = null;
+                }
+                CommitLightFileOnly(next, "已关联目标原表：" + Path.GetFileName(full));
+                RefreshEmbedFooterButtons();
+            }
+        }
+
+        bool EnsureCrossPageDedupeBeforeOutput(IWin32Window owner, List<int> scopePageIndices) {
+            var dups = LineupWorkflowOps.FindCrossPageDuplicates(project, scopePageIndices);
+            if (dups.Count == 0) return true;
+            var keepMap = LineupCadStudioPanel.ShowCrossPageDedupeDialog(owner, project, scopePageIndices, true);
+            if (keepMap == null) return false; // 用户取消
+            if (keepMap.Count > 0) {
+                var next = project.Copy();
+                int removed = LineupWorkflowOps.ApplyDeduplication(next, keepMap, scopePageIndices);
+                if (removed > 0) {
+                    CommitLightFileOnly(next, "已跨页去重（移除 " + removed + " 处重复标注）");
+                    if (cadStudio != null) cadStudio.SyncFromProject(true);
+                }
+            }
+            return true;
+        }
+
+        List<int> ShowSelectEmbedPagesDialog(IWin32Window owner, ref string targetPath) {
+            var pages = project.CadPages ?? new List<LineupCadPage>();
+            if (pages.Count <= 1) return pages.Count == 1 ? new List<int> { 0 } : new List<int>();
+
+            using (var d = new Form())
+            using (var dlgTips = new ToolTip()) {
+                Ui.Shell(d, "选择要嵌入原表格的 CAD 位置图页", 560, 420, 460, 340);
+                d.FormBorderStyle = FormBorderStyle.Sizable;
+
+                string chosenPath = targetPath ?? "";
+                var top = new Panel { Dock = DockStyle.Top, Height = Ui.S(46), Padding = Ui.SPad(16, 8, 16, 6), BackColor = Ui.Rail };
+                var lblPath = new Label {
+                    Dock = DockStyle.Fill, Font = Ui.F8, ForeColor = Ui.Text2, BackColor = Ui.Rail,
+                    TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true
+                };
+                var btnPickPath = Ui.Small("更换原表…");
+                ((FlatButton)btnPickPath).SetFore(Ui.Text2);
+                btnPickPath.Dock = DockStyle.Right;
+                Action syncPathLbl = () => {
+                    bool okPath = !string.IsNullOrWhiteSpace(chosenPath) && File.Exists(chosenPath);
+                    lblPath.Text = okPath ? ("目标原表：" + Path.GetFileName(chosenPath)) : "目标原表：尚未指定（点击确定后选择）";
+                    dlgTips.SetToolTip(lblPath, okPath ? chosenPath : "");
+                };
+                btnPickPath.Click += (s, e) => {
+                    using (var ofd = new OpenFileDialog { Filter = "Excel Lineup 工作簿|*.xlsx;*.xlsm;*.xls", Title = "选择目标 Lineup Excel 表格" }) {
+                        if (!string.IsNullOrWhiteSpace(chosenPath)) {
+                            string dir = Path.GetDirectoryName(chosenPath);
+                            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) ofd.InitialDirectory = dir;
+                        }
+                        if (ofd.ShowDialog(d) == DialogResult.OK) {
+                            chosenPath = Path.GetFullPath(ofd.FileName);
+                            syncPathLbl();
+                        }
+                    }
+                };
+                syncPathLbl();
+                top.Controls.Add(lblPath);
+                top.Controls.Add(btnPickPath);
+                top.Paint += (s, e) => { using (var pen = new Pen(Ui.Line)) e.Graphics.DrawLine(pen, 0, top.Height - 1, top.Width, top.Height - 1); };
+
+                var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(16, 10, 16, 8), BackColor = Ui.Bg };
+                var clb = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, Font = Ui.F9, BorderStyle = BorderStyle.FixedSingle, IntegralHeight = false };
+                for (int i = 0; i < pages.Count; i++) {
+                    var pg = pages[i];
+                    int total = pg.Points == null ? 0 : pg.Points.Count;
+                    int ok = pg.Points == null ? 0 : pg.Points.Count(pt => pt.State == "ok");
+                    string name = string.IsNullOrWhiteSpace(pg.Name) ? ("图页" + (i + 1)) : pg.Name.Trim();
+                    clb.Items.Add("第" + (i + 1) + "页 · " + name + "   （已定位 " + ok + "/" + total + " 项）", true);
+                }
+                body.Controls.Add(clb);
+
+                var footerBar = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(58), Padding = Ui.SPad(16, 0, 16, 0) };
+                var btnAll = Ui.Small("全选"); ((FlatButton)btnAll).SetFore(Ui.Text2);
+                var btnNone = Ui.Small("全不选"); ((FlatButton)btnNone).SetFore(Ui.Text2);
+                btnAll.Click += (s, e) => { for (int i = 0; i < clb.Items.Count; i++) clb.SetItemChecked(i, true); };
+                btnNone.Click += (s, e) => { for (int i = 0; i < clb.Items.Count; i++) clb.SetItemChecked(i, false); };
+                footerBar.AddLeft(btnAll);
+                footerBar.AddLeft(btnNone);
+
+                var btnOk = Ui.Primary("开始嵌入原表格", 136, 36); btnOk.DialogResult = DialogResult.OK;
+                var btnCancel = Ui.Secondary("取消", 76, 34); btnCancel.DialogResult = DialogResult.Cancel;
+                footerBar.AddRight(btnCancel);
+                footerBar.AddRight(btnOk);
+                d.AcceptButton = btnOk;
+                d.CancelButton = btnCancel;
+                d.Controls.Add(body);
+                d.Controls.Add(top);
+                d.Controls.Add(footerBar);
+
+                if (d.ShowDialog(owner) != DialogResult.OK) return null;
+                targetPath = chosenPath;
+                var selected = new List<int>();
+                for (int i = 0; i < clb.Items.Count; i++) if (clb.GetItemChecked(i)) selected.Add(i);
+                return selected;
+            }
+        }
+
+        LineupEmbedMode? ShowRepeatEmbedModeDialog(IWin32Window owner, LineupEmbedBatch prev) {
+            using (var d = new Form()) {
+                Ui.Shell(d, "原表已有上次嵌入的图页", 520, 232, 460, 220);
+                d.FormBorderStyle = FormBorderStyle.FixedDialog;
+                d.MaximizeBox = false;
+                d.MinimizeBox = false;
+
+                string pageList = (prev.EmbeddedPageNames != null && prev.EmbeddedPageNames.Count > 0)
+                    ? string.Join("、", prev.EmbeddedPageNames.ToArray())
+                    : "上次图页";
+                var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(20, 16, 20, 10), BackColor = Ui.Bg };
+                body.Controls.Add(new Label {
+                    Dock = DockStyle.Fill, Font = Ui.F9, ForeColor = Ui.Text, BackColor = Ui.Bg,
+                    Text = "检测到你之前已向「" + Path.GetFileName(prev.WorkbookPath) + "」嵌入过图页：\n"
+                        + "· 上次嵌入：「" + pageList + "」（" + prev.SheetName + " 第 " + prev.StartRow + "～" + prev.EndRow + " 行）\n\n"
+                        + "本次希望如何处理？"
+                });
+
+                LineupEmbedMode? chosen = null;
+                var footerBar = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(58), Padding = Ui.SPad(16, 0, 16, 0) };
+                var btnUpdate = Ui.Primary("原地更新上次嵌入的页", 168, 36);
+                btnUpdate.Click += (s, e) => { chosen = LineupEmbedMode.UpdateLastBatch; d.DialogResult = DialogResult.OK; d.Close(); };
+                var btnAppend = Ui.Secondary("继续往下新追加", 124, 34);
+                btnAppend.Click += (s, e) => { chosen = LineupEmbedMode.AppendToSheet; d.DialogResult = DialogResult.OK; d.Close(); };
+                var btnCancel = Ui.Secondary("取消", 72, 34);
+                btnCancel.Click += (s, e) => { d.DialogResult = DialogResult.Cancel; d.Close(); };
+                footerBar.AddRight(btnCancel);
+                footerBar.AddRight(btnAppend);
+                footerBar.AddRight(btnUpdate);
+                d.AcceptButton = btnUpdate;
+                d.CancelButton = btnCancel;
+                d.Controls.Add(body);
+                d.Controls.Add(footerBar);
+
+                return d.ShowDialog(owner) == DialogResult.OK ? chosen : null;
+            }
+        }
+
+        internal void EmbedIntoSourceWorkbook(IWin32Window owner) {
+            if (ioBusy) return;
+            owner = owner ?? this;
+            if (cadStudio != null) cadStudio.FlushPendingSave();
+            if (exportPanel != null) exportPanel.CommitMetadataIfChanged();
+            SaveDraft(false);
+
+            if (project.CadPages == null || project.CadPages.Count == 0) {
+                throw new InvalidOperationException("当前还没有已建好的 CAD 位置图页，请先在「② 标位置图」截取至少一页图。");
+            }
+
+            string targetPath = (project.SourceWorkbookPath ?? "").Trim();
+            List<int> selectedPages;
+            if (project.CadPages.Count > 1) {
+                selectedPages = ShowSelectEmbedPagesDialog(owner, ref targetPath);
+                if (selectedPages == null) return;
+                if (selectedPages.Count == 0) throw new InvalidOperationException("请至少勾选一页要嵌入的 CAD 位置图。");
+            } else {
+                selectedPages = new List<int> { 0 };
+            }
+
+            // 嵌入前先检查所选图页内部有没有跨页重复编号
+            if (!EnsureCrossPageDedupeBeforeOutput(owner, selectedPages)) return;
+
+            // 若未关联原表或原表路径已失效，现场挑选目标 Lineup 表格
+            if (string.IsNullOrWhiteSpace(targetPath) || !File.Exists(targetPath)) {
+                using (var ofd = new OpenFileDialog {
+                    Filter = "Excel Lineup 工作簿|*.xlsx;*.xlsm;*.xls",
+                    Title = "选择要嵌入的目标 Lineup Excel 表格（支持公司透明加密）",
+                    InitialDirectory = Path.GetDirectoryName(file)
+                }) {
+                    if (ofd.ShowDialog(owner) != DialogResult.OK) return;
+                    targetPath = Path.GetFullPath(ofd.FileName);
+                }
+            }
+
+            LineupEmbedMode mode = LineupEmbedMode.AppendToSheet;
+            LineupEmbedBatch prevBatch = null;
+            if (project.LastEmbedBatch != null
+                && !string.IsNullOrWhiteSpace(project.LastEmbedBatch.BatchTag)
+                && string.Equals(project.LastEmbedBatch.WorkbookPath ?? "", targetPath, StringComparison.OrdinalIgnoreCase)) {
+                var pickedMode = ShowRepeatEmbedModeDialog(owner, project.LastEmbedBatch);
+                if (!pickedMode.HasValue) return;
+                mode = pickedMode.Value;
+                if (mode == LineupEmbedMode.UpdateLastBatch) prevBatch = project.LastEmbedBatch.Copy();
+            }
+
+            ioBusy = true;
+            status.Text = "正在通过本机 Excel / WPS 嵌入「LineUP第三版_CAD」到原表格…";
+            status.Refresh();
+            var prevCursor = Cursor;
+            Cursor = Cursors.WaitCursor;
+            LineupEmbedResult sum;
+            try {
+                sum = LineupExcelComWriter.EmbedCadPages(new LineupEmbedRequest {
+                    WorkbookPath = targetPath,
+                    Project = Snapshot(false),
+                    PageIndices = selectedPages,
+                    Mode = mode,
+                    PreviousBatch = prevBatch
+                });
+            } finally {
+                Cursor = prevCursor;
+                ioBusy = false;
+            }
+
+            // 嵌入批次状态直接落盘（不压入 BOM 撤销栈，避免在清单里按撤销时把撤回嵌入入口清掉）
+            project.SourceWorkbookPath = targetPath;
+            project.LastEmbedBatch = sum.Batch;
+            EnsureFile();
+            project.Save(store);
+            if (exportPanel != null) exportPanel.RefreshFromProject();
+            RefreshHeaderAndGuide(null);
+            status.Text = "已嵌入 " + sum.PagesEmbedded + " 页位置图到 " + Path.GetFileName(targetPath);
+
+            string skipLine = sum.SkippedExistingNumbersCount > 0
+                ? "\n· 自动去重：原表旧图已标过 " + sum.SkippedExistingNumbersCount + " 个编号（如 "
+                    + string.Join("、", sum.SkippedExistingNumbersSample.Take(4).ToArray())
+                    + (sum.SkippedExistingNumbersCount > 4 ? " 等" : "") + "），已自动静默跳过"
+                    + (sum.PagesSkippedAllExisting > 0 ? "（其中 " + sum.PagesSkippedAllExisting + " 页因编号已全存在未重复插入）" : "")
+                : "";
+            string posLine = sum.ReplacedBlankTemplate
+                ? "\n· 写入位置：「" + sum.SheetName + "」空白模板，第 " + sum.Batch.StartRow + "～" + sum.Batch.EndRow + " 行"
+                : "\n· 写入位置：「" + sum.SheetName + "」下方追加，第 " + sum.Batch.StartRow + "～" + sum.Batch.EndRow + " 行";
+            string saveLine = sum.WasAlreadyOpen
+                ? "\n· 打开状态：已实时写入你正打开的 " + sum.EngineName + " 窗口（未强行保存）。\n  请切到表格查看，满意直接按 Ctrl+S；不满意点插件「撤回刚嵌入」可一键精确清除。"
+                : "\n· 保存状态：已通过 " + sum.EngineName + " 自动保存（原表其他页签、宏与透明加密属性原封不动）"
+                    + (string.IsNullOrEmpty(sum.BackupPath) ? "" : "\n· 自动备份：" + Path.GetFileName(sum.BackupPath));
+
+            string msg = "嵌入原表格成功！\n\n目标文件：" + sum.WorkbookPath
+                + posLine
+                + "\n· 嵌入内容：" + sum.PagesEmbedded + " 页位置图，" + sum.CalloutsWritten + " 处联动标注，" + sum.ArrowsWritten + " 条红色箭头"
+                + skipLine
+                + saveLine;
+
+            ShowToast("已嵌入 " + sum.PagesEmbedded + " 页到「" + Path.GetFileName(targetPath) + "」", Ui.Ok, "撤回刚嵌入", (s, e) => Try(() => RollbackLastEmbed(this)));
+            if (!sum.WasAlreadyOpen) {
+                if (MessageBox.Show(owner, msg + "\n\n是否立即打开该表格核对？", "嵌入原表格完成", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes) {
+                    try { Process.Start(new ProcessStartInfo(sum.WorkbookPath) { UseShellExecute = true }); } catch { }
+                }
+            } else {
+                MessageBox.Show(owner, msg, "已实时嵌入当前打开的表格", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+
+        internal void RollbackLastEmbed(IWin32Window owner) {
+            if (ioBusy) return;
+            owner = owner ?? this;
+            var batch = project != null ? project.LastEmbedBatch : null;
+            if (batch == null || string.IsNullOrWhiteSpace(batch.BatchTag) || string.IsNullOrWhiteSpace(batch.WorkbookPath)) {
+                throw new InvalidOperationException("当前没有可撤回的嵌入记录。");
+            }
+            string ask = "确定撤回上次嵌入到「" + Path.GetFileName(batch.WorkbookPath) + "」的图页吗？\n\n"
+                + "· 页签：" + batch.SheetName + "（第 " + batch.StartRow + "～" + batch.EndRow + " 行）\n"
+                + "· 仅精确清除插件本次追加的行、图片与红色箭头，不会影响你表里原有的其他内容与未保存修改。";
+            if (MessageBox.Show(owner, ask, "撤回刚嵌入的图页", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            ioBusy = true;
+            status.Text = "正在撤回刚嵌入到原表的图页…";
+            status.Refresh();
+            var prevCursor = Cursor;
+            Cursor = Cursors.WaitCursor;
+            LineupRollbackResult rb;
+            try {
+                rb = LineupExcelComWriter.RollbackBatch(batch);
+            } finally {
+                Cursor = prevCursor;
+                ioBusy = false;
+            }
+
+            project.LastEmbedBatch = null;
+            EnsureFile();
+            project.Save(store);
+            if (exportPanel != null) exportPanel.RefreshFromProject();
+            RefreshHeaderAndGuide(null);
+            status.Text = "已撤回上次嵌入的图页";
+
+            string tail = rb.WasAlreadyOpen ? "（已在你打开的表格窗口中清除，未强行保存）" : "（已自动保存原表）";
+            ShowToast("已撤回：清除 " + rb.DeletedRows + " 行与 " + rb.DeletedShapes + " 个图片/箭头" + tail, Ui.Ok);
         }
 
         static string SanitizeFileName(string name) {
@@ -1142,7 +1499,9 @@ namespace TianGongCadSuite {
         // 无多余中间弹窗的直接导出（从步骤③或底部快捷按钮直接弹出文件保存框）
         void QuickExportXlsxDirect(IWin32Window owner) {
             owner = owner ?? this;
+            if (cadStudio != null) cadStudio.FlushPendingSave();
             SaveDraft(false);
+            if (!EnsureCrossPageDedupeBeforeOutput(owner, null)) return;
             var opts = exportPanel != null
                 ? exportPanel.CurrentExportOptions()
                 : new LineupXlsxOptions { Export11Columns = project.Export11Columns, IncludeCadPages = true, MarkBomChanges = project.MarkBomChanges };
@@ -1183,7 +1542,7 @@ namespace TianGongCadSuite {
                 Dock = DockStyle.Top, Height = Ui.S(6), Visible = false, Margin = Ui.SPad(0, 2, 0, 4)
             };
             pickingLabel = new Label {
-                Dock = DockStyle.Fill, Padding = Ui.SPad(0, 6, 0, 4), AutoEllipsis = true,
+                Dock = DockStyle.Fill, Padding = Ui.SPad(0, 3, 0, 2), AutoEllipsis = false,
                 Font = Ui.F9, ForeColor = Ui.Text, BackColor = Ui.Bg
             };
 
@@ -1333,14 +1692,15 @@ namespace TianGongCadSuite {
                 string curDesc = cur == null ? "" : FormatPickBrief(cur);
                 string rebindNote = cur != null && !string.IsNullOrEmpty(cur.ReferenceKey) ? "（重绑）" : "";
                 if (total == 1) {
-                    pickingLabel.Text = "待绑定：" + curDesc + rebindNote + "\n请在天工 3D 视图中直接点选对应模型，选中后自动绑定并返回表格。";
+                    pickingLabel.Text = "待绑：" + curDesc + rebindNote + "\r\n请在三维视图直接点选对应模型，选中后自动绑定。";
                 } else if (nextRec != null) {
-                    pickingLabel.Text = "当前目标 [" + (idx + 1) + "/" + total + "]：" + curDesc + rebindNote
-                        + "\n下一顺接行：" + FormatPickBrief(nextRec) + "（点选即自动绑定并前进）";
+                    pickingLabel.Text = "[" + (idx + 1) + "/" + total + "] " + curDesc + rebindNote
+                        + "\r\n下条：" + FormatPickBrief(nextRec);
                 } else {
-                    pickingLabel.Text = "当前目标 [" + (idx + 1) + "/" + total + "]：" + curDesc + rebindNote
-                        + "\n最后一行，请在天工 3D 视图中点选模型，绑完自动返回表格。";
+                    pickingLabel.Text = "[" + (idx + 1) + "/" + total + "] " + curDesc + rebindNote
+                        + "\r\n最后一条，在三维视图点选模型后自动返回表格。";
                 }
+                tips.SetToolTip(pickingLabel, pickingLabel.Text);
                 return;
             }
             if (pickingProgress != null) pickingProgress.Visible = false;
@@ -1352,16 +1712,14 @@ namespace TianGongCadSuite {
                     : "● CAD 紧凑点选模式";
             }
             pickingLabel.Text = r == null
-                ? "在 CAD 中选中零件后点「另建记录」，或先返回表格选择待绑定行。"
-                : "当前行：" + r.Number + "（" + (string.IsNullOrEmpty(r.ReferenceKey) ? "待绑定" : "已绑定") + "）\n"
-                  + (string.IsNullOrEmpty(r.ReferenceKey) ? "在三维里点选对应零件，再点「绑定并下一条」。" : "可换绑并前进；新增记录请点「另建记录」。");
+                ? "在 CAD 中选中零件后点「另建记录」，或返回表格选择待绑定行。"
+                : "当前：" + FormatPickBrief(r) + "（" + (string.IsNullOrEmpty(r.ReferenceKey) ? "待绑" : "已绑") + "）\r\n"
+                  + (string.IsNullOrEmpty(r.ReferenceKey) ? "点选三维零件后点「绑定并下一条」" : "可换绑并前进，或点「另建记录」");
+            tips.SetToolTip(pickingLabel, pickingLabel.Text);
         }
 
-        static string FormatPickBrief(LineupRecord r) {
-            if (r == null) return "";
-            string num = string.IsNullOrWhiteSpace(r.Number) ? "(未编号)" : r.Number.Trim();
-            string desc = (r.Description ?? "").Trim();
-            return desc.Length > 0 ? (num + " · " + desc) : num;
+        string FormatPickBrief(LineupRecord r) {
+            return LineupWorkflowOps.FormatRecordLabel(project, r);
         }
 
         void SetupModelEditing() {

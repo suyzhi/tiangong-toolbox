@@ -43,8 +43,11 @@ namespace TianGongCadSuite {
         // 顶部页签条
         readonly Panel topBar = new Panel();
         readonly FlowLayoutPanel tabFlow = new FlowLayoutPanel();
+        readonly Button btnDedupePages;
         readonly Button btnNewPage;
         readonly Button btnManagePage;
+        readonly Action importExcel;
+        int lastHoverPointIdx = -1;
         readonly ContextMenuStrip newPageMenu = Ui.Menu();
         readonly ContextMenuStrip managePageMenu = Ui.Menu();
         readonly ContextMenuStrip pointMenu = Ui.Menu();
@@ -81,6 +84,8 @@ namespace TianGongCadSuite {
             public LineupLocationPoint Point;
             public string Number = "";
             public string Description = "";
+            public string SecondaryLine = "";
+            public string FullLabel = "";
         }
 
         public LineupCadStudioPanel(
@@ -90,7 +95,8 @@ namespace TianGongCadSuite {
             Action<LineupProject, string> commitProjectFn,
             Action<LineupRecord> locateRecordFn,
             Action<bool> suspendOwnerFn,
-            Action<string> reportStatusFn) {
+            Action<string> reportStatusFn,
+            Action importExcelFn = null) {
 
             app = host;
             assembly = doc;
@@ -99,11 +105,15 @@ namespace TianGongCadSuite {
             locateRecord = locateRecordFn;
             suspendOwner = suspendOwnerFn;
             reportStatus = reportStatusFn;
+            importExcel = importExcelFn;
 
             Dock = DockStyle.Fill;
             BackColor = Ui.Bg;
             Font = Ui.F9;
 
+            btnDedupePages = Ui.Small("跨页去重");
+            ((FlatButton)btnDedupePages).SetFore(Ui.Warn);
+            btnDedupePages.Visible = false;
             btnNewPage = Ui.Primary("+ 新建图页 ▾", 118, 30);
             btnManagePage = Ui.Ghost("管理本页 ▾");
             ((FlatButton)btnManagePage).SetFore(Ui.Text2);
@@ -221,10 +231,14 @@ namespace TianGongCadSuite {
                 Dock = DockStyle.Right, AutoSize = true, WrapContents = false,
                 BackColor = Ui.Bg, Padding = Ui.SPad(6, 1, 0, 0)
             };
+            btnDedupePages.Margin = Ui.SPad(0, 2, 6, 0);
+            btnDedupePages.Click += (s, e) => Try(OpenCrossPageDedupe);
+            tips.SetToolTip(btnDedupePages, "多张位置图包含重复编号：点击一键跨页去重，每个编号仅保留在最清晰的一页");
             btnManagePage.Margin = Ui.SPad(0, 1, 6, 0);
             Ui.BindDropDownMenu(btnManagePage, managePageMenu);
             btnNewPage.Margin = Ui.SPad(0, 0, 0, 0);
             Ui.BindDropDownMenu(btnNewPage, newPageMenu);
+            topRight.Controls.Add(btnDedupePages);
             topRight.Controls.Add(btnManagePage);
             topRight.Controls.Add(btnNewPage);
 
@@ -252,23 +266,28 @@ namespace TianGongCadSuite {
                 Dock = DockStyle.Top, Height = Ui.S(52), WrapContents = false,
                 BackColor = Ui.Rail, Padding = Ui.SPad(0, 10, 0, 0)
             };
-            var bCur = Ui.Primary("截取当前 CAD 画面", 162, 36);
-            var bIso = Ui.Secondary("正交等轴测截图", 136, 36);
-            var bImg = Ui.Secondary("导入本地图片…", 124, 36);
-            bCur.Margin = Ui.SPad(0, 0, 10, 0);
-            bIso.Margin = Ui.SPad(0, 0, 10, 0);
+            var bCur = Ui.Primary("截取当前 CAD 画面", 154, 36);
+            var bIso = Ui.Secondary("正交等轴测截图", 128, 36);
+            var bImg = Ui.Secondary("导入本地图片…", 118, 36);
+            var bImpXlsx = Ui.Secondary("导入加密 Lineup 表…", 148, 36);
+            bCur.Margin = Ui.SPad(0, 0, 8, 0);
+            bIso.Margin = Ui.SPad(0, 0, 8, 0);
+            bImg.Margin = Ui.SPad(0, 0, importExcel != null ? 8 : 0, 0);
+            bImpXlsx.Margin = new Padding(0);
+            bImpXlsx.Visible = importExcel != null;
             bCur.Click += (s, e) => Try(() => CreateNewPage(false));
             bIso.Click += (s, e) => Try(() => CreateNewPage(true));
             bImg.Click += (s, e) => Try(ImportImagePage);
-            eBtnRow.Controls.AddRange(new Control[] { bCur, bIso, bImg });
+            bImpXlsx.Click += (s, e) => Try(() => { if (importExcel != null) { importExcel(); SyncFromProject(true); } });
+            eBtnRow.Controls.AddRange(new Control[] { bCur, bIso, bImg, bImpXlsx });
             Action centerEmptyButtons = () => {
-                int sum = bCur.Width + bIso.Width + bImg.Width + Ui.S(20);
+                int sum = bCur.Width + bIso.Width + bImg.Width + Ui.S(16) + (bImpXlsx.Visible ? (bImpXlsx.Width + Ui.S(8)) : 0);
                 int left = Math.Max(0, (eBtnRow.ClientSize.Width - sum) / 2);
                 eBtnRow.Padding = new Padding(left, Ui.S(8), 0, 0);
             };
             eBtnRow.Resize += (s, e) => centerEmptyButtons();
             var eFoot = new Label {
-                Text = "如果暂时不需要位置图，可以直接点击右下角「下一步：检查与导出」。",
+                Text = "若是本地表格做的 Lineup，可先点「导入加密 Lineup 表…」，标完箭头后直接点右下角「嵌入原表格」。",
                 Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Rail,
                 AutoSize = false, TextAlign = ContentAlignment.MiddleCenter,
                 Dock = DockStyle.Bottom, Height = Ui.S(26)
@@ -279,7 +298,8 @@ namespace TianGongCadSuite {
             emptyCard.Controls.Add(eTitle);
             emptyHost.Controls.Add(emptyCard);
             emptyHost.Resize += (s, e) => {
-                int w = Math.Min(Ui.S(560), Math.Max(Ui.S(360), emptyHost.ClientSize.Width - Ui.S(32)));
+                int wantCardW = bImpXlsx.Visible ? 640 : 560;
+                int w = Math.Min(Ui.S(wantCardW), Math.Max(Ui.S(360), emptyHost.ClientSize.Width - Ui.S(32)));
                 int h = Ui.S(244);
                 emptyCard.SetBounds((emptyHost.ClientSize.Width - w) / 2, Math.Max(Ui.S(24), (emptyHost.ClientSize.Height - h) / 2 - Ui.S(16)), w, h);
                 centerEmptyButtons();
@@ -363,6 +383,17 @@ namespace TianGongCadSuite {
                 if (idx >= 0 && idx < pointList.Items.Count) {
                     pointList.SelectedIndex = idx;
                     pointMenu.Show(pointList, e.Location);
+                }
+            };
+            pointList.MouseMove += (s, e) => {
+                int idx = pointList.IndexFromPoint(e.Location);
+                if (idx == lastHoverPointIdx) return;
+                lastHoverPointIdx = idx;
+                if (idx >= 0 && idx < pointList.Items.Count) {
+                    var en = pointList.Items[idx] as PointListEntry;
+                    tips.SetToolTip(pointList, en != null ? en.FullLabel : "");
+                } else {
+                    tips.SetToolTip(pointList, "");
                 }
             };
 
@@ -451,9 +482,11 @@ namespace TianGongCadSuite {
             string sideText = pt.Side == "left" ? "左" : pt.Side == "right" ? "右" : "";
             string numText = !string.IsNullOrWhiteSpace(entry.Number) ? entry.Number : (pt.Number ?? "");
             string title = numText + (string.IsNullOrWhiteSpace(pt.Tag) ? "" : " [" + pt.Tag.Trim() + "]");
-            string sub = string.IsNullOrWhiteSpace(entry.Description)
-                ? (pt.State == "ok" ? "已定位" : "点左图设置箭头")
-                : entry.Description;
+            string sub = !string.IsNullOrWhiteSpace(entry.SecondaryLine)
+                ? entry.SecondaryLine
+                : (string.IsNullOrWhiteSpace(entry.Description)
+                    ? (pt.State == "ok" ? "已定位" : "点左图设置箭头")
+                    : entry.Description);
 
             TextRenderer.DrawText(g, title, selected ? Ui.F9B : Ui.F9,
                 new Rectangle(tx, card.Y + Ui.S(3), Math.Max(10, card.Right - tx - rightPad), Ui.S(18)),
@@ -493,6 +526,149 @@ namespace TianGongCadSuite {
             }
             LoadActivePageImage();
             RefreshPoints(null);
+            UpdateDedupeButton();
+        }
+
+        void UpdateDedupeButton() {
+            if (btnDedupePages == null || project == null) return;
+            var dups = LineupWorkflowOps.FindCrossPageDuplicates(project);
+            bool hasDups = dups.Count > 0;
+            btnDedupePages.Visible = hasDups;
+            if (hasDups) {
+                string txt = "跨页去重 (" + dups.Count + ")";
+                if (btnDedupePages.Text != txt) {
+                    btnDedupePages.Text = txt;
+                    Ui.FitButton(btnDedupePages);
+                }
+            }
+        }
+
+        void OpenCrossPageDedupe() {
+            if (project == null) return;
+            FlushPendingSave();
+            var keepMap = ShowCrossPageDedupeDialog(FindForm(), project, null, false);
+            if (keepMap == null || keepMap.Count == 0) return;
+            int removed = LineupWorkflowOps.ApplyDeduplication(project, keepMap, null);
+            if (removed > 0) {
+                Persist("跨页去重完成：已移除 " + removed + " 处重复标注");
+                RefreshView();
+            } else {
+                UpdateDedupeButton();
+            }
+        }
+
+        // 供「标位置图」工具栏与「嵌入原表格 / 导出 Excel」前统一复用的跨页编号去重对话框：
+        // 返回 null 表示取消；返回空字典表示“暂不去重直接继续”；返回非空映射表示按选定保留页执行去重。
+        internal static Dictionary<string, int> ShowCrossPageDedupeDialog(
+            IWin32Window owner,
+            LineupProject proj,
+            List<int> scopePageIndices,
+            bool allowSkipContinue) {
+
+            var groups = LineupWorkflowOps.FindCrossPageDuplicates(proj, scopePageIndices);
+            if (groups.Count == 0) return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            using (var d = new Form()) {
+                Ui.Shell(d, "跨页重复编号去重（共 " + groups.Count + " 个编号）", 760, 480, 620, 380);
+                d.FormBorderStyle = FormBorderStyle.Sizable;
+
+                var top = new Panel { Dock = DockStyle.Top, Height = Ui.S(52), Padding = Ui.SPad(16, 10, 16, 6), BackColor = Ui.Rail };
+                top.Controls.Add(new Label {
+                    Dock = DockStyle.Fill, Font = Ui.F8, ForeColor = Ui.Text2, BackColor = Ui.Rail,
+                    Text = "以下编号出现在多张位置图中。系统已自动优先淘汰未定位项并默认保留后建的局部图；\n你也可以在右侧下拉框里逐条改选要保留的图页，点击「应用去重」后其余图页中的重复编号将被移除。"
+                });
+                top.Paint += (s, e) => { using (var pen = new Pen(Ui.Line)) e.Graphics.DrawLine(pen, 0, top.Height - 1, top.Width, top.Height - 1); };
+
+                var body = new Panel { Dock = DockStyle.Fill, Padding = Ui.SPad(16, 10, 16, 8), BackColor = Ui.Bg };
+                var dgv = new DataGridView {
+                    Dock = DockStyle.Fill,
+                    AllowUserToAddRows = false,
+                    AllowUserToDeleteRows = false,
+                    RowHeadersVisible = false,
+                    BackgroundColor = Color.White,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                    MultiSelect = false,
+                    EnableHeadersVisualStyles = false,
+                    EditMode = DataGridViewEditMode.EditOnEnter
+                };
+                dgv.ColumnHeadersDefaultCellStyle.BackColor = Ui.Rail;
+                dgv.ColumnHeadersDefaultCellStyle.ForeColor = Ui.Muted;
+                dgv.ColumnHeadersDefaultCellStyle.Font = Ui.F8;
+                dgv.DefaultCellStyle.Font = Ui.F9;
+                dgv.RowTemplate.Height = Ui.S(32);
+
+                dgv.Columns.Add(new DataGridViewTextBoxColumn {
+                    Name = "编号与器件", HeaderText = "重复编号（含名称 / 型号 / 所属气缸）",
+                    ReadOnly = true, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, SortMode = DataGridViewColumnSortMode.NotSortable
+                });
+                dgv.Columns.Add(new DataGridViewTextBoxColumn {
+                    Name = "出现页", HeaderText = "出现于",
+                    ReadOnly = true, Width = Ui.S(165), SortMode = DataGridViewColumnSortMode.NotSortable
+                });
+                var keepCol = new DataGridViewComboBoxColumn {
+                    Name = "保留页", HeaderText = "保留在哪一页（点此可改选）",
+                    Width = Ui.S(220), FlatStyle = FlatStyle.Flat, SortMode = DataGridViewColumnSortMode.NotSortable
+                };
+                dgv.Columns.Add(keepCol);
+
+                var rowChoices = new List<List<KeyValuePair<int, string>>>(groups.Count);
+                for (int i = 0; i < groups.Count; i++) {
+                    var grp = groups[i];
+                    var choices = new List<KeyValuePair<int, string>>();
+                    foreach (var occ in grp.Occurrences) {
+                        string lbl = "第" + (occ.PageIndex + 1) + "页 · " + occ.PageName + (occ.IsLocated ? "（已定位）" : "（未定位）");
+                        choices.Add(new KeyValuePair<int, string>(occ.PageIndex, lbl));
+                    }
+                    rowChoices.Add(choices);
+
+                    string appear = string.Join("、", grp.Occurrences.Select(o => o.PageName).ToArray());
+                    int rIdx = dgv.Rows.Add(grp.DisplayLabel, appear, null);
+                    var cbCell = (DataGridViewComboBoxCell)dgv.Rows[rIdx].Cells[2];
+                    foreach (var ch in choices) cbCell.Items.Add(ch.Value);
+                    var defChoice = choices.FirstOrDefault(c => c.Key == grp.RecommendedKeepPageIndex);
+                    cbCell.Value = !string.IsNullOrEmpty(defChoice.Value) ? defChoice.Value : choices[choices.Count - 1].Value;
+                }
+                dgv.CurrentCellDirtyStateChanged += (s, e) => {
+                    if (dgv.IsCurrentCellDirty) dgv.CommitEdit(DataGridViewDataErrorContexts.Commit);
+                };
+                dgv.DataError += (s, e) => { e.ThrowException = false; };
+                body.Controls.Add(dgv);
+
+                bool applyDedupe = false;
+                bool skipContinue = false;
+                var footer = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(58), Padding = Ui.SPad(16, 0, 16, 0) };
+                var btnApply = Ui.Primary("应用去重（保留唯一）", 156, 36);
+                btnApply.Click += (s, e) => { dgv.EndEdit(); applyDedupe = true; d.DialogResult = DialogResult.OK; d.Close(); };
+                var btnCancel = Ui.Secondary("取消", 76, 34);
+                btnCancel.Click += (s, e) => { d.DialogResult = DialogResult.Cancel; d.Close(); };
+                footer.AddRight(btnCancel);
+                if (allowSkipContinue) {
+                    var btnSkip = Ui.Secondary("暂不去重直接继续", 136, 34);
+                    btnSkip.Click += (s, e) => { skipContinue = true; d.DialogResult = DialogResult.OK; d.Close(); };
+                    footer.AddRight(btnSkip);
+                }
+                footer.AddRight(btnApply);
+                footer.Status.Text = "共 " + groups.Count + " 个编号在多页重复";
+                d.AcceptButton = btnApply;
+                d.CancelButton = btnCancel;
+
+                d.Controls.Add(body);
+                d.Controls.Add(top);
+                d.Controls.Add(footer);
+
+                if (d.ShowDialog(owner) != DialogResult.OK) return null;
+                if (skipContinue || !applyDedupe) return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+                dgv.EndEdit();
+                var res = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < groups.Count; i++) {
+                    string sel = Convert.ToString(dgv.Rows[i].Cells[2].Value ?? "");
+                    var hit = rowChoices[i].FirstOrDefault(c => string.Equals(c.Value, sel, StringComparison.Ordinal));
+                    res[groups[i].Number] = !string.IsNullOrEmpty(hit.Value) ? hit.Key : groups[i].RecommendedKeepPageIndex;
+                }
+                return res;
+            }
         }
 
         void RebuildPageTabs() {
@@ -584,7 +760,9 @@ namespace TianGongCadSuite {
                     string num = hasRec && !string.IsNullOrWhiteSpace(rec.Number) ? rec.Number.Trim() : (pt.Number ?? "").Trim();
                     if (num.Length > 0) pt.Number = num;
                     string desc = hasRec ? (rec.Description ?? "") : (pt.Description ?? "");
-                    pointList.Items.Add(new PointListEntry { Point = pt, Number = num, Description = desc });
+                    string sec = LineupWorkflowOps.FormatPointSecondary(project, rec, pt);
+                    string full = LineupWorkflowOps.FormatPointFullLabel(project, rec, pt);
+                    pointList.Items.Add(new PointListEntry { Point = pt, Number = num, Description = desc, SecondaryLine = sec, FullLabel = full });
                 }
             }
             pointList.EndUpdate();
@@ -610,6 +788,7 @@ namespace TianGongCadSuite {
             SyncSideControl();
             RebuildPlan();
             UpdateCanvasHint();
+            UpdateDedupeButton();
             canvas.Invalidate();
             NotifySummary("就绪");
         }
@@ -672,7 +851,9 @@ namespace TianGongCadSuite {
         void UpdateCanvasHint() {
             var entry = pointList.SelectedItem as PointListEntry;
             var pt = entry == null ? null : entry.Point;
-            string num = entry != null && !string.IsNullOrWhiteSpace(entry.Number) ? entry.Number : (pt == null ? "" : (pt.Number ?? ""));
+            string num = entry != null && !string.IsNullOrWhiteSpace(entry.FullLabel)
+                ? entry.FullLabel
+                : (entry != null && !string.IsNullOrWhiteSpace(entry.Number) ? entry.Number : (pt == null ? "" : (pt.Number ?? "")));
             canvasHint.AutoEllipsis = true;
             int w = canvasHint.Parent != null && canvasHint.Parent.ClientSize.Width > 0 ? canvasHint.Parent.ClientSize.Width : canvasHint.Width;
             bool compact = w > 0 && w < Ui.S(760);
@@ -1313,12 +1494,15 @@ namespace TianGongCadSuite {
                     if (mode == 0 && coveredOther.Contains(r.Id)) continue;
                     if (mode == 1 && cat != "气缸" && cat != "普通传感器" && cat != "其他电气件") continue;
                     if (q.Length > 0) {
-                        string hay = (r.Number ?? "") + " " + (r.Description ?? "") + " " + (r.Notes ?? "") + " " + (r.Model ?? "");
+                        var parentCyl = LineupWorkflowOps.ResolveParentCylinder(project, r);
+                        string hay = (r.Number ?? "") + " " + (r.Description ?? "") + " " + (r.Notes ?? "") + " " + (r.Model ?? "")
+                            + (parentCyl == null ? "" : (" " + (parentCyl.Number ?? "") + " " + (parentCyl.Description ?? "") + " " + (parentCyl.Model ?? "")));
                         if (hay.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0) continue;
                     }
                     rows.Add(r);
                     string badge = (coveredOther.Contains(r.Id) ? "[已上图] " : "") + (string.IsNullOrEmpty(r.ReferenceKey) ? "" : "[3D] ");
-                    clb.Items.Add(badge + r.Number + "  ·  " + r.Description + (string.IsNullOrWhiteSpace(r.Notes) ? "" : " (" + r.Notes + ")"), checkedIds.Contains(r.Id));
+                    string label = LineupWorkflowOps.FormatRecordLabel(project, r);
+                    clb.Items.Add(badge + label + (string.IsNullOrWhiteSpace(r.Notes) ? "" : " (" + r.Notes + ")"), checkedIds.Contains(r.Id));
                 }
                 updating = false;
             };

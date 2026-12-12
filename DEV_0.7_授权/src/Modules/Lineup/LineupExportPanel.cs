@@ -18,6 +18,9 @@ namespace TianGongCadSuite {
         readonly Action copyTsv11;
         readonly Action copyTsv10;
         readonly Action exportCsv;
+        readonly Action<IWin32Window> embedIntoSource;
+        readonly Action<IWin32Window> rollbackEmbed;
+        readonly Action<IWin32Window> changeSourceWorkbook;
 
         // 卡片 1：签字页规范自检
         readonly Card auditCard;
@@ -38,6 +41,11 @@ namespace TianGongCadSuite {
 
         // 卡片 3：抬头信息与导出选项
         readonly Card exportCard;
+        readonly RoundBox sourceBar = new RoundBox();
+        readonly Label sourceLabel = new Label();
+        readonly Button btnChangeSource;
+        readonly Button btnEmbedSource;
+        readonly Button btnRollbackSource;
         readonly TextBox tbProject = new TextBox { BorderStyle = BorderStyle.FixedSingle };
         readonly TextBox tbStation = new TextBox { BorderStyle = BorderStyle.FixedSingle };
         readonly TextBox tbLine = new TextBox { BorderStyle = BorderStyle.FixedSingle };
@@ -71,7 +79,10 @@ namespace TianGongCadSuite {
             Action autoFixAllFn,
             Action copyTsv11Fn,
             Action copyTsv10Fn,
-            Action exportCsvFn) {
+            Action exportCsvFn,
+            Action<IWin32Window> embedIntoSourceFn = null,
+            Action<IWin32Window> rollbackEmbedFn = null,
+            Action<IWin32Window> changeSourceWorkbookFn = null) {
 
             getProject = getProjectFn;
             commitMeta = commitMetaFn;
@@ -80,6 +91,9 @@ namespace TianGongCadSuite {
             copyTsv11 = copyTsv11Fn;
             copyTsv10 = copyTsv10Fn;
             exportCsv = exportCsvFn;
+            embedIntoSource = embedIntoSourceFn;
+            rollbackEmbed = rollbackEmbedFn;
+            changeSourceWorkbook = changeSourceWorkbookFn;
 
             Dock = DockStyle.Fill;
             BackColor = Ui.Bg;
@@ -182,8 +196,48 @@ namespace TianGongCadSuite {
             versionCard.Controls.Add(verBody);
 
             // ---- 卡片 3：抬头信息与导出选项 ----
-            exportCard = Ui.Card("导出标准 5 页签 Excel (.xlsx)", 214, "抬头信息自动保存到本项目");
+            exportCard = Ui.Card("导出与嵌入原表格 (.xlsx / .xlsm)", embedIntoSource != null ? 256 : 214, "抬头信息自动保存到本项目");
             var exBody = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
+
+            sourceBar.Dock = DockStyle.Top;
+            sourceBar.Height = Ui.S(36);
+            sourceBar.Fill = Ui.Rail;
+            sourceBar.Radius = Ui.S(7);
+            sourceBar.Padding = Ui.SPad(10, 0, 8, 0);
+            sourceBar.Visible = embedIntoSource != null;
+            var sourceSpacer = new Panel { Dock = DockStyle.Top, Height = Ui.S(6), BackColor = Color.White, Visible = embedIntoSource != null };
+
+            sourceLabel.Dock = DockStyle.Fill;
+            sourceLabel.Font = Ui.F8;
+            sourceLabel.ForeColor = Ui.Text2;
+            sourceLabel.BackColor = Color.Transparent;
+            sourceLabel.TextAlign = ContentAlignment.MiddleLeft;
+            sourceLabel.AutoEllipsis = true;
+
+            var sourceBtns = new FlowLayoutPanel {
+                Dock = DockStyle.Right, AutoSize = true, WrapContents = false, BackColor = Ui.Rail, Padding = Ui.SPad(4, 4, 0, 0)
+            };
+            btnChangeSource = Ui.Small("选择原表…");
+            ((FlatButton)btnChangeSource).SetFore(Ui.Text2);
+            btnChangeSource.Margin = Ui.SPad(0, 1, 6, 0);
+            btnChangeSource.Click += (s, e) => TryUi(() => { if (changeSourceWorkbook != null) { changeSourceWorkbook(FindForm()); RefreshFromProject(); } }, "选择原表");
+
+            btnRollbackSource = Ui.Small("撤回刚嵌入");
+            ((FlatButton)btnRollbackSource).SetFore(Ui.Bad);
+            btnRollbackSource.Margin = Ui.SPad(0, 1, 6, 0);
+            btnRollbackSource.Visible = false;
+            btnRollbackSource.Click += (s, e) => TryUi(() => { if (rollbackEmbed != null) { rollbackEmbed(FindForm()); RefreshFromProject(); } }, "撤回嵌入");
+
+            btnEmbedSource = Ui.Primary("嵌入原表格", 96, 26);
+            btnEmbedSource.Font = Ui.F8;
+            btnEmbedSource.Margin = new Padding(0);
+            btnEmbedSource.Click += (s, e) => TryUi(() => { if (embedIntoSource != null) { embedIntoSource(FindForm()); RefreshFromProject(); } }, "嵌入原表格");
+
+            sourceBtns.Controls.Add(btnChangeSource);
+            sourceBtns.Controls.Add(btnRollbackSource);
+            sourceBtns.Controls.Add(btnEmbedSource);
+            sourceBar.Controls.Add(sourceLabel);
+            sourceBar.Controls.Add(sourceBtns);
 
             var metaGrid = new TableLayoutPanel {
                 Dock = DockStyle.Top, Height = Ui.S(66), ColumnCount = 6, RowCount = 2,
@@ -253,6 +307,8 @@ namespace TianGongCadSuite {
             exBody.Controls.Add(altRow);
             exBody.Controls.Add(optGrid);
             exBody.Controls.Add(metaGrid);
+            exBody.Controls.Add(sourceSpacer);
+            exBody.Controls.Add(sourceBar);
             exportCard.Controls.Add(exBody);
 
             stack.Add(auditCard, true);
@@ -329,6 +385,37 @@ namespace TianGongCadSuite {
             chkCad.Text = pages > 0
                 ? "包含 CAD 位置图工作表（已建 " + pages + " 页）"
                 : "包含 CAD 位置图空白模板页（当前尚未新建图页）";
+
+            if (embedIntoSource != null) {
+                string src = (p.SourceWorkbookPath ?? "").Trim();
+                bool hasSrc = src.Length > 0;
+                bool srcExists = hasSrc && File.Exists(src);
+                if (srcExists) {
+                    sourceLabel.Text = "已关联原表：" + Path.GetFileName(src) + "（仅嵌入「LineUP第三版_CAD」，其余页签与宏不动）";
+                    sourceLabel.ForeColor = Ui.Text2;
+                    btnChangeSource.Text = "更换原表…";
+                    tips.SetToolTip(sourceLabel, src);
+                } else if (hasSrc) {
+                    sourceLabel.Text = "原表路径已失效：" + Path.GetFileName(src) + "（请点右侧重新选择）";
+                    sourceLabel.ForeColor = Ui.Warn;
+                    btnChangeSource.Text = "重选原表…";
+                    tips.SetToolTip(sourceLabel, src);
+                } else {
+                    sourceLabel.Text = "尚未关联本地加密 Lineup 原表（点「嵌入原表格」时可现场挑选目标表格）";
+                    sourceLabel.ForeColor = Ui.Muted;
+                    btnChangeSource.Text = "关联原表…";
+                    tips.SetToolTip(sourceLabel, "");
+                }
+                Ui.FitButton(btnChangeSource);
+                bool canRollback = p.LastEmbedBatch != null && !string.IsNullOrWhiteSpace(p.LastEmbedBatch.BatchTag)
+                    && !string.IsNullOrWhiteSpace(p.LastEmbedBatch.WorkbookPath) && File.Exists(p.LastEmbedBatch.WorkbookPath);
+                btnRollbackSource.Visible = canRollback;
+                if (canRollback) {
+                    tips.SetToolTip(btnRollbackSource, "精确清除上次嵌入「" + Path.GetFileName(p.LastEmbedBatch.WorkbookPath) + "」第 " + p.LastEmbedBatch.StartRow + "～" + p.LastEmbedBatch.EndRow + " 行的图页与箭头");
+                }
+                btnEmbedSource.Enabled = pages > 0;
+            }
+
             loading = false;
             synced = true;
 

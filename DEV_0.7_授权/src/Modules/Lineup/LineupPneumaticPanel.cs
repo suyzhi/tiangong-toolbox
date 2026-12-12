@@ -390,6 +390,7 @@ namespace TianGongCadSuite {
         static float ColumnFlexWeight(string colName) {
             if (colName == "描述" || colName == "气缸描述" || colName == "功能参数") return 3.0f;
             if (colName == "型号" || colName == "气缸型号" || colName == "阀片型号") return 2.4f;
+            if (colName == "所属气缸") return 2.2f;
             if (colName == "阀片类型" || colName == "所属阀岛" || colName == "备注") return 1.8f;
             if (colName == "接口类型" || colName == "3D绑定") return 1.4f;
             return 0f;
@@ -644,7 +645,7 @@ namespace TianGongCadSuite {
             var noBtnRow = new FlowLayoutPanel { Dock = DockStyle.Top, Height = Ui.S(46), WrapContents = false, BackColor = Color.White };
             var btnFirstIsland = Ui.Primary("+ 新建第 1 个阀岛 (Y1)", 178, 36);
             var btnScanFromEmpty = Ui.Secondary("自动扫描装配", 118, 36);
-            var btnImportFromEmpty = Ui.Secondary("导入已有 Excel…", 128, 36);
+            var btnImportFromEmpty = Ui.Secondary("导入加密 Excel…", 132, 36);
             btnFirstIsland.Margin = Ui.SPad(0, 4, 8, 0);
             btnScanFromEmpty.Margin = Ui.SPad(0, 4, 8, 0);
             btnImportFromEmpty.Margin = Ui.SPad(0, 4, 0, 0);
@@ -1226,14 +1227,14 @@ namespace TianGongCadSuite {
         }
 
         void BuildSensorColumns(Func<string, int, int> w) {
-            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "编号", HeaderText = "传感器编号", Width = w("编号", 148), SortMode = DataGridViewColumnSortMode.NotSortable });
-            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "位置", HeaderText = "位置", Width = w("位置", 60), ReadOnly = true, SortMode = DataGridViewColumnSortMode.NotSortable });
-            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "描述", HeaderText = "描述", Width = w("描述", 175), SortMode = DataGridViewColumnSortMode.NotSortable });
-            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "型号", HeaderText = "磁开型号", Width = w("型号", 170), SortMode = DataGridViewColumnSortMode.NotSortable });
-            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "品牌", HeaderText = "品牌", Width = w("品牌", 82), SortMode = DataGridViewColumnSortMode.NotSortable });
-            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "接口类型", HeaderText = "传感器接口类型", Width = w("接口类型", 136), SortMode = DataGridViewColumnSortMode.NotSortable });
-            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "所属气缸", HeaderText = "所属气缸", Width = w("所属气缸", 126), ReadOnly = true, SortMode = DataGridViewColumnSortMode.NotSortable });
-            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "备注", HeaderText = "备注", Width = w("备注", 120), SortMode = DataGridViewColumnSortMode.NotSortable });
+            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "编号", HeaderText = "传感器编号", Width = w("编号", 142), SortMode = DataGridViewColumnSortMode.NotSortable });
+            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "位置", HeaderText = "位置", Width = w("位置", 52), ReadOnly = true, SortMode = DataGridViewColumnSortMode.NotSortable });
+            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "所属气缸", HeaderText = "所属气缸（编号 · 名称 · 型号）", Width = w("所属气缸", 250), ReadOnly = true, SortMode = DataGridViewColumnSortMode.NotSortable });
+            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "描述", HeaderText = "描述", Width = w("描述", 150), SortMode = DataGridViewColumnSortMode.NotSortable });
+            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "型号", HeaderText = "磁开型号", Width = w("型号", 145), SortMode = DataGridViewColumnSortMode.NotSortable });
+            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "品牌", HeaderText = "品牌", Width = w("品牌", 72), SortMode = DataGridViewColumnSortMode.NotSortable });
+            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "接口类型", HeaderText = "传感器接口类型", Width = w("接口类型", 120), SortMode = DataGridViewColumnSortMode.NotSortable });
+            pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "备注", HeaderText = "备注", Width = w("备注", 110), SortMode = DataGridViewColumnSortMode.NotSortable });
             pGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "3D绑定", HeaderText = "3D 绑定", Width = w("3D绑定", 110), ReadOnly = true, SortMode = DataGridViewColumnSortMode.NotSortable });
             pGrid.Columns[0].Frozen = true;
         }
@@ -1351,10 +1352,11 @@ namespace TianGongCadSuite {
         void PopulateSensorRows(int rowH) {
             var batch = new List<DataGridViewRow>(currentChannels.Count * 2);
             foreach (var ch in currentChannels) {
+                string cylDisplay = LineupWorkflowOps.FormatCylinderWithMeta(ch.Cylinder);
                 foreach (var s in ch.Sensors) {
-                    if (!MatchSearch(s.Number, s.Position, s.Description, s.Model, s.Brand, s.Connector, s.Notes, ch.Cylinder == null ? "" : ch.Cylinder.Number)) continue;
+                    if (!MatchSearch(s.Number, s.Position, s.Description, s.Model, s.Brand, s.Connector, s.Notes, cylDisplay)) continue;
                     var row = new DataGridViewRow();
-                    row.CreateCells(pGrid, s.Number, s.Position, s.Description, s.Model, s.Brand, s.Connector, ch.Cylinder == null ? "" : ch.Cylinder.Number, s.Notes, Format3D(s));
+                    row.CreateCells(pGrid, s.Number, s.Position, cylDisplay, s.Description, s.Model, s.Brand, s.Connector, s.Notes, Format3D(s));
                     row.Height = rowH;
                     batch.Add(row);
                     rowMetas.Add(new GridRowMeta {
@@ -1382,7 +1384,7 @@ namespace TianGongCadSuite {
             }
             if (hit >= 0) {
                 var m = rowMetas[hit];
-                int targetCol = activeSubTab == 0 ? (string.IsNullOrEmpty(m.CylinderId) ? 1 : 4) : 1;
+                int targetCol = activeSubTab == 0 ? (string.IsNullOrEmpty(m.CylinderId) ? 1 : 4) : (activeSubTab == 3 ? 3 : 1);
                 if (targetCol < pGrid.Columns.Count) {
                     pGrid.ClearSelection();
                     pGrid.CurrentCell = pGrid.Rows[hit].Cells[targetCol];

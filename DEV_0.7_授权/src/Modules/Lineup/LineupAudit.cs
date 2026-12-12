@@ -253,7 +253,11 @@ namespace TianGongCadSuite {
                 }
                 var coveredNumbers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var coveredIds = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var pg in pages) {
+                var pagesByNum = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var recIdByNum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (int pi = 0; pi < pages.Count; pi++) {
+                    var pg = pages[pi];
+                    string pgName = string.IsNullOrWhiteSpace(pg.Name) ? ("图页" + (pi + 1)) : pg.Name.Trim();
                     var onPage = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var pt in pg.Points ?? new List<LineupLocationPoint>()) {
                         LineupRecord linked = null;
@@ -266,21 +270,35 @@ namespace TianGongCadSuite {
                             : (pt.Number ?? "").Trim();
                         if (pn.Length == 0) continue;
                         coveredNumbers.Add(pn);
+                        if (!recIdByNum.ContainsKey(pn) && !string.IsNullOrEmpty(pt.Id)) recIdByNum[pn] = pt.Id;
                         if (!onPage.Add(pn)) {
                             res.Issues.Add(new LineupAuditIssue {
                                 Severity = LineupAuditSeverity.Warning, RuleCode = "CAD_DUP",
                                 RecordId = pt.Id, Number = pn, Category = "CAD位置图",
-                                Message = "位置图「" + pg.Name + "」中编号重复标注：" + pn
+                                Message = "位置图「" + pgName + "」中编号重复标注：" + pn
                             });
+                        } else {
+                            List<string> plist;
+                            if (!pagesByNum.TryGetValue(pn, out plist)) { plist = new List<string>(); pagesByNum[pn] = plist; }
+                            plist.Add(pgName);
                         }
                         if (pt.State != "ok") {
                             res.Issues.Add(new LineupAuditIssue {
                                 Severity = LineupAuditSeverity.Warning, RuleCode = "CAD_UNRESOLVED",
                                 RecordId = pt.Id, Number = pn, Category = "CAD位置图",
-                                Message = "位置图「" + pg.Name + "」中 " + pn + " 尚未定位箭头坐标（" + (pt.Reason ?? "待手动点选") + "）"
+                                Message = "位置图「" + pgName + "」中 " + pn + " 尚未定位箭头坐标（" + (pt.Reason ?? "待手动点选") + "）"
                             });
                         }
                     }
+                }
+                foreach (var kv in pagesByNum.Where(x => x.Value.Count > 1)) {
+                    string rid;
+                    recIdByNum.TryGetValue(kv.Key, out rid);
+                    res.Issues.Add(new LineupAuditIssue {
+                        Severity = LineupAuditSeverity.Warning, RuleCode = "CAD_DUP",
+                        RecordId = rid ?? "", Number = kv.Key, Category = "CAD位置图",
+                        Message = "编号 " + kv.Key + " 在 " + kv.Value.Count + " 张位置图中重复出现（" + string.Join("、", kv.Value.ToArray()) + "），建议使用「跨页去重」保留唯一一页"
+                    });
                 }
                 foreach (var r in records) {
                     if (IsReserved(r)) continue;

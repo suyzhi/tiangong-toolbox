@@ -186,7 +186,7 @@ namespace TianGongCadSuite {
             entryParent.Items.Clear();
             entryParent.Items.Add(new ParentChoice { Id = "", Text = kind.Length == 0 ? "自动处理" : "选择" + kind });
             foreach (var r in project.Records.Where(x => kind.Length > 0 && LineupTableData.Category(x.Category) == kind))
-                entryParent.Items.Add(new ParentChoice { Id = r.Id, Text = r.Number + " · " + r.Description });
+                entryParent.Items.Add(new ParentChoice { Id = r.Id, Text = LineupWorkflowOps.FormatRecordLabel(project, r) });
             entryParent.SelectedIndex = 0;
             for (int i = 1; i < entryParent.Items.Count; i++) if (((ParentChoice)entryParent.Items[i]).Id == id) entryParent.SelectedIndex = i;
             if (id.Length > 0 && entryParent.SelectedIndex == 0) {
@@ -515,7 +515,7 @@ namespace TianGongCadSuite {
             if (pickingTitle != null) pickingTitle.Text = mode == "add" ? "● 连续新增中 · 在 CAD 里点一个就录一个" : "● 连续绑定中 · 逐个点选对应三维件";
             pickingLabel.Text = mode == "add"
                 ? "当前类目：" + watchPreset.Category + (string.IsNullOrWhiteSpace(watchPreset.Model) ? "（自动识件）" : " · " + watchPreset.Model) + "\n直接在 CAD 里点击零件，自动编号并保存。"
-                : "待绑定行：" + project.Records.First(r => r.Id == startBindId).Number + "\n每次点选一个零件，绑完自动跳下一行。";
+                : "待绑定行：" + FormatPickBrief(project.Records.First(r => r.Id == startBindId)) + "\n每次点选一个零件，绑完自动跳下一行。";
             entryWatcher.Start();
         }
 
@@ -640,7 +640,7 @@ namespace TianGongCadSuite {
                         StopContinuous();
                         pickingLabel.Text = "所有待绑定行已完成！可点「返回表格」查看。";
                     } else {
-                        pickingLabel.Text = "已绑定 " + record.Number + "\n下一条：" + next.Records.Single(r => r.Id == following).Number + "，请点选对应零件。";
+                        pickingLabel.Text = "已绑定 " + record.Number + "\n下一条：" + FormatPickBrief(next.Records.Single(r => r.Id == following)) + "，请点选对应零件。";
                     }
                 }
             } catch (System.Runtime.InteropServices.COMException) {

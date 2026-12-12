@@ -87,7 +87,9 @@ namespace TianGongCadSuite {
         Button btnUndoFooter;
         Panel zoomBar;
         Button btnZoomOut, btnZoomReset, btnZoomIn;
+        Button btnFooterRollback;
         Button btnFooterSec;
+        Button btnFooterEmbed;
         Button btnFooterPri;
         PartPreview preview;
         Splitter previewSplit;
@@ -592,7 +594,8 @@ namespace TianGongCadSuite {
                 (updated, msg) => CommitLightFileOnly(updated, msg),
                 rec => Try(() => LocateRecord(rec)),
                 hide => { if (hide) { ClearHighlight(); Hide(); } else { Show(); Activate(); } },
-                msg => { status.Text = msg; RefreshHeaderAndGuide(null); });
+                msg => { status.Text = msg; RefreshHeaderAndGuide(null); },
+                () => Try(ImportXlsxDialog));
             cadStudio.Visible = false;
 
             // 步骤 ③：嵌入式检查与导出面板（抬头元数据变更走轻量提交，不触发整表重载）
@@ -606,7 +609,10 @@ namespace TianGongCadSuite {
                 () => Try(() => {
                     using (var d = new SaveFileDialog { Filter = "CSV 清单|*.csv", FileName = Path.GetFileNameWithoutExtension(file) + "-Lineup.csv" })
                         if (d.ShowDialog(this) == DialogResult.OK) Export(d.FileName);
-                }));
+                }),
+                owner => Try(() => EmbedIntoSourceWorkbook(owner)),
+                owner => Try(() => RollbackLastEmbed(owner)),
+                owner => Try(() => ChangeSourceWorkbookDialog(owner)));
             exportPanel.Visible = false;
 
             pageHost.Controls.Add(pageListBody);
@@ -639,11 +645,23 @@ namespace TianGongCadSuite {
             zoomBar = BuildZoomControl();
             footer.AddLeft(zoomBar);
 
+            btnFooterRollback = Ui.Secondary("撤回刚嵌入", 96, 34);
+            ((FlatButton)btnFooterRollback).SetFore(Ui.Bad);
+            btnFooterRollback.Visible = false;
+            btnFooterRollback.Click += (s, e) => Try(() => RollbackLastEmbed(this));
+
             btnFooterSec = Ui.Secondary("直接导出 .xlsx", 118, 34);
+            btnFooterEmbed = Ui.Secondary("嵌入原表格", 108, 34);
+            ((FlatButton)btnFooterEmbed).SetFore(Ui.Accent);
+            btnFooterEmbed.Visible = false;
+            btnFooterEmbed.Click += (s, e) => Try(() => EmbedIntoSourceWorkbook(this));
+
             btnFooterPri = Ui.Primary("下一步：标位置图 →", 156, 36);
             btnFooterSec.Click += (s, e) => Try(OnFooterSecondaryClick);
             btnFooterPri.Click += (s, e) => Try(OnFooterPrimaryClick);
             footer.AddRight(btnFooterSec);
+            footer.AddRight(btnFooterRollback);
+            footer.AddRight(btnFooterEmbed);
             footer.AddRight(btnFooterPri);
 
             mainShell.Controls.Add(toast);
@@ -725,6 +743,7 @@ namespace TianGongCadSuite {
                 }
                 Ui.FitButton(btnFooterSec);
                 Ui.FitButton(btnFooterPri);
+                RefreshEmbedFooterButtons();
                 footer.PerformLayout();
                 RefreshHeaderAndGuide(cachedAudit);
             } finally {
@@ -858,6 +877,7 @@ namespace TianGongCadSuite {
         static float MainGridFlexWeight(string colName) {
             if (colName == "描述") return 3.0f;
             if (colName == "型号") return 2.5f;
+            if (colName == "上级") return 2.2f;
             if (colName == "备注" || colName == "功能参数") return 2.0f;
             if (colName == "传感器接口类型" || colName == "关联模型" || colName == "阀岛型号") return 1.5f;
             if (colName == "品牌" || colName == "机构名称") return 0.8f;
@@ -1161,7 +1181,7 @@ namespace TianGongCadSuite {
             });
             var c2 = makeCard("② 自动扫描装配", "一键识别三维里的气缸、阀岛与传感器", "扫描当前装配", false, ScanAssemblyDialog);
             var c3 = makeCard("③ 在 CAD 点选加入", "在三维里点哪个零件就录入哪个", "开始点选零件", false, () => StartContinuous("add"));
-            var c4 = makeCard("④ 导入已有清单", "打开明文/加密 Excel 或粘贴表格继续改", "导入 Excel…", false, ImportXlsxDialog);
+            var c4 = makeCard("④ 导入本地 / 加密表格", "导入公司加密 Lineup 表，标完图可直接嵌回原表", "导入加密 Excel…", false, ImportXlsxDialog);
             var emptyCards = new[] { c1, c2, c3, c4 };
             cardsRow.Controls.AddRange(emptyCards);
 
@@ -1526,6 +1546,7 @@ namespace TianGongCadSuite {
             }
             var p = new LineupProject {
                 AssemblyFile = file,
+                SourceWorkbookPath = project.SourceWorkbookPath ?? "",
                 Sections = new List<LineupSection>(project.Sections ?? new List<LineupSection>()),
                 NumberPrefix = project.NumberPrefix,
                 ActiveIsland = project.ActiveIsland,
@@ -1541,7 +1562,8 @@ namespace TianGongCadSuite {
                 CadPages = (project.CadPages ?? new List<LineupCadPage>()).Select(pg => pg.Copy()).ToList(),
                 ChangeLogs = (project.ChangeLogs ?? new List<LineupChangeLog>()).Select(lg => lg.Copy()).ToList(),
                 Baseline = project.Baseline == null ? null : project.Baseline.Copy(),
-                LatestExported = project.LatestExported == null ? null : project.LatestExported.Copy()
+                LatestExported = project.LatestExported == null ? null : project.LatestExported.Copy(),
+                LastEmbedBatch = project.LastEmbedBatch == null ? null : project.LastEmbedBatch.Copy()
             };
             p.EntryPresets = project.EntryPresets.Select(x => x.Copy()).ToList();
             var previous = project.Records.ToDictionary(r => r.Id);
@@ -1571,7 +1593,7 @@ namespace TianGongCadSuite {
                     values.AddRange(LineupTableData.Cells(r));
                     values.Add(string.Join(" / ", r.InstancePath ?? new string[0]));
                     values.Add(LineupNumbering.IslandModel(project, r));
-                    values.Add(LineupHierarchy.Parent(project, r));
+                    values.Add(LineupWorkflowOps.FormatParentDisplay(project, r));
                     var row = data.Rows.Add(values.ToArray());
                     dataRowById[r.Id] = row;
                 }
@@ -1801,7 +1823,7 @@ namespace TianGongCadSuite {
                 if (!newById.TryGetValue((string)row["Id"], out record)) continue;
                 string num = record.Number ?? "";
                 string isl = LineupNumbering.IslandModel(project, record) ?? "";
-                string par = LineupHierarchy.Parent(project, record) ?? "";
+                string par = LineupWorkflowOps.FormatParentDisplay(project, record) ?? "";
                 if (!string.Equals(Convert.ToString(row["编号"]), num, StringComparison.Ordinal)) row["编号"] = num;
                 if (!string.Equals(Convert.ToString(row["阀岛型号"]), isl, StringComparison.Ordinal)) row["阀岛型号"] = isl;
                 if (!string.Equals(Convert.ToString(row["上级"]), par, StringComparison.Ordinal)) row["上级"] = par;
@@ -1829,51 +1851,36 @@ namespace TianGongCadSuite {
             Ensure();
             var batch = LineupXlsxReader.Read(xlsxPath);
             var next = Snapshot();
-            bool wasEmpty = next.Records.Count == 0;
-            next.Records.AddRange(batch.Records);
-            foreach (var section in batch.Sections) { next.Sections.RemoveAll(s => s.Category == section.Category); next.Sections.Add(section); }
-            if (batch.Islands != null) foreach (var isl in batch.Islands) {
-                var old = next.Islands.FirstOrDefault(x => string.Equals(x.Key, isl.Key, StringComparison.OrdinalIgnoreCase));
-                if (old == null) next.Islands.Add(isl.Copy());
-                else if (string.IsNullOrWhiteSpace(old.Model)) { old.Model = isl.Model; old.Kind = isl.Kind; }
+            string prevSrc = (next.SourceWorkbookPath ?? "").Trim();
+            string fullXlsx = Path.GetFullPath(xlsxPath);
+            // 若换成了另一份原表，清掉旧表的撤回批次，避免误撤回旧文件
+            if (!string.Equals(prevSrc, fullXlsx, StringComparison.OrdinalIgnoreCase) && next.LastEmbedBatch != null
+                && !string.Equals(next.LastEmbedBatch.WorkbookPath ?? "", fullXlsx, StringComparison.OrdinalIgnoreCase)) {
+                next.LastEmbedBatch = null;
             }
-            if (string.IsNullOrWhiteSpace(next.ProjectCode) && !string.IsNullOrWhiteSpace(batch.ProjectCode)) next.ProjectCode = batch.ProjectCode;
-            if (string.IsNullOrWhiteSpace(next.StationCode) && !string.IsNullOrWhiteSpace(batch.StationCode)) next.StationCode = batch.StationCode;
-            if (!string.IsNullOrWhiteSpace(batch.LineCode)) next.LineCode = batch.LineCode;
+            var sync = LineupWorkflowOps.SyncImport(next, batch, fullXlsx);
 
-            // 合并导入的历史更新日志（保留历次版本记录，自动去重）
-            int importedLogs = 0;
-            if (batch.ChangeLogs != null && batch.ChangeLogs.Count > 0) {
-                if (next.ChangeLogs == null) next.ChangeLogs = new List<LineupChangeLog>();
-                foreach (var lg in batch.ChangeLogs) {
-                    bool dup = next.ChangeLogs.Any(x =>
-                        string.Equals((x.Version ?? "").Trim(), (lg.Version ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
-                        && string.Equals((x.Date ?? "").Trim(), (lg.Date ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
-                        && string.Equals((x.Content ?? "").Trim(), (lg.Content ?? "").Trim(), StringComparison.Ordinal));
-                    if (!dup) { next.ChangeLogs.Add(lg.Copy()); importedLogs++; }
-                }
+            string statusMsg;
+            if (sync.WasEmptyProject) {
+                statusMsg = "已从 Excel 导入 " + batch.Records.Count + " 条记录"
+                    + (sync.ImportedLogsCount > 0 ? "、" + sync.ImportedLogsCount + " 条更新日志" : "")
+                    + (sync.CapturedBaseline ? "（已关联原表，标完图可直接嵌回）" : "");
+            } else {
+                statusMsg = "已同步原表：更新 " + sync.UpdatedCount + " 条 · 新增 " + sync.AddedCount + " 条"
+                    + (sync.RemovedCount > 0 ? " · 移除 " + sync.RemovedCount + " 条" : "")
+                    + "（保留 " + sync.Preserved3DCount + " 项 3D 绑定"
+                    + (sync.PreservedCadPointsCount > 0 ? "、" + sync.PreservedCadPointsCount + " 处位置图箭头" : "") + "）";
             }
-            if (!string.IsNullOrWhiteSpace(batch.LatestRevision)) next.Revision = batch.LatestRevision.Trim();
-            if (string.IsNullOrWhiteSpace(next.Designer) && !string.IsNullOrWhiteSpace(batch.LatestDesigner)) next.Designer = batch.LatestDesigner.Trim();
-            if (string.IsNullOrWhiteSpace(next.Editor) && !string.IsNullOrWhiteSpace(batch.LatestEditor)) next.Editor = batch.LatestEditor.Trim();
-
-            LineupTableData.InferHierarchy(next);
-            // 空项目首次导入已有 Excel 或尚未建立基准时，自动将导入版本设为对比基准（后续修改即可自动草拟日志并标红）
-            bool capturedBase = false;
-            if ((wasEmpty || next.Baseline == null || next.Baseline.Records == null || next.Baseline.Records.Count == 0) && batch.Records.Count > 0) {
-                next.Baseline = LineupRevision.CaptureSnapshot(next, LineupRevision.CurrentVersion(next));
-                next.LatestExported = next.Baseline.Copy();
-                capturedBase = true;
-            }
-            string status = "已从 Excel 导入 " + batch.Records.Count + " 条记录"
-                + (importedLogs > 0 ? "、" + importedLogs + " 条更新日志" : "")
-                + (capturedBase ? "（已设为对比基准 " + next.Baseline.Version + "）" : "");
-            Commit(next, null, status, true);
+            Commit(next, null, statusMsg, true);
             if (entryPrefix != null && !string.IsNullOrWhiteSpace(project.NumberPrefix)) {
                 entryPrefix.Text = project.NumberPrefix;
                 entryIsland.Value = Math.Min(9999, Math.Max(1, project.ActiveIsland));
             }
             category.SelectedIndex = 0;
+            if (currentStep == 1 && cadStudio != null) cadStudio.SyncFromProject(true);
+            else if (currentStep == 2 && exportPanel != null) exportPanel.RefreshFromProject();
+            RefreshEmbedFooterButtons();
+            ShowToast(statusMsg, Ui.Ok, "撤销", (s, e) => Try(Undo));
         }
 
         internal LineupXlsxSummary ExportXlsx(string path, LineupXlsxOptions opts = null) {

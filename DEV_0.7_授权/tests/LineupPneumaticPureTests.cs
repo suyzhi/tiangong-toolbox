@@ -174,9 +174,11 @@ static class LineupPneumaticPureTests {
                 Check(pg.Rows.Count >= 2, "sensor sub-tab has rows for spreadsheet interaction test");
                 pg.Focus();
                 Application.DoEvents();
-                ClickCell(pg, 2, 0); // 单击「描述」单元格
+                Check(pg.Columns["所属气缸"].Index == 2, "sensor sub-tab places 所属气缸 right next to 编号/位置 for immediate visibility");
+                int descCol = pg.Columns["描述"].Index;
+                ClickCell(pg, descCol, 0); // 单击「描述」单元格
                 Check(!pg.IsCurrentCellInEditMode, "single left-click on pGrid cell selects without entering edit mode");
-                ClickCell(pg, 2, 0); // 再次单击同一单元格
+                ClickCell(pg, descCol, 0); // 再次单击同一单元格
                 Check(!pg.IsCurrentCellInEditMode, "second single left-click on already-selected cell still does not enter edit mode");
 
                 // 英文键入：WM_KEYDOWN + WM_CHAR 不应重复双字
@@ -189,7 +191,7 @@ static class LineupPneumaticPureTests {
                 Application.DoEvents();
 
                 // 中文输入法多字上屏（无前置 ASCII WM_KEYDOWN 的连续 WM_CHAR）
-                ClickCell(pg, 2, 1);
+                ClickCell(pg, descCol, 1);
                 Check(!pg.IsCurrentCellInEditMode, "clicking row 1 cell stays non-editing");
                 SendMessage(pg.Handle, WM_CHAR, (IntPtr)'气', IntPtr.Zero);
                 SendMessage(pg.Handle, WM_CHAR, (IntPtr)'缸', IntPtr.Zero);
@@ -208,7 +210,7 @@ static class LineupPneumaticPureTests {
                 Application.DoEvents();
 
                 // 双击普通文本单元格进入编辑
-                DoubleClickCell(pg, 2, 1);
+                DoubleClickCell(pg, descCol, 1);
                 Check(pg.IsCurrentCellInEditMode, "double-click on normal cell enters edit mode");
                 pg.CancelEdit();
                 pg.EndEdit();

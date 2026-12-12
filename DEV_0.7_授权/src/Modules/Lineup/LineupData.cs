@@ -77,6 +77,17 @@ namespace TianGongCadSuite {
             p.Designer = Clean(p.Designer);
             p.Editor = Clean(p.Editor);
             p.Revision = Clean(p.Revision);
+            p.SourceWorkbookPath = Clean(p.SourceWorkbookPath);
+            if (p.LastEmbedBatch != null) {
+                p.LastEmbedBatch.WorkbookPath = Clean(p.LastEmbedBatch.WorkbookPath);
+                p.LastEmbedBatch.SheetName = Clean(p.LastEmbedBatch.SheetName);
+                p.LastEmbedBatch.BatchTag = Clean(p.LastEmbedBatch.BatchTag);
+                p.LastEmbedBatch.EmbeddedAt = Clean(p.LastEmbedBatch.EmbeddedAt);
+                if (p.LastEmbedBatch.EmbeddedPageNames != null) {
+                    for (int i = 0; i < p.LastEmbedBatch.EmbeddedPageNames.Count; i++)
+                        p.LastEmbedBatch.EmbeddedPageNames[i] = Clean(p.LastEmbedBatch.EmbeddedPageNames[i]);
+                }
+            }
             if (p.Records != null) {
                 for (int i = 0; i < p.Records.Count; i++) CleanRecord(p.Records[i]);
             }
@@ -220,9 +231,30 @@ namespace TianGongCadSuite {
             return c;
         }
     }
+    // 最近一次嵌入原 Excel「LineUP第三版_CAD」的批次记录（供“原地更新”与“插件一键撤回刚嵌入图页”精确清除）
+    public sealed class LineupEmbedBatch {
+        public string WorkbookPath = "", SheetName = "", BatchTag = "", EmbeddedAt = "";
+        public int StartRow, EndRow;
+        public bool ReplacedBlankTemplate;
+        public List<string> EmbeddedPageNames = new List<string>();
+        public LineupEmbedBatch Copy() {
+            var c = new LineupEmbedBatch {
+                WorkbookPath = WorkbookPath ?? "",
+                SheetName = SheetName ?? "",
+                BatchTag = BatchTag ?? "",
+                EmbeddedAt = EmbeddedAt ?? "",
+                StartRow = StartRow,
+                EndRow = EndRow,
+                ReplacedBlankTemplate = ReplacedBlankTemplate
+            };
+            if (EmbeddedPageNames != null) c.EmbeddedPageNames = new List<string>(EmbeddedPageNames);
+            return c;
+        }
+    }
     public sealed class LineupProject {
         public int Version=1;
         public string AssemblyFile="";
+        public string SourceWorkbookPath="";
         public List<LineupRecord> Records=new List<LineupRecord>();
         public List<LineupSection> Sections=new List<LineupSection>();
         public string NumberPrefix="";
@@ -237,6 +269,7 @@ namespace TianGongCadSuite {
         public List<LineupChangeLog> ChangeLogs=new List<LineupChangeLog>();
         public LineupBaselineSnapshot Baseline;
         public LineupBaselineSnapshot LatestExported;
+        public LineupEmbedBatch LastEmbedBatch;
         public static string CadAssetsDir(string assemblyFile){
             return string.IsNullOrEmpty(assemblyFile)?"":Path.ChangeExtension(Path.GetFullPath(assemblyFile),".lineup.cad");
         }
@@ -265,12 +298,13 @@ namespace TianGongCadSuite {
         // 纯内存深拷贝：比 XmlSerializer 序列化+反序列化快数十倍，消除编辑与 CAD 页同步卡顿
         public LineupProject Copy(){
             var p=new LineupProject{
-                Version=Version,AssemblyFile=AssemblyFile??"",NumberPrefix=NumberPrefix??"",ActiveIsland=ActiveIsland,
+                Version=Version,AssemblyFile=AssemblyFile??"",SourceWorkbookPath=SourceWorkbookPath??"",NumberPrefix=NumberPrefix??"",ActiveIsland=ActiveIsland,
                 ProjectCode=ProjectCode??"",StationCode=StationCode??"",LineCode=LineCode??"L1",
                 Designer=Designer??"",Editor=Editor??"",Revision=Revision??"V1.0",
                 Export11Columns=Export11Columns,MarkBomChanges=MarkBomChanges,
                 Baseline=Baseline==null?null:Baseline.Copy(),
-                LatestExported=LatestExported==null?null:LatestExported.Copy()
+                LatestExported=LatestExported==null?null:LatestExported.Copy(),
+                LastEmbedBatch=LastEmbedBatch==null?null:LastEmbedBatch.Copy()
             };
             if(Records!=null){p.Records=new List<LineupRecord>(Records.Count);for(int i=0;i<Records.Count;i++)p.Records.Add(Records[i].Copy());}
             if(Sections!=null){p.Sections=new List<LineupSection>(Sections.Count);for(int i=0;i<Sections.Count;i++){var s=Sections[i];p.Sections.Add(new LineupSection{Category=s.Category??"",Cells=s.Cells==null?new string[0]:(string[])s.Cells.Clone()});}}

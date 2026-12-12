@@ -15,7 +15,8 @@ namespace TianGongCadSuite {
             Action<LineupProject, string> commitProjectFn,
             Action<LineupRecord> locateRecordFn,
             Action<IWin32Window> exportXlsxFn,
-            Action<bool> suspendOwnerFn) {
+            Action<bool> suspendOwnerFn,
+            Action<IWin32Window> embedSourceFn = null) {
 
             Ui.Shell(this, "CAD 位置图工作台", 1320, 800, 980, 580);
             FormBorderStyle = FormBorderStyle.Sizable;
@@ -24,6 +25,19 @@ namespace TianGongCadSuite {
             var btnClose = Ui.Secondary("关闭", 76, 36);
             btnClose.Click += (s, e) => Close();
             footer.AddRight(btnClose);
+            if (embedSourceFn != null) {
+                var btnEmbed = Ui.Secondary("嵌入原表格", 112, 36);
+                ((FlatButton)btnEmbed).SetFore(Ui.Accent);
+                btnEmbed.Click += (s, e) => {
+                    try {
+                        studio.FlushPendingSave();
+                        embedSourceFn(this);
+                        studio.SyncFromProject(true);
+                    }
+                    catch (Exception ex) { MessageBox.Show(this, ex.Message, "嵌入原表格", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                };
+                footer.AddRight(btnEmbed);
+            }
             if (exportXlsxFn != null) {
                 var btnExp = Ui.Primary("导出标准 Excel (.xlsx)", 168, 36);
                 btnExp.Click += (s, e) => {

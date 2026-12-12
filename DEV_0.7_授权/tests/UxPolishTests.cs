@@ -419,6 +419,51 @@ namespace TianGongCadSuite {
             }
 
             VerifyQuickBomMemoryAndCodeRequestSelection(modelDir);
+            VerifyLineupExportPanelHiddenRefresh();
+        }
+
+        static void VerifyLineupExportPanelHiddenRefresh() {
+            string tmp = Path.Combine(Path.GetTempPath(), "tg-ux-lineup-src-" + Guid.NewGuid().ToString("N") + ".xlsx");
+            File.WriteAllText(tmp, "dummy");
+            try {
+                var p = new LineupProject {
+                    SourceWorkbookPath = tmp,
+                    LastEmbedBatch = new LineupEmbedBatch {
+                        WorkbookPath = tmp, SheetName = "LineUP第三版_CAD",
+                        BatchTag = "TG_CAD_TEST_01", StartRow = 1, EndRow = 41
+                    }
+                };
+                p.CadPages.Add(new LineupCadPage { Name = "总图" });
+                using (var panel = new LineupExportPanel(
+                    () => p,
+                    (next, msg) => { },
+                    id => { },
+                    () => { },
+                    () => { },
+                    () => { },
+                    () => { },
+                    o => { },
+                    o => { },
+                    o => { })) {
+                    // 面板隐藏时刷新（模拟切换步骤②→步骤③时先刷新再置 Visible=true）
+                    panel.Visible = false;
+                    panel.RefreshFromProject();
+                    var lbl = (Label)typeof(LineupExportPanel).GetField("sourceLabel", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(panel);
+                    var rb = (Button)typeof(LineupExportPanel).GetField("btnRollbackSource", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(panel);
+                    Check(lbl != null && lbl.Text.Contains(Path.GetFileName(tmp)),
+                        "LineupExportPanel populates sourceLabel even while parent panel is hidden");
+                    // Show in a dummy container to verify btnRollbackSource was actually toggled visible
+                    using (var host = new Form { Width = 900, Height = 650, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Left = -3000, Top = -3000 }) {
+                        host.Controls.Add(panel);
+                        panel.Visible = true;
+                        host.Show();
+                        Check(rb != null && rb.Visible, "LineupExportPanel shows btnRollbackSource after hidden-parent refresh");
+                        host.Close();
+                    }
+                }
+            } finally {
+                try { File.Delete(tmp); } catch { }
+            }
         }
 
         static void VerifyQuickBomMemoryAndCodeRequestSelection(string modelDir) {

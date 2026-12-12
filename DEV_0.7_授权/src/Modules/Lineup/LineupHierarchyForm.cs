@@ -8,7 +8,9 @@ namespace TianGongCadSuite {
     public sealed partial class LineupTableForm {
         void InitializeHierarchy() {
             data.Columns.Add("上级");
-            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "上级", HeaderText = "所属上级", DataPropertyName = "上级", ReadOnly = true, Width = Ui.S(140) });
+            var parentCol = new DataGridViewTextBoxColumn { Name = "上级", HeaderText = "所属上级（气缸/阀岛）", DataPropertyName = "上级", ReadOnly = true, Width = Ui.S(230) };
+            grid.Columns.Add(parentCol);
+            baseColWidths["上级"] = parentCol.Width;
             grid.Columns["上级"].DisplayIndex = 2;
         }
 

@@ -34,6 +34,10 @@ namespace TianGongCadSuite {
             TestSharedGridParserAndSheetPickers();
             TestTsdEncryptedDetection();
             TestSingleRowHeightEstimation();
+            TestImportSyncAndPersistence();
+            TestRecordLabelsAndParentCylinderDisplay();
+            TestCrossPageDeduplicationAndAudit();
+            TestDynamicBomFormulasAndExistingFilter();
             Console.WriteLine("LineupXlsxPureTests PASSED " + passed);
         }
 
@@ -624,6 +628,173 @@ namespace TianGongCadSuite {
             } finally {
                 try { File.Delete(outXlsx); } catch { }
             }
+        }
+
+        static void TestImportSyncAndPersistence() {
+            string dir = Path.Combine(Path.GetTempPath(), "tg-lineup-sync-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try {
+                string asmPath = Path.Combine(dir, "SK26-OP10.asm");
+                string srcXlsx = Path.Combine(dir, "OP10-Lineup.xlsm");
+                var p = new LineupProject { AssemblyFile = asmPath };
+
+                // 1. 首次导入建立记录 + 记住原表路径
+                var firstBatch = new LineupImport { ProjectCode = "SK26", StationCode = "OP10", LineCode = "L1" };
+                firstBatch.Records.Add(new LineupRecord { Category = "气缸", Number = "OP10-Y1C01", Description = "夹紧气缸(旧)", Model = "CDQ2B32-20Z", Brand = "SMC" });
+                firstBatch.Records.Add(new LineupRecord { Category = "气缸", Number = "OP10-Y1C02", Description = "已取消气缸", Model = "CDQ2B20-10Z", Brand = "SMC" });
+                firstBatch.Records.Add(new LineupRecord { Category = "气缸传感器", Number = "OP10-Y1C01H", Description = "原位", Model = "D-M9B", Brand = "SMC", Connector = "M8/3针" });
+                var r1 = LineupWorkflowOps.SyncImport(p, firstBatch, srcXlsx);
+                Assert(r1.WasEmptyProject && r1.AddedCount == 3 && r1.UpdatedCount == 0 && r1.RemovedCount == 0, "first import adds 3 records");
+                Assert(string.Equals(p.SourceWorkbookPath, Path.GetFullPath(srcXlsx), StringComparison.OrdinalIgnoreCase), "source workbook path remembered");
+
+                // 模拟用户在插件里绑定了 3D 模型并画好了位置图箭头
+                var cyl1 = p.Records.Single(x => x.Number == "OP10-Y1C01");
+                string origId = cyl1.Id;
+                cyl1.ReferenceKey = "REF-KEY-C01";
+                cyl1.SourceFile = @"C:\Parts\CDQ2B32-20Z.par";
+                cyl1.InstancePath = new[] { "夹紧模块", "CDQ2B32-20Z:1" };
+                var cyl2 = p.Records.Single(x => x.Number == "OP10-Y1C02");
+                p.CadPages.Add(new LineupCadPage {
+                    Name = "夹紧机构", ImageFile = "p1.png", Width = 1600, Height = 1000,
+                    Points = new List<LineupLocationPoint> {
+                        new LineupLocationPoint { Id = cyl1.Id, Number = cyl1.Number, State = "ok", X = 0.33, Y = 0.44, Side = "left", Tag = "1JB" },
+                        new LineupLocationPoint { Id = cyl2.Id, Number = cyl2.Number, State = "ok", X = 0.77, Y = 0.55 }
+                    }
+                });
+
+                // 2. 二次导入同步：改了 C01 名称与型号、删了 C02、新增了 SE01
+                var secondBatch = new LineupImport { ProjectCode = "SK26", StationCode = "OP10", LineCode = "L1" };
+                secondBatch.Records.Add(new LineupRecord { Category = "气缸", Number = "OP10-Y1C01", Description = "定位夹紧气缸(新)", Model = "MGPM32-30Z", Brand = "SMC" });
+                secondBatch.Records.Add(new LineupRecord { Category = "气缸传感器", Number = "OP10-Y1C01H", Description = "原位", Model = "D-M9B", Brand = "SMC", Connector = "M8/3针" });
+                secondBatch.Records.Add(new LineupRecord { Category = "普通传感器", Number = "SE01", Description = "到位检测", Model = "E2B-M12", Brand = "OMRON", Connector = "M12/4针" });
+                var r2 = LineupWorkflowOps.SyncImport(p, secondBatch, srcXlsx);
+                Assert(!r2.WasEmptyProject && r2.UpdatedCount == 2 && r2.AddedCount == 1 && r2.RemovedCount == 1, "re-import syncs updated/added/removed counts");
+                Assert(r2.Preserved3DCount == 1 && r2.PreservedCadPointsCount == 1, "re-import preserves 3D binding and surviving CAD point");
+
+                var cyl1After = p.Records.Single(x => x.Number == "OP10-Y1C01");
+                Assert(cyl1After.Id == origId && cyl1After.Description == "定位夹紧气缸(新)" && cyl1After.Model == "MGPM32-30Z", "matching record keeps Id and gets latest Excel fields");
+                Assert(cyl1After.ReferenceKey == "REF-KEY-C01" && cyl1After.InstancePath.Length == 2, "3D binding preserved across sync");
+                Assert(!p.Records.Any(x => x.Number == "OP10-Y1C02"), "deleted record removed on sync");
+                Assert(p.CadPages[0].Points.Count == 1 && p.CadPages[0].Points[0].Id == origId
+                    && Math.Abs(p.CadPages[0].Points[0].X - 0.33) < 1e-6 && p.CadPages[0].Points[0].Tag == "1JB",
+                    "CAD page retains surviving arrow coordinates and strips removed record");
+
+                // 3. 验证 SourceWorkbookPath 与 LastEmbedBatch 经 XML 持久化与深拷贝完整保留
+                p.LastEmbedBatch = new LineupEmbedBatch {
+                    WorkbookPath = srcXlsx, SheetName = "LineUP第三版_CAD", BatchTag = "TG_CAD_20261212_abcd",
+                    StartRow = 42, EndRow = 82, ReplacedBlankTemplate = false,
+                    EmbeddedPageNames = new List<string> { "夹紧机构" }, EmbeddedAt = "2026-12-12 13:00:00"
+                };
+                string xmlPath = Path.ChangeExtension(asmPath, ".lineup.xml");
+                p.Save(xmlPath);
+                var loaded = LineupProject.Load(xmlPath, asmPath);
+                Assert(loaded.SourceWorkbookPath == p.SourceWorkbookPath, "SourceWorkbookPath persists via XML");
+                Assert(loaded.LastEmbedBatch != null && loaded.LastEmbedBatch.BatchTag == "TG_CAD_20261212_abcd"
+                    && loaded.LastEmbedBatch.StartRow == 42 && loaded.LastEmbedBatch.EndRow == 82
+                    && loaded.LastEmbedBatch.EmbeddedPageNames.Count == 1, "LastEmbedBatch persists via XML");
+            } finally {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        static void TestRecordLabelsAndParentCylinderDisplay() {
+            var p = new LineupProject();
+            var cyl = new LineupRecord { Category = "气缸", Number = "OK170-Y1C01", Description = "定位夹紧气缸", Model = "MGPM20-30Z" };
+            var senBare = new LineupRecord { Category = "气缸传感器", Number = "OK170-Y1C01H", Description = "原位", Model = "D-M9B", CylinderId = cyl.Id };
+            var senFull = new LineupRecord { Category = "气缸传感器", Number = "OK170-Y1C01W", Description = "定位夹紧气缸工作位", Model = "D-M9B", CylinderId = cyl.Id };
+            var gen = new LineupRecord { Category = "普通传感器", Number = "SE01", Description = "托盘到位", Model = "E3Z-T81" };
+            p.Records.AddRange(new[] { cyl, senBare, senFull, gen });
+
+            Assert(LineupWorkflowOps.FormatRecordLabel(p, cyl) == "OK170-Y1C01 · 定位夹紧气缸 · MGPM20-30Z", "cylinder label formats number + desc + model");
+            Assert(LineupWorkflowOps.FormatRecordLabel(p, senBare) == "OK170-Y1C01H · 原位 · 气缸：定位夹紧气缸 / MGPM20-30Z", "bare cylinder sensor label includes parent cylinder desc & model");
+            Assert(LineupWorkflowOps.FormatRecordLabel(p, senFull) == "OK170-Y1C01W · 定位夹紧气缸工作位 · 气缸：MGPM20-30Z", "cylinder sensor label avoids repeating cylinder desc already inside sensor desc");
+            Assert(LineupWorkflowOps.FormatParentDisplay(p, senBare) == "OK170-Y1C01 · 定位夹紧气缸 · MGPM20-30Z", "parent display for sensor includes cylinder number + desc + model");
+            Assert(LineupWorkflowOps.FormatPointSecondary(p, senBare, null) == "原位 · 气缸：定位夹紧气缸 / MGPM20-30Z", "CAD point secondary line shows parent cylinder info");
+            Assert(LineupWorkflowOps.FormatRecordLabel(p, gen) == "SE01 · 托盘到位 · E3Z-T81", "general sensor label shows number + desc + model");
+        }
+
+        static void TestCrossPageDeduplicationAndAudit() {
+            var p = new LineupProject();
+            var c1 = new LineupRecord { Category = "气缸", Number = "OP10-Y1C01", Description = "阻挡气缸", Model = "CDQ2B32-20Z" };
+            var c2 = new LineupRecord { Category = "气缸", Number = "OP10-Y1C02", Description = "顶升气缸", Model = "MGPM40-50Z" };
+            var se1 = new LineupRecord { Category = "普通传感器", Number = "SE01", Description = "到位光电", Model = "E3Z-D61" };
+            p.Records.AddRange(new[] { c1, c2, se1 });
+
+            p.CadPages.Add(new LineupCadPage {
+                Name = "整站总图",
+                Points = new List<LineupLocationPoint> {
+                    new LineupLocationPoint { Id = c1.Id, Number = c1.Number, State = "ok", X = 0.2, Y = 0.3 },
+                    new LineupLocationPoint { Id = c2.Id, Number = c2.Number, State = "unresolved" },
+                    new LineupLocationPoint { Id = se1.Id, Number = se1.Number, State = "ok", X = 0.8, Y = 0.4 }
+                }
+            });
+            p.CadPages.Add(new LineupCadPage {
+                Name = "局部放大图",
+                Points = new List<LineupLocationPoint> {
+                    new LineupLocationPoint { Id = c1.Id, Number = c1.Number, State = "ok", X = 0.5, Y = 0.5 },
+                    new LineupLocationPoint { Id = c2.Id, Number = c2.Number, State = "ok", X = 0.6, Y = 0.6 },
+                    new LineupLocationPoint { Id = se1.Id, Number = se1.Number, State = "unresolved" }
+                }
+            });
+
+            var dups = LineupWorkflowOps.FindCrossPageDuplicates(p);
+            Assert(dups.Count == 3, "detects all 3 cross-page duplicate numbers");
+            Assert(dups.Single(g => g.Number == "OP10-Y1C01").RecommendedKeepPageIndex == 1, "both located => recommends later detail page");
+            Assert(dups.Single(g => g.Number == "OP10-Y1C02").RecommendedKeepPageIndex == 1, "located on page 1 beats unresolved on page 0");
+            Assert(dups.Single(g => g.Number == "SE01").RecommendedKeepPageIndex == 0, "located on page 0 beats unresolved on page 1");
+
+            // 审核引擎也能检出跨页重复
+            var auditBefore = LineupAudit.Run(p);
+            Assert(auditBefore.Issues.Count(i => i.RuleCode == "CAD_DUP") == 3, "LineupAudit flags 3 cross-page CAD_DUP warnings before dedupe");
+
+            // 应用推荐去重
+            var keepMap = dups.ToDictionary(g => g.Number, g => g.RecommendedKeepPageIndex, StringComparer.OrdinalIgnoreCase);
+            int removed = LineupWorkflowOps.ApplyDeduplication(p, keepMap);
+            Assert(removed == 3, "deduplication removes 3 duplicate points");
+            Assert(p.CadPages[0].Points.Count == 1 && p.CadPages[0].Points[0].Number == "SE01", "page 0 retains only SE01");
+            Assert(p.CadPages[1].Points.Count == 2 && p.CadPages[1].Points.Any(pt => pt.Number == "OP10-Y1C01") && p.CadPages[1].Points.Any(pt => pt.Number == "OP10-Y1C02"), "page 1 retains C01 and C02");
+
+            var auditAfter = LineupAudit.Run(p);
+            Assert(!auditAfter.Issues.Any(i => i.RuleCode == "CAD_DUP"), "zero CAD_DUP issues after deduplication");
+        }
+
+        static void TestDynamicBomFormulasAndExistingFilter() {
+            var bomRef = new LineupBomSheetRef {
+                SheetName = "LineUP第二版_BOM",
+                NumCol1 = 1, AddrCol1 = 2, DescCol1 = 4,
+                RowByNumber = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) {
+                    { "OK170-Y1C01", 5 }
+                }
+            };
+            bool isF;
+            string f1 = LineupWorkflowOps.BuildCadNumberFormula(bomRef, "OK170-Y1C01", out isF);
+            Assert(isF && f1 == "='LineUP第二版_BOM'!A5", "known BOM number produces template direct ref formula");
+            string f2 = LineupWorkflowOps.BuildCadNumberFormula(bomRef, "CUSTOM-99", out isF);
+            Assert(!isF && f2 == "CUSTOM-99", "missing BOM number falls back to literal text");
+
+            string vDesc = LineupWorkflowOps.BuildCadVlookupFormula(bomRef, "C4", bomRef.DescCol1, "");
+            Assert(vDesc == "=IF(C4=\"\",\"\",IFERROR(VLOOKUP(C4,'LineUP第二版_BOM'!$A:$D,4,0)&\"\",\"\"))", "standard VLOOKUP formula matches company template");
+            string vTag = LineupWorkflowOps.BuildCadVlookupFormula(bomRef, "J4", bomRef.DescCol1, " [1JB]");
+            Assert(vTag.EndsWith("&\" [1JB]\")"), "VLOOKUP appends tag suffix");
+
+            // 自定义表：地址列位于编号列左侧时自动改用 INDEX/MATCH
+            var shiftedRef = new LineupBomSheetRef { SheetName = "BOM's Sheet", NumCol1 = 3, AddrCol1 = 2, DescCol1 = 5 };
+            string idxFormula = LineupWorkflowOps.BuildCadVlookupFormula(shiftedRef, "C4", shiftedRef.AddrCol1, "");
+            Assert(idxFormula.Contains("INDEX('BOM''s Sheet'!$B:$B,MATCH(C4,'BOM''s Sheet'!$C:$C,0))"), "left-of-key column falls back to escaped INDEX/MATCH");
+
+            // 原表旧页已标编号静默过滤
+            var page = new LineupCadPage {
+                Name = "测试页",
+                Points = new List<LineupLocationPoint> {
+                    new LineupLocationPoint { Id = "1", Number = "OK170-Y1C01", State = "ok", X = 0.2, Y = 0.3 },
+                    new LineupLocationPoint { Id = "2", Number = "OK170-Y1C02", State = "ok", X = 0.7, Y = 0.6 }
+                }
+            };
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "OK170-Y1C01" };
+            List<string> skipped;
+            var filtered = LineupWorkflowOps.FilterPageForExistingNumbers(page, null, existing, out skipped);
+            Assert(skipped.Count == 1 && skipped[0] == "OK170-Y1C01", "reports silently skipped existing number");
+            Assert(filtered.Points.Count == 1 && filtered.Points[0].Number == "OK170-Y1C02", "retains only new un-annotated number");
         }
 
         static string ReadZipText(ZipArchive zip, string entryName) {
