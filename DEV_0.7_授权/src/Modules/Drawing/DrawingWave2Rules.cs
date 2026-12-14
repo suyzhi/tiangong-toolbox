@@ -85,7 +85,8 @@ namespace TianGongCadSuite {
             bool horizLong = w >= h;
             double longSpan = horizLong ? w : h;
             double shortSpan = horizLong ? h : w;
-            if (shortSpan < 1e-4 || longSpan / shortSpan < 5.0) return null;
+            // 长宽比 < 5.5 或总长 < 480mm 的中短板件（如 400×80 边垫片）在 A4 上完整绘制更直观，不做无谓截断
+            if (shortSpan < 1e-4 || longSpan < 0.48 || longSpan / shortSpan < 5.5) return null;
 
             double lo = horizLong ? viewBox[0] : viewBox[1];
             double hi = horizLong ? viewBox[2] : viewBox[3];
@@ -137,8 +138,8 @@ namespace TianGongCadSuite {
             double newW = horizLong ? effLong : shortSpan;
             double newH = horizLong ? shortSpan : effLong;
             double upgraded = DrawingPlan.PickScale(newW, newH, availW, availH);
-            // 至少能比原比例放大 25% 才值得插断裂视图，避免无谓断开
-            if (upgraded <= currentScale * 1.24) return null;
+            // 至少能比原比例放大 40%（如 1:6→1:2、1:4→1:2）才值得插断裂视图，避免仅 1:2.5→1:2 微弱变化把零件切碎
+            if (upgraded <= currentScale * 1.40) return null;
             // 车床轴/长板最多升到 1:1，不盲目放大到 2:1
             if (upgraded > 1.0) upgraded = 1.0;
             if (upgraded <= currentScale * 1.15) return null;
@@ -261,7 +262,7 @@ namespace TianGongCadSuite {
                 if (len > maxSpecLen) maxSpecLen = len;
                 if (hr.IsPinHole && !string.IsNullOrEmpty(hr.GdtFrame)) {
                     hasPin = true;
-                    if (hr.GdtFrame.IndexOf("%VBA", StringComparison.Ordinal) >= 0) hasDatum = true;
+                    if (DrawingTolerance.FrameHasDatum(hr.GdtFrame)) hasDatum = true;
                 }
             }
             double specW = maxSpecLen >= 13 ? 0.044 : 0.038;
@@ -358,6 +359,9 @@ namespace TianGongCadSuite {
         // ---- 4. 斜孔向视图方向聚合 ----
         // 识别所有轴线不沿 X/Y/Z 的斜孔，按去重后的孔口朝向归组（最多返回 2 个不同斜向视图）。
         public static List<OverflowViewPlan> PlanObliqueViews(IList<ModelHole> holes, double[] range){
+            return PlanObliqueViews(holes, range, null);
+        }
+        public static List<OverflowViewPlan> PlanObliqueViews(IList<ModelHole> holes, double[] range, DrawingLetterAllocator letters){
             var plans = new List<OverflowViewPlan>();
             if (holes == null || holes.Count == 0 || range == null || range.Length < 6) return plans;
             double sx = Math.Abs(range[3] - range[0]), sy = Math.Abs(range[4] - range[1]), sz = Math.Abs(range[5] - range[2]);
@@ -386,8 +390,9 @@ namespace TianGongCadSuite {
                     if (pu < u0) u0 = pu; if (pu > u1) u1 = pu;
                     if (pv < v0) v0 = pv; if (pv > v1) v1 = pv;
                 }
+                string viewLetter = letters != null ? letters.AllocateAuxiliaryView() : ((char)('A' + plans.Count)).ToString();
                 plans.Add(new OverflowViewPlan {
-                    Caption = "向视图 " + ((char)('A' + plans.Count)),
+                    Caption = "向视图 " + viewLetter,
                     SightDir = sight,
                     HorzDir = hx,
                     ModelW = Math.Max(0.01, Math.Min(diag, u1 - u0)),

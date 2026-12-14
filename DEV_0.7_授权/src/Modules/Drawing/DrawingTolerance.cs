@@ -51,6 +51,54 @@ namespace TianGongCadSuite {
         public const string MatingRoughness = "3.2";
         public const string BearingRoughness = "1.6";
 
+        // ---- 参数化形位公差框（支持动态基准字母，杜绝剖面 A-A 与基准 A 重名） ----
+        static string CleanDatum(string datum){
+            if (string.IsNullOrEmpty(datum)) return "";
+            string s = datum.Trim().ToUpperInvariant();
+            return s.Length > 0 && s[0] >= 'A' && s[0] <= 'Z' ? s[0].ToString() : "";
+        }
+        public static string PositionFrameFor(string tolMm, string datum){
+            string val = string.IsNullOrEmpty(tolMm) ? "0.03" : tolMm.Trim();
+            string d = CleanDatum(datum);
+            return d.Length > 0 ? ("%PO%VB%DI" + val + "%VB" + d) : ("%PO%VB%DI" + val);
+        }
+        public static string ParallelismFrameFor(string datum, string tolMm = "0.03"){
+            string val = string.IsNullOrEmpty(tolMm) ? "0.03" : tolMm.Trim();
+            string d = CleanDatum(datum);
+            return d.Length > 0 ? ("%PR%VB" + val + "%VB" + d) : ("%PR%VB" + val);
+        }
+        public static string PerpendicularityDiaFrameFor(string datum, string tolMm = "0.03"){
+            string val = string.IsNullOrEmpty(tolMm) ? "0.03" : tolMm.Trim();
+            string d = CleanDatum(datum);
+            return d.Length > 0 ? ("%PP%VB%DI" + val + "%VB" + d) : ("%PP%VB%DI" + val);
+        }
+        public static string PerpendicularityFrameFor(string datum, string tolMm = "0.02"){
+            string val = string.IsNullOrEmpty(tolMm) ? "0.02" : tolMm.Trim();
+            string d = CleanDatum(datum);
+            return d.Length > 0 ? ("%PP%VB" + val + "%VB" + d) : ("%PP%VB" + val);
+        }
+        public static string CoaxialityFrameFor(string datum, string tolMm = "0.02"){
+            string val = string.IsNullOrEmpty(tolMm) ? "0.02" : tolMm.Trim();
+            string d = CleanDatum(datum);
+            return d.Length > 0 ? ("%CO%VB%DI" + val + "%VB" + d) : ("%CO%VB%DI" + val);
+        }
+        public static string HoleTableCoaxialityFrameFor(string datum, string tolMm = "0.03"){
+            string val = string.IsNullOrEmpty(tolMm) ? "0.03" : tolMm.Trim();
+            string d = CleanDatum(datum);
+            return d.Length > 0 ? ("%CO%VB%DI" + val + "%VB" + d) : ("%CO%VB%DI" + val);
+        }
+        public static string FlatnessFrameFor(string tolMm){
+            string val = string.IsNullOrEmpty(tolMm) ? "0.02" : tolMm.Trim();
+            return "%FL%VB" + val;
+        }
+        public static bool FrameHasDatum(string frame){
+            if (string.IsNullOrEmpty(frame)) return false;
+            int first = frame.IndexOf("%VB", StringComparison.Ordinal);
+            if (first < 0) return false;
+            int second = frame.IndexOf("%VB", first + 3, StringComparison.Ordinal);
+            return second >= 0 && second + 3 < frame.Length;
+        }
+
         // 定位销孔的直径（毫米）：普查里没螺纹、没沉孔的这些直径的孔，多数标了公差（见 DRAWING.md 的表）。
         // Ø5 光孔 55%（21/38）刚过一半、留出集里 5 张人没标的图因此被加了 H7；用户 2026-11-03 看过这个代价，定了保留
         public static readonly double[] PinDiameters = { 4, 5, 6, 8 };
@@ -85,7 +133,7 @@ namespace TianGongCadSuite {
                 if (countInGroup >= 2 || hasCompanionMounting) return true;
                 return false;
             }
-            if (Math.Abs(diameterMm - 10.0) < 0.005 && countInGroup >= 2 && hasCompanionMounting) return true;
+            if (Math.Abs(diameterMm - 10.0) < 0.005 && countInGroup == 2 && hasCompanionMounting) return true;
             return false;
         }
 
@@ -192,25 +240,55 @@ namespace TianGongCadSuite {
             return best;
         }
 
-        // ISO 286 k6 / g6 常用轴公差兜底查表（毫米，供天工标准表未命中时回退）
+        // ISO 286 / GB/T 1800.2 优先配合公差带完整查表（毫米，展开偏差严格保留 3 位小数，供天工标准表未命中时兜底）
+        static readonly double[] Band = { 3, 6, 10, 18, 30, 50, 80, 120, 180, 250, 315, 400, 500 };
+        static readonly double[] IT6 = { 0.006, 0.008, 0.009, 0.011, 0.013, 0.016, 0.019, 0.022, 0.025, 0.029, 0.032, 0.036, 0.040 };
+        static readonly double[] IT7 = { 0.010, 0.012, 0.015, 0.018, 0.021, 0.025, 0.030, 0.035, 0.040, 0.046, 0.052, 0.057, 0.063 };
+        static readonly double[] IT8 = { 0.014, 0.018, 0.022, 0.027, 0.033, 0.039, 0.046, 0.054, 0.063, 0.072, 0.081, 0.089, 0.097 };
         static readonly double[] K6Lower = { 0.000, 0.001, 0.001, 0.001, 0.002, 0.002, 0.002, 0.003, 0.003, 0.004, 0.004, 0.004, 0.005 };
         static readonly double[] K6Upper = { 0.006, 0.009, 0.010, 0.012, 0.015, 0.018, 0.021, 0.025, 0.028, 0.033, 0.036, 0.040, 0.045 };
         static readonly double[] G6Upper = { -0.002, -0.004, -0.005, -0.006, -0.007, -0.009, -0.010, -0.012, -0.014, -0.015, -0.017, -0.018, -0.020 };
         static readonly double[] G6Lower = { -0.008, -0.012, -0.014, -0.017, -0.020, -0.025, -0.029, -0.034, -0.039, -0.044, -0.049, -0.054, -0.060 };
+        static readonly double[] FUpper = { -0.006, -0.010, -0.013, -0.016, -0.020, -0.025, -0.030, -0.036, -0.043, -0.050, -0.056, -0.062, -0.068 };
+        static readonly double[] EUpper = { -0.014, -0.020, -0.025, -0.032, -0.040, -0.050, -0.060, -0.072, -0.085, -0.100, -0.110, -0.125, -0.135 };
+        static readonly double[] M6Lower = { 0.002, 0.004, 0.006, 0.007, 0.008, 0.009, 0.011, 0.013, 0.015, 0.017, 0.020, 0.021, 0.023 };
+        static readonly double[] J7Lower = { -0.006, -0.006, -0.007, -0.008, -0.009, -0.011, -0.012, -0.013, -0.014, -0.016, -0.016, -0.018, -0.020 };
+        static readonly double[] G7Lower = { 0.002, 0.004, 0.005, 0.006, 0.007, 0.009, 0.010, 0.012, 0.014, 0.015, 0.017, 0.018, 0.020 };
 
-        public static bool ShaftFitDeviation(string fitClass, double diameterMm, out double upperMm, out double lowerMm){
+        public static bool Iso286Deviation(string fitClass, double diameterMm, out double upperMm, out double lowerMm){
             upperMm = 0; lowerMm = 0;
+            if (string.IsNullOrEmpty(fitClass) || diameterMm <= 0) return false;
             int idx = -1;
             for (int i = 0; i < Band.Length; i++) if (diameterMm <= Band[i] + 1e-9) { idx = i; break; }
             if (idx < 0) return false;
-            if (fitClass == "k6") { upperMm = K6Upper[idx]; lowerMm = K6Lower[idx]; return true; }
-            if (fitClass == "g6") { upperMm = G6Upper[idx]; lowerMm = G6Lower[idx]; return true; }
-            return false;
+            switch (fitClass.Trim()) {
+                case "H7": upperMm = IT7[idx]; lowerMm = 0; return true;
+                case "H8": upperMm = IT8[idx]; lowerMm = 0; return true;
+                case "J7": lowerMm = J7Lower[idx]; upperMm = Math.Round(lowerMm + IT7[idx], 4); return true;
+                case "G7": lowerMm = G7Lower[idx]; upperMm = Math.Round(lowerMm + IT7[idx], 4); return true;
+                case "k6": upperMm = K6Upper[idx]; lowerMm = K6Lower[idx]; return true;
+                case "g6": upperMm = G6Upper[idx]; lowerMm = G6Lower[idx]; return true;
+                case "h6": upperMm = 0; lowerMm = -IT6[idx]; return true;
+                case "js6": upperMm = Math.Round(IT6[idx] * 0.5, 4); lowerMm = -upperMm; return true;
+                case "m6": lowerMm = M6Lower[idx]; upperMm = Math.Round(lowerMm + IT6[idx], 4); return true;
+                case "f6": upperMm = FUpper[idx]; lowerMm = Math.Round(upperMm - IT6[idx], 4); return true;
+                case "f7": upperMm = FUpper[idx]; lowerMm = Math.Round(upperMm - IT7[idx], 4); return true;
+                case "f8": upperMm = FUpper[idx]; lowerMm = Math.Round(upperMm - IT8[idx], 4); return true;
+                case "e8": upperMm = EUpper[idx]; lowerMm = Math.Round(upperMm - IT8[idx], 4); return true;
+                default: return false;
+            }
         }
 
-        // ISO 286 / GB/T 1800.2 的 IT7 公差（毫米），按基本尺寸分段（段上限含在本段：Ø6 属于 3～6 段）。H7 = 上偏差 IT7、下偏差 0。
-        static readonly double[] Band = { 3, 6, 10, 18, 30, 50, 80, 120, 180, 250, 315, 400, 500 };
-        static readonly double[] IT7 = { 0.010, 0.012, 0.015, 0.018, 0.021, 0.025, 0.030, 0.035, 0.040, 0.046, 0.052, 0.057, 0.063 };
+        // 极限偏差数值格式化（严格保留小数点后 3 位，如 +0.012 / -0.025 / -0.050，避免常规 1 位小数模板四舍五入截断）
+        public static string FormatLimitDeviation3(double mm){
+            if (Math.Abs(mm) < 1e-9) return "0";
+            return (mm > 0 ? "+" : "") + mm.ToString("0.000", CultureInfo.InvariantCulture);
+        }
+
+        public static bool ShaftFitDeviation(string fitClass, double diameterMm, out double upperMm, out double lowerMm){
+            return Iso286Deviation(fitClass, diameterMm, out upperMm, out lowerMm);
+        }
+
         public static double H7Upper(double diameterMm){
             for (int i = 0; i < Band.Length; i++) if (diameterMm <= Band[i] + 1e-9) return IT7[i];
             return double.NaN;
@@ -274,15 +352,19 @@ namespace TianGongCadSuite {
             return "公差 加了 " + pinHoles + " 个定位销孔的 H7 + 位置度 Ø0.03" + (roughness ? "、销孔所在面 Ra3.2" : "") + "（按公司图纸统计的习惯加的，请确认是不是销孔、要不要基准" + (roughness ? " / 粗糙度" : "") + "）";
         }
 
-        // Wave 3 综合单零件智能公差确认提示
+        // Wave 3/4 综合单零件智能公差确认提示（保留原 8 参签名 100% 兼容，新增基准字母与大底板平面度重载）
         public static string SummaryNote(int pinGroups, int pinHoles, int bearingBores, int bearingShafts, int guidePins, bool hasGuideRail, bool hasDatumA, bool hasRoughness){
+            return SummaryNote(pinGroups, pinHoles, bearingBores, bearingShafts, guidePins, hasGuideRail, hasDatumA, hasRoughness, "A", false);
+        }
+        public static string SummaryNote(int pinGroups, int pinHoles, int bearingBores, int bearingShafts, int guidePins, bool hasGuideRail, bool hasDatum, bool hasRoughness, string datumLetter, bool hasLargePlateFlatness){
             var parts = new List<string>();
-            if (pinGroups > 0 && pinHoles > 0) parts.Add(pinHoles + " 个定位销孔 H7/位置度");
+            if (pinGroups > 0 && pinHoles > 0) parts.Add(pinHoles + " 个定位销孔配合/位置度");
             if (bearingBores > 0) parts.Add(bearingBores + " 个轴承孔 H7");
             if (bearingShafts > 0) parts.Add(bearingShafts + " 段轴承轴颈 k6");
-            if (guidePins > 0) parts.Add(guidePins + " 段定位销 g6");
+            if (guidePins > 0) parts.Add(guidePins + " 段定位销配合");
             if (hasGuideRail) parts.Add("导轨安装面平面度");
-            if (hasDatumA) parts.Add("基准 A");
+            else if (hasLargePlateFlatness) parts.Add("大平面平面度");
+            if (hasDatum) parts.Add("基准 " + (string.IsNullOrEmpty(datumLetter) ? "A" : datumLetter));
             if (hasRoughness) parts.Add("配合面粗糙度");
             if (parts.Count == 0) return "";
             return "公差 已按单零件规则自动补充 " + string.Join("、", parts) + "（请人工复核配合与基准）";

@@ -269,19 +269,71 @@ namespace TianGongCadSuite {
             return sum;
         }
 
-        // 型材框架 / 方通焊接框架的坐标落点精简（当原始坐标落点过密时）：
-        // 避免每根方管/铝型材的每一条壁线都打一个坐标，优先保留：
+        // 铝型材框架视图图元净化：
+        //   1. 识别并剔除型材端面正中心的标准挤压内腔圆孔（如 40×40 端面中心 Ø5/Ø6.8 挤压孔：X 与 Y 两侧 ±half 处同时存在端面方框边），
+        //      保留型材侧壁上真正后加工出来的安装孔（仅一侧有 ±half 边，沿型材长度方向贯通无 ±half 端边）；
+        //   2. 剔除型材挤压截面自带的微小外角/槽口圆弧（R≤4.5mm 且扫角<180°），杜绝框架图刷出「28-R2」和端面中心孔冗余坐标。
+        public static List<DwgEdge> FilterProfileFrameEdges(IList<DwgEdge> edges){
+            if (edges == null || edges.Count == 0) return edges == null ? new List<DwgEdge>() : new List<DwgEdge>(edges);
+            double[] stdHalvesM = { 0.010, 0.015, 0.020, 0.0225, 0.025, 0.030, 0.040, 0.045, 0.050 };
+            const double halfTol = 0.0012;
+            var kept = new List<DwgEdge>(edges.Count);
+            foreach (var e in edges) {
+                if (e == null) continue;
+                if (e.Kind == DwgKind.Arc && e.R <= 0.0045 && Math.Abs(e.Sweep) < Math.PI - 0.1) {
+                    continue;
+                }
+                if (e.Kind == DwgKind.Circle && e.R <= 0.0085) {
+                    bool isEndCavity = false;
+                    for (int i = 0; i < stdHalvesM.Length; i++) {
+                        double h = stdHalvesM[i];
+                        if (HasOrthoEdgeNear(edges, true, e.Cx - h, e.Cy, h, halfTol)
+                            && HasOrthoEdgeNear(edges, true, e.Cx + h, e.Cy, h, halfTol)
+                            && HasOrthoEdgeNear(edges, false, e.Cy - h, e.Cx, h, halfTol)
+                            && HasOrthoEdgeNear(edges, false, e.Cy + h, e.Cx, h, halfTol)) {
+                            isEndCavity = true;
+                            break;
+                        }
+                    }
+                    if (isEndCavity) continue;
+                }
+                kept.Add(e);
+            }
+            return kept.Count > 0 ? kept : new List<DwgEdge>(edges);
+        }
+
+        static bool HasOrthoEdgeNear(IList<DwgEdge> edges, bool vertical, double targetCoord, double perpCenter, double halfSpan, double tol){
+            foreach (var e in edges) {
+                if (e == null || e.Kind != DwgKind.Line) continue;
+                if (vertical ? !e.IsVertical : !e.IsHorizontal) continue;
+                double c = vertical ? e.X1 : e.Y1;
+                if (Math.Abs(c - targetCoord) > tol) continue;
+                double lo = vertical ? Math.Min(e.Y1, e.Y2) : Math.Min(e.X1, e.X2);
+                double hi = vertical ? Math.Max(e.Y1, e.Y2) : Math.Max(e.X1, e.X2);
+                if (perpCenter >= lo - halfSpan * 0.6 && perpCenter <= hi + halfSpan * 0.6) return true;
+            }
+            return false;
+        }
+
+        // 型材框架 / 方通焊接框架的坐标落点精简：
+        // 避免每根方管/铝型材的每一条壁线与 T 型槽线都打一个坐标（即便原始落点数 ≤ maxTargets 也必须过滤内部 T 槽线与双壁线），优先保留：
         //   1. 外形两端（总长/总宽/总高）与统一 3D 基准 0；
-        //   2. 全部孔心（安装孔位）；
-        //   3. 跨度最长的主轮廓梁外缘（过滤掉成对壁厚线和密集 T 型槽内部条纹，默认收紧到 ≤ maxTargets 个清爽坐标）。
+        //   2. 全部有效安装孔心；
+        //   3. 跨度最长的主轮廓横梁/立柱单侧基准外缘（当已知铝型材截面宽度 profileSectionM 如 40mm 时，每根横梁只标靠近基准的一侧外缘，与人图 0/980/1980/3980 完全一致）。
         public static List<DwgTarget> SimplifyFrameTargets(List<DwgTarget> targets, IList<DwgEdge> edges, bool horizontal, double[] viewBox, double? forcedOrigin, int maxTargets){
-            if (targets == null || targets.Count <= maxTargets) return targets;
+            return SimplifyFrameTargets(targets, edges, horizontal, viewBox, forcedOrigin, maxTargets, 0.0);
+        }
+
+        public static List<DwgTarget> SimplifyFrameTargets(List<DwgTarget> targets, IList<DwgEdge> edges, bool horizontal, double[] viewBox, double? forcedOrigin, int maxTargets, double profileSectionM){
+            if (targets == null || targets.Count <= 2) return targets;
             if (viewBox == null || viewBox.Length < 4) return targets;
             double lo = horizontal ? viewBox[0] : viewBox[1];
             double hi = horizontal ? viewBox[2] : viewBox[3];
             double perpSpan = horizontal ? (viewBox[3] - viewBox[1]) : (viewBox[2] - viewBox[0]);
             double axisSpan = hi - lo;
+            if (axisSpan < 1e-4) return targets;
             const double tol = 1e-4;
+            double originRef = forcedOrigin.HasValue ? forcedOrigin.Value : lo;
 
             // 1. 必保项：外形两端 + 统一基准 0；孔心过多时（如大型焊接框架 30 处局部安装板孔）按主梁空间簇精简，细节留给局部放大详图
             var essential = new List<DwgTarget>();
@@ -297,30 +349,56 @@ namespace TianGongCadSuite {
             }
 
             // 孔心数量合适时全部保留；超过 maxTargets - 4 时合并同安装板近邻孔心（< 12mm），保持总视图清爽
-            double holeGap = holes.Count > maxTargets - 4 ? Math.Max(0.015, axisSpan * 0.015) : 0;
+            double holeGap = (maxTargets > 4 && holes.Count > maxTargets - 4) ? Math.Max(0.015, axisSpan * 0.015) : 0;
             foreach (var h in holes.OrderBy(x => x.Coord)) {
                 if (holeGap > 0 && essential.Any(r => Math.Abs(r.Coord - h.Coord) < holeGap)) continue;
                 essential.Add(h);
             }
 
-            // 2. 剔除紧挨着已保留坐标的型材 T 型槽/壁厚碎线（在框架尺度下，距主边 < 15mm 且无孔的短线大多是槽壁/管壁）
-            //    只保留足够长的主梁/安装板边（累计共线长度 ≥ 12% 垂直跨度），按累计共线长度降序择优补齐到 maxTargets
-            var scored = new List<KeyValuePair<DwgTarget, double>>();
+            // 2. 剔除紧挨着已保留坐标的型材 T 型槽/壁厚碎线：
+            //    · 正交主梁/端板边：累计共线长度 ≥ min(20mm, 12% 垂直跨度)，同长度优先保留靠近基准 0 的单侧外缘（如 980 优先于 1020）；
+            //    · 结构斜撑 / 焊接角筋板斜向搭接折点（KeyPoint 且斜线长 ≥ 18mm）：直接纳入候选（保留 45° 斜撑 228.28/3791.72 与角筋板 90）。
+            double minOrthoLen = Math.Min(0.020, perpSpan * 0.12);
+            var scored = new List<Tuple<DwgTarget, double, bool>>();
             foreach (var t in others) {
                 if (t.Edge == null || t.Edge.Kind != DwgKind.Line) continue;
+                bool isSlantTransition = t.KeyPoint && !t.Edge.IsHorizontal && !t.Edge.IsVertical;
+                if (isSlantTransition) {
+                    if (t.Edge.Length < 0.018) continue;
+                    scored.Add(Tuple.Create(t, Math.Round(t.Edge.Length * 1000.0), true));
+                    continue;
+                }
                 double totalLen = SumParallelLengthAt(edges, !horizontal, t.Coord, tol);
-                if (totalLen < perpSpan * 0.12) continue;
-                scored.Add(new KeyValuePair<DwgTarget, double>(t, totalLen));
+                if (totalLen < minOrthoLen) continue;
+                // 量化到 1mm 长度桶，使同一根 40×40 横梁两侧等长外缘按距基准由近及远稳定择一
+                double bucketLen = Math.Round(totalLen * 1000.0);
+                scored.Add(Tuple.Create(t, bucketLen, false));
             }
 
             var result = new List<DwgTarget>(essential);
-            double minGap = Math.Max(0.008, axisSpan * 0.015); // 同一主梁壁厚 4~8mm 不重复双标
-            foreach (var kv in scored.OrderByDescending(x => x.Value)) {
-                if (result.Count >= maxTargets) break;
-                double c = kv.Key.Coord;
-                // 跳过贴近已有坐标的管壁厚度/T 槽内线
-                if (result.Any(r => Math.Abs(r.Coord - c) < minGap)) continue;
-                result.Add(kv.Key);
+            // 单层平面铝型材架的厚度向侧视图（如 1280×580×40 框架的 40mm 厚度向）：跨度等于单根型材截面宽，内部 15/25 全是 T 槽线，仅保 0 与 40（及真实孔心）
+            if (profileSectionM >= 0.015 && axisSpan <= profileSectionM + 0.003) {
+                return result.OrderBy(t => t.Coord).ToList();
+            }
+            // 焊接方管骨架：仅滤除 ≤7.5mm 的管壁内壁/外圆角切线，绝不按 axisSpan*0.016 放大以免误吞 10~20mm 顶板/底板厚度（如 0/10/910/920）；
+            // 铝型材框架：正交双梁壁按截面宽 profileSectionM+2mm 合并单边，45° 斜撑尖角折点只需保持 ≥18mm 净距即可保留。
+            double orthoGap = 0.0075;
+            if (profileSectionM >= 0.015 && axisSpan >= profileSectionM * 2.5) {
+                orthoGap = Math.Max(orthoGap, profileSectionM + 0.002);
+            }
+            // 45° 斜切铝型材斜撑端面在正投影上投影宽达 profileSectionM * √2（如 40×40 斜撑斜口带 4 条平行 T 槽棱线跨 ~56.6mm）：
+            // 对主轮廓端面保持 ≥18mm 净距即可保留角撑，但相邻斜撑过渡点之间按 1.48×截面宽去重，只留最长外侧斜撑主棱（与人图 228.28 / 3791.72 完全一致）。
+            double slantSelfGap = profileSectionM >= 0.015 ? Math.Max(0.018, profileSectionM * 1.48) : 0.018;
+            var keptSlants = new List<double>();
+            int cap = maxTargets > 2 ? maxTargets : 16;
+            foreach (var item in scored.OrderByDescending(x => x.Item2).ThenBy(x => Math.Abs(x.Item1.Coord - originRef)).ThenBy(x => x.Item1.Coord)) {
+                if (result.Count >= cap) break;
+                double c = item.Item1.Coord;
+                double reqGap = item.Item3 ? 0.018 : orthoGap;
+                if (result.Any(r => Math.Abs(r.Coord - c) < reqGap)) continue;
+                if (item.Item3 && keptSlants.Any(sc => Math.Abs(sc - c) < slantSelfGap)) continue;
+                result.Add(item.Item1);
+                if (item.Item3) keptSlants.Add(c);
             }
             return result.OrderBy(t => t.Coord).ToList();
         }

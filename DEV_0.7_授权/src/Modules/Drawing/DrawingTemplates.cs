@@ -25,20 +25,47 @@ namespace TianGongCadSuite {
         public bool AutoMultiSheet = true;      // 底面/背面/右端面盲孔与斜孔溢出自动建第 2 页
 
         // Wave 3 单零件智能公差子开关（可在「公差规则…」小弹窗里逐项开关）
-        public bool TolPinHoles = true;         // 定位销孔 H7 + ⌖Ø0.03
+        public bool TolPinHoles = true;         // 定位销孔 H7 + ⌖Ø0.03（大跨距/非金属/钣金自动按规范门控）
         public bool TolBearings = true;         // 轴承孔 H7 / 轴承轴颈 k6 + 同轴度 + Ra1.6
-        public bool TolGuideRails = true;       // 导轨安装面基准 A + 平面度 + 靠山垂直度 + Ra3.2
-        public bool TolDatumsAndGdt = true;     // 基准 A/B 与关联平行度 / 垂直度 / 同轴度
+        public bool TolGuideRails = true;       // 导轨安装面基准 + 平面度 + 靠山垂直度 + Ra3.2
+        public bool TolDatumsAndGdt = true;     // 基准 A/B（自动避开剖面字母）与平行度 / 垂直度 / 同轴度 / 大底板平面度
         public bool TolRoughness = true;        // 配合面粗糙度 Ra3.2 / Ra1.6
-    }
 
-    public sealed class DrawingOutcome {
-        public string Model, Output, Sheet = "", Scale = "", Style = "";
-        public bool Ok;
-        public int Views, Dimensions, Failed, Holes, HoleCallouts, Radii;
-        public int Required, Covered;            // 完成度：要标的落点 / 标上的（见 DrawingCoverage）
-        public readonly List<string> Notes = new List<string>();
-        public double Completeness { get { return Required == 0 ? 1 : (double)Covered / Required; } }
+        // Wave 4 绘图规范与交付门禁开关（参考 my-cad-standards）
+        public bool AutoTechRequirements = true; // 按零件大类自动生成/净化技术要求（薄板去 C1、焊接件附焊高对照表）
+        public bool StandardsAudit = true;       // 启用盲孔退刀/铝件旋合深/材质表面处理自洽/钣金刨槽红线/标题栏断链审计
+        public bool ExportSameDirPdf = false;    // 同步在模型同目录导出同名 PDF（与 PdfDir 兼容）
+        public bool ExportSheetMetalDxf = false; // 钣金件同步导出 1:1 纯展开轮廓 DXF（同名同目录）
+
+        // 统一从持久化配置（Choices）加载全部一键出图开关（供 DrawingForm 与出图清单工作台「一键补出图」共用，确保行为 100% 一致）
+        public static DrawingOptions LoadFromChoices(string templateOverride = null){
+            bool multi = LoadChoiceFlag("drawing.automultisheet", true);
+            string tpl = templateOverride != null ? templateOverride.Trim() : DrawingTemplates.GetSavedCustomTemplate();
+            string style = DrawingStyleRules.NormalizePreferredStyle(
+                Choices.Get("drawing.dimstyle", DrawingStyleRules.DefaultDimensionStyle));
+            return new DrawingOptions {
+                TemplatePath = tpl,
+                DimensionStyle = style,
+                AutoBreakView = LoadChoiceFlag("drawing.autobreak", true),
+                AutoHoleTable = LoadChoiceFlag("drawing.autoholetable", true),
+                AutoDetailView = multi,
+                AutoMultiSheet = multi,
+                TolPinHoles = LoadChoiceFlag("drawing.tol.pin", true),
+                TolBearings = LoadChoiceFlag("drawing.tol.bearing", true),
+                TolGuideRails = LoadChoiceFlag("drawing.tol.rail", true),
+                TolDatumsAndGdt = LoadChoiceFlag("drawing.tol.gdt", true),
+                TolRoughness = LoadChoiceFlag("drawing.tol.rough", true),
+                AutoTechRequirements = LoadChoiceFlag("drawing.autotechreq", true),
+                StandardsAudit = LoadChoiceFlag("drawing.stdaudit", true),
+                ExportSameDirPdf = LoadChoiceFlag("drawing.exportpdf", false),
+                ExportSheetMetalDxf = LoadChoiceFlag("drawing.exportsheetdxf", false)
+            };
+        }
+
+        static bool LoadChoiceFlag(string key, bool defVal){
+            string s = Choices.Get(key, defVal ? "1" : "0");
+            return !string.Equals(s, "0", StringComparison.Ordinal);
+        }
     }
 
     // 找公司模板：默认优先用随插件分发的 A4-SK图纸+.dft（再查天工已配置模板目录 / 安装目录 Template\SK先惠\A4-SK图纸+.dft），

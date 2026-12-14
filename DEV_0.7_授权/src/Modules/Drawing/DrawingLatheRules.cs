@@ -216,11 +216,17 @@ namespace TianGongCadSuite {
                 double len = ts[i + 1].Coord - ts[i].Coord;
                 if (len > bestLen + 1e-9) { bestLen = len; skipSeg = i; }
             }
+            int maxInnerLayer = 0;
+            bool hasMultiInner = (n - 2) >= 2;
             for (int i = 0; i < n - 1; i++) {
                 if (i == skipSeg) continue;
-                spans.Add(new LatheLinearSpan { From = ts[i], To = ts[i + 1], IsOverall = false, Layer = 0 });
+                double segLen = ts[i + 1].Coord - ts[i].Coord;
+                // 多段相邻轴向台阶含 <10mm 窄卡簧槽/退刀槽宽（如 1.95mm 槽宽紧邻 44.5mm/59.5mm 段长）时自动升至第 1 层错层排布，杜绝外折文字与邻段数字碰撞
+                int layer = (hasMultiInner && segLen < 0.010) ? 1 : 0;
+                if (layer > maxInnerLayer) maxInnerLayer = layer;
+                spans.Add(new LatheLinearSpan { From = ts[i], To = ts[i + 1], IsOverall = false, Layer = layer });
             }
-            spans.Add(new LatheLinearSpan { From = ts[0], To = ts[n - 1], IsOverall = true, Layer = 1 });
+            spans.Add(new LatheLinearSpan { From = ts[0], To = ts[n - 1], IsOverall = true, Layer = maxInnerLayer + 1 });
             return spans;
         }
     }

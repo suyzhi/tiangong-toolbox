@@ -420,6 +420,128 @@ namespace TianGongCadSuite {
 
             VerifyQuickBomMemoryAndCodeRequestSelection(modelDir);
             VerifyLineupExportPanelHiddenRefresh();
+            VerifyDrawingOptionsForwardingAndBatchFilter();
+        }
+
+        static void VerifyDrawingOptionsForwardingAndBatchFilter() {
+            string choicesPath = SettingsFile.PathOf("choices.tsv");
+            string choicesDir = Path.GetDirectoryName(choicesPath);
+            bool hadChoices = File.Exists(choicesPath);
+            byte[] origChoicesBytes = hadChoices ? File.ReadAllBytes(choicesPath) : null;
+            int prevGate = TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride;
+
+            Type ct = typeof(Choices);
+            object syncObj = ct.GetField("sync", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            object writeSyncObj = ct.GetField("writeSync", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            FieldInfo fCache = ct.GetField("cache", BindingFlags.Static | BindingFlags.NonPublic);
+            FieldInfo fDirty = ct.GetField("dirty", BindingFlags.Static | BindingFlags.NonPublic);
+            FieldInfo fTimer = ct.GetField("flushTimer", BindingFlags.Static | BindingFlags.NonPublic);
+
+            Action resetChoicesCache = delegate() {
+                lock (syncObj) {
+                    var tm = fTimer.GetValue(null) as System.Threading.Timer;
+                    if (tm != null) {
+                        try { tm.Dispose(); } catch { }
+                        fTimer.SetValue(null, null);
+                    }
+                    fDirty.SetValue(null, false);
+                    fCache.SetValue(null, null);
+                }
+            };
+
+            try {
+                lock (writeSyncObj) {
+                    resetChoicesCache();
+                    if (!string.IsNullOrEmpty(choicesDir) && !Directory.Exists(choicesDir)) Directory.CreateDirectory(choicesDir);
+                    if (File.Exists(choicesPath)) File.Delete(choicesPath);
+                    SettingsFile.ClearUnreadable(choicesPath);
+                }
+                TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride = -1;
+
+                Choices.Set("drawing.template", @"C:\saved\A4-Custom.dft");
+                Choices.Set("drawing.dimstyle", "A3-国标-水平");
+                Choices.Set("drawing.autobreak", "0");
+                Choices.Set("drawing.autoholetable", "0");
+                Choices.Set("drawing.automultisheet", "0");
+                Choices.Set("drawing.tol.pin", "0");
+                Choices.Set("drawing.tol.bearing", "0");
+                Choices.Set("drawing.tol.rail", "0");
+                Choices.Set("drawing.tol.gdt", "0");
+                Choices.Set("drawing.tol.rough", "0");
+                Choices.Set("drawing.autotechreq", "0");
+                Choices.Set("drawing.stdaudit", "0");
+                Choices.Set("drawing.exportpdf", "1");
+                Choices.Set("drawing.exportsheetdxf", "1");
+
+                var loaded = DrawingOptions.LoadFromChoices(@"C:\custom\A3-SK.dft");
+                Check(loaded.TemplatePath == @"C:\custom\A3-SK.dft"
+                    && loaded.DimensionStyle == "A3-国标-水平"
+                    && !loaded.AutoBreakView
+                    && !loaded.AutoHoleTable
+                    && !loaded.AutoDetailView
+                    && !loaded.AutoMultiSheet
+                    && !loaded.TolPinHoles
+                    && !loaded.TolBearings
+                    && !loaded.TolGuideRails
+                    && !loaded.TolDatumsAndGdt
+                    && !loaded.TolRoughness
+                    && !loaded.AutoTechRequirements
+                    && !loaded.StandardsAudit
+                    && loaded.ExportSameDirPdf
+                    && loaded.ExportSheetMetalDxf,
+                    "DrawingOptions.LoadFromChoices forwards all persisted Wave2/Wave3/Wave4 flags to QuickBomForm");
+
+                var loadedSavedTpl = DrawingOptions.LoadFromChoices();
+                Check(loadedSavedTpl.TemplatePath == @"C:\saved\A4-Custom.dft",
+                    "DrawingOptions.LoadFromChoices uses persisted drawing.template when no override is supplied");
+            } finally {
+                TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride = prevGate;
+                lock (writeSyncObj) {
+                    resetChoicesCache();
+                    if (hadChoices) {
+                        if (!string.IsNullOrEmpty(choicesDir) && !Directory.Exists(choicesDir)) Directory.CreateDirectory(choicesDir);
+                        File.WriteAllBytes(choicesPath, origChoicesBytes);
+                    } else {
+                        if (File.Exists(choicesPath)) File.Delete(choicesPath);
+                    }
+                    SettingsFile.ClearUnreadable(choicesPath);
+                }
+            }
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "tg-ux-dwgbatch-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try {
+                string fAsm = Path.Combine(tmpDir, "SK26.01-SD-15-009.asm");
+                string fSub1 = Path.Combine(tmpDir, "SK26.01-SD-15-009-1.par");
+                string fSub2 = Path.Combine(tmpDir, "SK26.01-SD-15-009_2.par");
+                string fPart = Path.Combine(tmpDir, "SK26.01-SD-15-014.par");
+                string fFrame = Path.Combine(tmpDir, "框架_1.asm");
+                foreach (var fp in new[] { fAsm, fSub1, fSub2, fPart, fFrame }) File.WriteAllText(fp, "");
+
+                using (var df = new DrawingForm(null)) {
+                    int added = df.TestAddFiles(new[] { fAsm, fSub1, fSub2, fPart }, false);
+                    Check(added == 4 && df.TestVisibleCount == 4 && df.TestCheckedCount == 2,
+                        "DrawingForm folder/batch add checks weldment .asm + independent part (2) and unchecks internal weld sub-pieces (got checked=" + df.TestCheckedCount + ")");
+                }
+
+                // 分批拖入子目录零件后再拖入父焊件 .asm（无视添加先后顺序，自动回溯取消焊件拆分下料子件，同时保留用户显式添加项）
+                string subDir = Path.Combine(tmpDir, "sub");
+                Directory.CreateDirectory(subDir);
+                string fSubDirPart = Path.Combine(subDir, "SK26.01-SD-15-025-1.par");
+                string fExplicit = Path.Combine(subDir, "客户特指件.par");
+                string fAsm025 = Path.Combine(tmpDir, "SK26.01-SD-15-025.asm");
+                foreach (var fp in new[] { fSubDirPart, fExplicit, fAsm025 }) File.WriteAllText(fp, "");
+                using (var df2 = new DrawingForm(null)) {
+                    df2.TestAddFiles(new[] { fExplicit }, true);
+                    df2.TestAddFiles(new[] { fSubDirPart, fPart }, false);
+                    Check(df2.TestCheckedCount == 3, "before parent weldment .asm arrives, sub-piece is tentatively checked");
+                    df2.TestAddFiles(new[] { fAsm025 }, false);
+                    Check(df2.TestVisibleCount == 4 && df2.TestCheckedCount == 3,
+                        "after parent weldment 025.asm is appended, 025-1.par is unchecked while explicit item + 025.asm + 014.par (3) stay checked (got " + df2.TestCheckedCount + ")");
+                }
+            } finally {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
         }
 
         static void VerifyLineupExportPanelHiddenRefresh() {

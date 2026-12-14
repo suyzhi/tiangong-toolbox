@@ -30,7 +30,23 @@ namespace TianGongCadSuite {
                     if (!Wanted(a.EdgeType) || IsHidden(a)) continue;
                     double x, y, sx, sy, ex, ey; a.GetCenterPoint(out x, out y); a.GetStartPoint(out sx, out sy); a.GetEndPoint(out ex, out ey);
                     double sweep = 0; try { sweep = a.SweepAngle; } catch { }
-                    var e = DwgEdge.Arc(x, y, a.Radius, sweep, sx, sy, ex, ey); e.Tag = a; r.Add(e);
+                    var e = DwgEdge.Arc(x, y, a.Radius, sweep, sx, sy, ex, ey);
+                    // 旋转/折叠视图中 180° 半圆弧的 DVArc2d.SweepAngle 偶发携带三维参数反向符号，导致腰孔两头半圆弧顶朝内反判；
+                    // 用天工渲染图元真实的 2D Range 包围盒校准弧中点朝向，使腰孔识别、R 引线锚点与视图外框 100% 免疫扫角反号。
+                    try {
+                        double rx0, ry0, rx1, ry1;
+                        a.Range(out rx0, out ry0, out rx1, out ry1);
+                        double tol = Math.Max(1e-5, e.R * 0.12);
+                        var mp = DrawingPlan.ArcMidpoint(e);
+                        bool posIn = mp[0] >= rx0 - tol && mp[0] <= rx1 + tol && mp[1] >= ry0 - tol && mp[1] <= ry1 + tol;
+                        if (!posIn) {
+                            var rev = DwgEdge.Arc(x, y, a.Radius, -sweep, sx, sy, ex, ey);
+                            var mn = DrawingPlan.ArcMidpoint(rev);
+                            bool negIn = mn[0] >= rx0 - tol && mn[0] <= rx1 + tol && mn[1] >= ry0 - tol && mn[1] <= ry1 + tol;
+                            if (negIn) e.Sweep = -sweep;
+                        }
+                    } catch { }
+                    e.Tag = a; r.Add(e);
                 }
             } catch (Exception e) { Log.Write("DrawingViewRead.Arcs", e); }
             return r;

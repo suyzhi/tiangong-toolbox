@@ -200,11 +200,11 @@ namespace TianGongCadSuite {
         public static bool ShouldBreakNarrowLinearText(double valueM, double scale, string valueText){
             double paperSpan = Math.Abs(valueM) * Math.Max(scale, 1e-9);
             double textW = EstimateValueWidth(valueText);
-            return paperSpan < textW + 0.0022;
+            return paperSpan < textW + 0.0040;
         }
 
         public static double NarrowLinearBreakDistance(string valueText){
-            return Math.Max(0.0055, 0.0035 + EstimateValueWidth(valueText) * 0.65);
+            return Math.Max(0.0065, 0.0052 + EstimateValueWidth(valueText) * 0.72);
         }
 
         // 半径标注箭头方向判定（AddRadius）：

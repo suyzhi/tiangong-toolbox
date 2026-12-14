@@ -271,9 +271,8 @@ namespace TianGongCadSuite {
                     Ref(v, a.Edge.Tag), pa[0], pa[1], 0, a.KeyPoint,
                     Ref(v, b.Edge.Tag), pb[0], pb[1], 0, b.KeyPoint);
                 EnsureStyle(d, StyleName);
-                d.SetOrientation(run.Horizontal ? S.DimensionOrientationConstants.igOrientationHorizontal : S.DimensionOrientationConstants.igOrientationVertical);
                 double expected = Math.Abs(b.Coord - a.Coord);
-                if (expected > 1e-6 && Math.Abs(d.Value - expected) > Math.Max(1e-4, expected * 0.02)) {
+                if (!TryAlignLinearMeasurement(d, run.Horizontal, expected, !a.KeyPoint && !b.KeyPoint)) {
                     try { d.Delete(); } catch { }
                     return false;
                 }
@@ -284,7 +283,7 @@ namespace TianGongCadSuite {
                 else want = run.LowSide ? Math.Min(pa[0], pb[0]) - targetCoord : targetCoord - Math.Max(pa[0], pb[0]);
                 if (want < 0.005) want = 0.0075;
                 PlaceLinearOutside(d, want, cbox, targetCoord, run.Horizontal, run.LowSide);
-                ApplyLinearTerminator(d, scale);
+                ApplyLinearTerminator(d, scale, cbox, run.Horizontal, false);
                 if (UnbrokenTempMode) tempLinearDims.Add(d);
                 Created++; Occupy(d);
                 return true;
@@ -295,8 +294,9 @@ namespace TianGongCadSuite {
             }
         }
 
-        // 线性尺寸端符优化：窄跨度翻转端符让两个箭头从外朝里指（-->| 4 |<--），极窄跨度顺带把数字移到单侧箭头外
-        static void ApplyLinearTerminator(S.Dimension d, double scale){
+        // 线性尺寸端符优化：窄跨度翻转端符让两个箭头从外朝里指（-->| 4 |<--），极窄跨度顺带把数字移到单侧箭头外；
+        // 竖直尺寸若位于俯视图左侧（紧邻上方主视图），优先向下侧引出数字，避免文字向上冲入主视图轮廓或延伸线。
+        static void ApplyLinearTerminator(S.Dimension d, double scale, double[] cbox = null, bool horizontal = true, bool preferBreakLow = false){
             if (d == null) return;
             try {
                 string valText = Math.Round(d.Value * 1000.0, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
@@ -304,8 +304,23 @@ namespace TianGongCadSuite {
                     d.TerminatorPosition = true;
                     if (DrawingStyleRules.ShouldBreakNarrowLinearText(d.Value, scale, valText)) {
                         try {
-                            d.BreakPosition = S.DimBreakPositionConstants.igDimBreakRight;
-                            d.BreakDistance = DrawingStyleRules.NarrowLinearBreakDistance(valText);
+                            double bDist = DrawingStyleRules.NarrowLinearBreakDistance(valText);
+                            var firstSide = preferBreakLow
+                                ? S.DimBreakPositionConstants.igDimBreakLeft
+                                : S.DimBreakPositionConstants.igDimBreakRight;
+                            var altSide = preferBreakLow
+                                ? S.DimBreakPositionConstants.igDimBreakRight
+                                : S.DimBreakPositionConstants.igDimBreakLeft;
+                            d.BreakPosition = firstSide;
+                            d.BreakDistance = bDist;
+                            if (!horizontal && cbox != null && cbox.Length >= 4) {
+                                double x0, y0, x1, y1;
+                                d.Range(out x0, out y0, out x1, out y1);
+                                if ((preferBreakLow && y1 > cbox[3] + 0.004) || (!preferBreakLow && y0 < 0.044)) {
+                                    d.BreakPosition = altSide;
+                                    d.BreakDistance = bDist;
+                                }
+                            }
                         } catch { }
                     }
                 }
@@ -331,6 +346,35 @@ namespace TianGongCadSuite {
             return pen + Math.Abs(x1 - targetCoord);
         }
 
+        // 对齐线性尺寸测量方向：当测量两条平行直线边（preferImplied=true）时优先采用 igDimAxisModeImplied，
+        // 避免天工 225 在 igDimAxisModeDefault 水平尺寸上出现 COM Range 与 PDF 渲染器 TrackDistance Y 符号反向的问题。
+        static bool TryAlignLinearMeasurement(S.Dimension d, bool horizontal, double expected, bool preferImplied = false){
+            if (d == null) return false;
+            var pri = horizontal ? S.DimensionOrientationConstants.igOrientationHorizontal : S.DimensionOrientationConstants.igOrientationVertical;
+            var alt = horizontal ? S.DimensionOrientationConstants.igOrientationVertical : S.DimensionOrientationConstants.igOrientationHorizontal;
+            double tol = expected > 1e-6 ? Math.Max(1.5e-4, expected * 0.02) : 1.5e-4;
+            if (preferImplied && expected > 1e-6) {
+                try { d.MeasurementAxisEx = S.DimAxisModeConstants.igDimAxisModeImplied; d.MeasurementAxisDirection = true; } catch { }
+                if (Math.Abs(d.Value - expected) <= tol) return true;
+                try { d.MeasurementAxisDirection = false; } catch { }
+                if (Math.Abs(d.Value - expected) <= tol) return true;
+                try { d.MeasurementAxisEx = S.DimAxisModeConstants.igDimAxisModeDefault; } catch { }
+            }
+            try { d.SetOrientation(pri); } catch { }
+            if (expected <= 1e-6) return true;
+            if (Math.Abs(d.Value - expected) <= tol) return true;
+            if (!preferImplied) {
+                try { d.MeasurementAxisEx = S.DimAxisModeConstants.igDimAxisModeImplied; d.MeasurementAxisDirection = true; } catch { }
+                if (Math.Abs(d.Value - expected) <= tol) return true;
+                try { d.MeasurementAxisDirection = false; } catch { }
+                if (Math.Abs(d.Value - expected) <= tol) return true;
+            }
+            try { d.MeasurementAxisEx = S.DimAxisModeConstants.igDimAxisModeDefault; d.SetOrientation(alt); } catch { }
+            if (Math.Abs(d.Value - expected) <= tol) return true;
+            try { d.SetOrientation(pri); } catch { }
+            return Math.Abs(d.Value - expected) <= tol;
+        }
+
         // 闭环校准线性/直径尺寸的 TrackDistance，确保尺寸线与数字严格落在视图轮廓外侧 targetCoord 处且严守图框边界：
         // 限制最大 TrackDistance 并对越出图框或垂直/水平方向异常飘飞的尺寸施加重罚，彻底杜绝尺寸线冲出 A3/A4 图框。
         void PlaceLinearOutside(S.Dimension d, double want, double[] cbox, double targetCoord, bool horizontal, bool lowSide, double maxTrackLimit = 0.048){
@@ -339,7 +383,8 @@ namespace TianGongCadSuite {
             double sh = Space != null ? Space.SheetH : 0.297;
             double viewH = Math.Max(0.010, cbox[3] - cbox[1]);
             double viewW = Math.Max(0.010, cbox[2] - cbox[0]);
-            double trackCap = Math.Max(0.048, maxTrackLimit);
+            double span = horizontal ? (cbox[3] - cbox[1]) : (cbox[2] - cbox[0]);
+            double trackCap = Math.Max(Math.Max(0.048, maxTrackLimit), span + 0.028);
             Func<double, double> evalTrack = tr => {
                 d.TrackDistance = tr;
                 double x0, y0, x1, y1; d.Range(out x0, out y0, out x1, out y1);
@@ -356,19 +401,30 @@ namespace TianGongCadSuite {
                     if (kc > 0) {
                         double tx, ty, tz; F.KeyPointType kt; int hh;
                         d.GetKeyPoint(kc - 1, out tx, out ty, out tz, out kt, out hh);
-                        if (DrawingStyleRules.IsTextInsideView(tx, ty, cbox, horizontal, lowSide, 0.0012)) err += 2.0;
+                        if (Math.Abs(tx) > 1e-6 || Math.Abs(ty) > 1e-6) {
+                            if (DrawingStyleRules.IsTextInsideView(tx, ty, cbox, horizontal, lowSide, 0.0015)) err += 12.0;
+                            double textCoord = horizontal ? ty : tx;
+                            err += Math.Abs(textCoord - targetCoord) * 0.65;
+                        }
                     }
                 } catch { }
                 return err;
             };
             Func<double> readActual = () => {
+                try {
+                    int kc = d.KeyPointCount;
+                    if (kc > 0) {
+                        double tx, ty, tz; F.KeyPointType kt; int hh;
+                        d.GetKeyPoint(kc - 1, out tx, out ty, out tz, out kt, out hh);
+                        if (Math.Abs(tx) > 1e-6 || Math.Abs(ty) > 1e-6) return horizontal ? ty : tx;
+                    }
+                } catch { }
                 double x0, y0, x1, y1; d.Range(out x0, out y0, out x1, out y1);
                 return horizontal ? (lowSide ? y0 : y1) : (lowSide ? x0 : x1);
             };
-            double span = horizontal ? (cbox[3] - cbox[1]) : (cbox[2] - cbox[0]);
             double clampedWant = Math.Min(trackCap, Math.Max(0.005, want));
             double halfSpan = Math.Min(trackCap * 0.70, span * 0.55);
-            double fullSpan = Math.Min(trackCap, span);
+            double fullSpan = Math.Min(trackCap, span + 0.012);
             double bestTrack = clampedWant, bestErr = double.MaxValue;
             foreach (double tr in new[] { clampedWant, -clampedWant, clampedWant + halfSpan, -(clampedWant + halfSpan), clampedWant + fullSpan, -(clampedWant + fullSpan) }) {
                 try {
@@ -398,6 +454,7 @@ namespace TianGongCadSuite {
                 } catch { }
             }
             try { d.TrackDistance = bestTrack; } catch { }
+            try { double fx0, fy0, fx1, fy1; d.Range(out fx0, out fy0, out fx1, out fy1); } catch { }
         }
 
         // 校验新建尺寸是否合法落在图框内部（未冲出纸张边界、未发生异常跨页飞线）
@@ -450,27 +507,45 @@ namespace TianGongCadSuite {
         }
         public S.Dimension LastCallout;   // 刚建的孔标注（加公差、位置度框用）
 
-        // ---- 公差（0.11.1，规矩见 DrawingTolerance）----
-        // 孔标注加 H7，显示成「Ø6 H7(+0.012/0)」。和人图里的 H7 尺寸属性一模一样的设法（探针 7c）：
-        // 标准配合 = true + 孔公差带 H7 + 公差符号 H7 + 显示类型 ClassPlusMinus，上下偏差天工自己按标准算。
-        // 少了 PrimaryToleranceSymbol 图上只有 Ø6.6、偏差读不出（探针 7）。万一标准表算不出，就自己写 H7 的数值
-        public bool Fit(S.Dimension d, double diameterMm){
-            if (d == null) return false;
+        // ---- 公差（0.11.1 / Wave 4，规矩见 DrawingTolerance 与 DrawingStandardsRules）----
+        // 确保极限配合偏差按 3 位小数显示（防止自定义模板默认 1~2 位小数把 +0.012 / -0.025 截断成 +0.0）
+        static void EnforceTolDecimal3(S.Dimension d){
+            if (d == null) return;
             try {
+                var st = d.Style;
+                if (st != null) st.PrimaryLinearToleranceDecimalRoundOff = S.DimDecimalRoundOffTypeConstants.igDimStyleDecimal_3;
+            } catch { }
+        }
+
+        // 孔标注加公差带（默认 H7，大跨距/非金属放宽支持 H8 等），显示成「Ø6 H7(+0.012/0)」。
+        // 和人图里的 H7 尺寸属性一模一样的设法（探针 7c）：
+        // 标准配合 = true + 孔公差带 + 公差符号 + 显示类型 ClassPlusMinus，上下偏差天工自己按标准算。
+        // 少了 PrimaryToleranceSymbol 图上只有 Ø6.6、偏差读不出（探针 7）。万一标准表算不出，按 ISO 286 查表兜底 3 位小数。
+        public bool Fit(S.Dimension d, double diameterMm){
+            return Fit(d, DrawingTolerance.PinFit, diameterMm);
+        }
+        public bool Fit(S.Dimension d, string fitClass, double diameterMm){
+            if (d == null || string.IsNullOrEmpty(fitClass)) return false;
+            try {
+                bool isHole = char.IsUpper(fitClass[0]);
                 d.UseStandardLimitAndFitTolerance = true;
-                d.HoleClassString = DrawingTolerance.PinFit;
-                d.PrimaryToleranceSymbol = DrawingTolerance.PinFit;
+                if (isHole) d.HoleClassString = fitClass; else d.ShaftClassString = fitClass;
+                d.PrimaryToleranceSymbol = fitClass;
                 d.DisplayType = S.DimDispTypeConstants.igDimDisplayTypeClassPlusMinus;
+                EnforceTolDecimal3(d);
                 string up = ""; try { up = d.PrimaryUpperTolerance ?? ""; } catch { }
                 if (up.Length == 0) {
-                    d.UseStandardLimitAndFitTolerance = false;
-                    d.PrimaryUpperTolerance = "+" + DrawingTolerance.H7Upper(diameterMm).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
-                    d.PrimaryLowerTolerance = "0";
+                    double u, l;
+                    if (DrawingTolerance.Iso286Deviation(fitClass, diameterMm, out u, out l)) {
+                        d.UseStandardLimitAndFitTolerance = false;
+                        d.PrimaryUpperTolerance = DrawingTolerance.FormatLimitDeviation3(u);
+                        d.PrimaryLowerTolerance = DrawingTolerance.FormatLimitDeviation3(l);
+                    }
                 }
                 try { d.TerminatorPosition = true; } catch { }
                 RecordCalloutShelf(d);
                 return true;
-            } catch (Exception e) { Notes.Add("Ø" + diameterMm + " 的 H7 没设上：" + e.Message); return false; }
+            } catch (Exception e) { Notes.Add("Ø" + diameterMm + " 的 " + fitClass + " 没设上：" + e.Message); return false; }
         }
 
         // 位置度框：不带引线，紧贴在孔标注文字正下方居中（人图就这么放，普查 76% 的 H7 孔都有）。
@@ -517,17 +592,53 @@ namespace TianGongCadSuite {
             } catch (Exception ex) { Failed++; Notes.Add("位置度框没加上：" + ex.Message); return false; }
         }
 
-        // 粗糙度：挂在视图里那条面的线上（at = 视图坐标），写 Ra 值（天工把最小值也跟着设成一样，和人图读回的一致，探针 7）
-        public bool Roughness(D.DrawingView v, DwgEdge face, double[] at, string ra){
+        // 粗糙度：挂在视图里那条面的线上（at = 视图坐标），写 Ra 值；若挂在视图外轮廓边上却朝实体内部倒扣，自动翻转至轮廓外侧空气侧（符合 GB/T 131 从材料外指向表面）。
+        public bool Roughness(D.DrawingView v, DwgEdge face, double[] at, string ra, double[] viewCbox = null){
             try {
                 var p = ToSheet(v, at[0], at[1]);
                 var s = ((S.SurfaceFinishSymbols)sheet.SurfaceFinishSymbols).AddByTerminator(Ref(v, face.Tag), p[0], p[1], 0, false);
                 EnsureStyle(s, StyleName);
                 try { s.SurfaceFinishSymbol = S.DimSurfTextureSymTypeConstants.igDimSurfaceFinishMachined; } catch { }
                 s.RoughnessValue = ra;
+                if (viewCbox != null && viewCbox.Length >= 4 && face != null) {
+                    EnsureRoughnessOutsideOutline(s, face, p, viewCbox);
+                }
                 Created++; Occupy(s);
                 return true;
             } catch (Exception ex) { Failed++; Notes.Add("粗糙度 Ra" + ra + " 没挂上：" + ex.Message); return false; }
+        }
+
+        static void EnsureRoughnessOutsideOutline(S.SurfaceFinishSymbol s, DwgEdge face, double[] p, double[] cbox){
+            if (s == null || p == null || cbox == null || cbox.Length < 4) return;
+            try {
+                const double edgeNear = 0.0025;
+                double outDx = 0, outDy = 0;
+                if (face.IsVertical) {
+                    if (Math.Abs(p[0] - cbox[2]) <= edgeNear && cbox[2] - cbox[0] > 0.005) outDx = 1.0;
+                    else if (Math.Abs(p[0] - cbox[0]) <= edgeNear && cbox[2] - cbox[0] > 0.005) outDx = -1.0;
+                } else if (face.IsHorizontal) {
+                    if (Math.Abs(p[1] - cbox[3]) <= edgeNear && cbox[3] - cbox[1] > 0.005) outDy = 1.0;
+                    else if (Math.Abs(p[1] - cbox[1]) <= edgeNear && cbox[3] - cbox[1] > 0.005) outDy = -1.0;
+                }
+                if (Math.Abs(outDx) < 0.5 && Math.Abs(outDy) < 0.5) return;
+
+                Func<bool> isInside = () => {
+                    double sx0, sy0, sx1, sy1;
+                    s.Range(out sx0, out sy0, out sx1, out sy1);
+                    double scx = (sx0 + sx1) * 0.5, scy = (sy0 + sy1) * 0.5;
+                    return (scx - p[0]) * outDx + (scy - p[1]) * outDy < -0.0004;
+                };
+                if (!isInside()) return;
+
+                double targetX = p[0] + outDx * 0.0045, targetY = p[1] + outDy * 0.0045;
+                int kc = 0; try { kc = s.KeyPointCount; } catch { }
+                for (int ki = kc - 1; ki >= 1 && isInside(); ki--) {
+                    try { s.SetKeyPoint(ki, targetX, targetY, 0); } catch { }
+                }
+                if (isInside()) {
+                    try { s.RotationAngle = s.RotationAngle + Math.PI; } catch { }
+                }
+            } catch { }
         }
 
         public bool Radius(D.DrawingView v, RadiusGroup g, double[] textPos){
@@ -761,40 +872,464 @@ namespace TianGongCadSuite {
             return Note(v, l, mx, my, DrawingPlan.ChamferText(g.Count, g.RadiusMm), textPos) != null;
         }
 
-        // 引线文字（倒角回退、刻字）：箭头挂在图元上 (px,py 视图坐标)，文字放在 textPos（图纸坐标）。
-        // 引线的折点用 AddVertex 加（文字跟着最后一个点走）—— 出图训练数据那套夹具里基准 / 形位公差 / 粗糙度都是这么挂的，真机验证过
-        public S.Balloon Note(D.DrawingView v, DwgEdge e, double px, double py, string text, double[] textPos, double[] anchorSheet = null){
+        // 引线文字（倒角回退、腰孔、刻字、窄退刀槽直径）：箭头挂在图元上 (px,py 视图坐标)，文字放在 textPos（图纸坐标）。
+        // 添加折点后读取天工实际绑定的箭头点 KP[0]、折点 KP[1] 与实测文字宽度 actualW，在 forceWest==null 与显式西向两种模式下均一步校准左边界与图框翻转，使文字恒落在引线钝角内（θ ∈ [110°, 171°]）。
+        public S.Balloon Note(D.DrawingView v, DwgEdge e, double px, double py, string text, double[] textPos, double[] anchorSheet = null, bool? forceWest = null, double? desiredWestElbowX = null){
             try {
                 var p = (anchorSheet != null && anchorSheet.Length >= 2) ? anchorSheet : ToSheet(v, px, py);
-                var b = ((S.Balloons)sheet.Balloons).AddByTerminator(Ref(v, e.Tag), p[0], p[1], 0, false);
+                double sw = Space != null ? Space.SheetW : 0.420;
+                var bs = (S.Balloons)sheet.Balloons;
+                var b = bs.AddByTerminator(Ref(v, e.Tag), p[0], p[1], 0, false);
                 EnsureStyle(b, StyleName);
                 try { b.Callout = 1; } catch { }
+                try { b.CalloutTextWidthMode = S.DimCalloutTextWidthModeConstants.igDimCalloutFitToContent; } catch { }
+                EnsureReadableNoteTextScale(b);
                 b.BalloonText = text;
-                if (textPos != null) try { b.AddVertex(textPos[0], textPos[1], 0); } catch (Exception ex) { Log.Write("DrawingNoteVertex", ex); }
-                Created++; Occupy(b);
+                if (textPos != null) {
+                    try { b.AddVertex(textPos[0], textPos[1], 0); } catch (Exception ex) { Log.Write("DrawingNoteVertex", ex); }
+                    if (b.KeyPointCount >= 2) {
+                        // 先临时置为 DefaultRight+West 量取纯文字架真实宽度 (k1x - textPos[0])，完全不受箭头点 KP[0] 与 Range 外包框干扰
+                        try { ApplyBalloonTextSide(b, true); } catch { }
+                        double k0x, k0y, k1x, k1y, kz;
+                        F.KeyPointType kt; int kh;
+                        b.GetKeyPoint(0, out k0x, out k0y, out kz, out kt, out kh);
+                        b.GetKeyPoint(1, out k1x, out k1y, out kz, out kt, out kh);
+                        double actualW = k1x - textPos[0];
+                        if (actualW <= 0.003 || actualW >= 0.180) {
+                            actualW = Math.Max(0.010, DwgSpace.TextWidth(text ?? "") + 0.004);
+                        }
+                        double elbowY = textPos[1];
+                        if (!forceWest.HasValue && Math.Abs(k0y - elbowY) < 0.0025) {
+                            elbowY = elbowY > 0.056 ? (k0y - 0.0055) : (k0y + 0.0055);
+                        }
+                        bool finalWest;
+                        double targetElbowX, exactLeftX;
+                        DrawingStandardsRules.PlanObtuseBalloonPlacement(
+                            k0x, k0y, textPos[0], elbowY, actualW, sw, forceWest, desiredWestElbowX,
+                            out finalWest, out targetElbowX, out exactLeftX);
+                        if (finalWest && Math.Abs(k1x - targetElbowX) <= 0.0015 && Math.Abs(elbowY - textPos[1]) <= 0.001) {
+                            // 当前已在精确西向钝角位置，无需重建（东向必须重建，避免从 West 原地切 East 导致横折线穿过文字中部）
+                        } else if (actualW > 0.003 && actualW < 0.180) {
+                            try { b.Delete(); } catch { }
+                            b = bs.AddByTerminator(Ref(v, e.Tag), p[0], p[1], 0, false);
+                            EnsureStyle(b, StyleName);
+                            try { b.Callout = 1; } catch { }
+                            try { b.CalloutTextWidthMode = S.DimCalloutTextWidthModeConstants.igDimCalloutFitToContent; } catch { }
+                            EnsureReadableNoteTextScale(b);
+                            b.BalloonText = text;
+                            try { b.AddVertex(exactLeftX, elbowY, 0); } catch { }
+                            try { ApplyBalloonTextSide(b, finalWest); } catch { OrientBalloonObtuse(b, sw, finalWest); }
+                        } else {
+                            OrientBalloonObtuse(b, sw, forceWest);
+                        }
+                    } else {
+                        OrientBalloonObtuse(b, sw, forceWest);
+                    }
+                }
+                Created++;
+                Occupy(b);
+                try {
+                    double rx0, ry0, rx1, ry1;
+                    b.Range(out rx0, out ry0, out rx1, out ry1);
+                    if (rx1 > rx0 + 1e-5 && ry1 > ry0 + 1e-5) calloutBoxes.Add(new[] { rx0, ry0, rx1, ry1 });
+                } catch { }
                 return b;
             } catch (Exception ex) { Failed++; Notes.Add("「" + text + "」引线没挂上：" + ex.Message); return null; }
         }
 
-        // 两条平行线之间的距离（外形尺寸），horizontal=true 量水平距离，尺寸线放在视图外 gap（图纸米）：水平的放上方、竖直的放左边。
-        // 选取点用线的上端 / 左端；TrackDistance 的正负天工没说清，建完量一下尺寸框，压在视图上就反过来
-        public bool Distance(D.DrawingView v, DwgEdge a, DwgEdge b, bool horizontal, double gap){
+        static void EnsureReadableNoteTextScale(S.Balloon b){
+            if (b == null) return;
             try {
-                var box = SheetBox(v);
+                var st = b.Style;
+                if (st != null && st.Height > 1e-4 && st.Height < 0.0019) {
+                    b.TextScale = Math.Round(0.00205 / st.Height, 2);
+                }
+            } catch { }
+        }
+
+        public static void OrientBalloonObtuse(S.Balloon b, double sheetW, bool? forceWest = null){
+            bool dummy;
+            OrientBalloonObtuse(b, sheetW, forceWest, out dummy);
+        }
+
+        public static void OrientBalloonObtuse(S.Balloon b, double sheetW, bool? forceWest, out bool appliedWest){
+            appliedWest = false;
+            if (b == null) return;
+            try {
+                if (b.KeyPointCount < 2) return;
+                double k0x, k0y, k1x, k1y, kz;
+                F.KeyPointType kt;
+                int kh;
+                b.GetKeyPoint(0, out k0x, out k0y, out kz, out kt, out kh);
+                b.GetKeyPoint(1, out k1x, out k1y, out kz, out kt, out kh);
+                bool goWest = forceWest.HasValue
+                    ? forceWest.Value
+                    : DrawingStandardsRules.ChooseObtuseTextWestSide(k0x, k1x);
+                ApplyBalloonTextSide(b, goWest);
+                if (!forceWest.HasValue && sheetW > 0.05) {
+                    double rx0, ry0, rx1, ry1;
+                    b.Range(out rx0, out ry0, out rx1, out ry1);
+                    double textSpan = goWest ? Math.Max(0.010, k1x - rx0) : Math.Max(0.010, rx1 - k1x);
+                    if (goWest && rx0 < 0.004 && k1x + textSpan <= sheetW - 0.004) {
+                        goWest = false;
+                        ApplyBalloonTextSide(b, false);
+                    } else if (!goWest && rx1 > sheetW - 0.004 && k1x - textSpan >= 0.004) {
+                        goWest = true;
+                        ApplyBalloonTextSide(b, true);
+                    }
+                }
+                appliedWest = goWest;
+            } catch (Exception ex) { Log.Write("DrawingOrientBalloonObtuse", ex); }
+        }
+
+        static void ApplyBalloonTextSide(S.Balloon b, bool goWest){
+            if (goWest) {
+                b.CalloutLeaderTextConnectionPoint = S.DimCalloutLeaderTextConnectionPointConstants.igDimCalloutLeaderTextConnectionPointDefaultRight;
+                b.CalloutBalloonBreaklineDirection = S.DimCalloutBalloonBreaklineDirectionConstants.igDimCalloutBalloonBreaklineDirectionWest;
+            } else {
+                b.CalloutLeaderTextConnectionPoint = S.DimCalloutLeaderTextConnectionPointConstants.igDimCalloutLeaderTextConnectionPointDefaultLeft;
+                b.CalloutBalloonBreaklineDirection = S.DimCalloutBalloonBreaklineDirectionConstants.igDimCalloutBalloonBreaklineDirectionEast;
+            }
+        }
+
+        // 开口槽（U 型半圆槽底及平底矩形槽）平行槽宽线性标注（如角垫片 2-32 / 23、边垫片 32、斜边平底槽 16），支持断裂视图坐标映射与越界硬拦截
+        public bool OpenSlotWidth(D.DrawingView v, OpenSlotGroup g, double scale, double[] cbox, Func<double, bool, double> mapBrokenCoord = null){
+            if (v == null || g == null || g.Leader == null || g.Leader.Line1 == null || g.Leader.Line2 == null) return false;
+            var s = g.Leader;
+            if (s.Line1.Tag == null || s.Line2.Tag == null) return false;
+            S.Dimension d = null;
+            try {
+                // 取靠近槽口 78% 位置落点，使尺寸线自然跨在槽口附近，既方便伸出槽口外，也可干净落在直槽口通道内
+                double a1x = Math.Abs(s.Line1.X1 - s.MouthX1) + Math.Abs(s.Line1.Y1 - s.MouthY1) < Math.Abs(s.Line1.X2 - s.MouthX1) + Math.Abs(s.Line1.Y2 - s.MouthY1) ? s.Line1.X2 : s.Line1.X1;
+                double a1y = Math.Abs(s.Line1.X1 - s.MouthX1) + Math.Abs(s.Line1.Y1 - s.MouthY1) < Math.Abs(s.Line1.X2 - s.MouthX1) + Math.Abs(s.Line1.Y2 - s.MouthY1) ? s.Line1.Y2 : s.Line1.Y1;
+                double a2x = Math.Abs(s.Line2.X1 - s.MouthX2) + Math.Abs(s.Line2.Y1 - s.MouthY2) < Math.Abs(s.Line2.X2 - s.MouthX2) + Math.Abs(s.Line2.Y2 - s.MouthY2) ? s.Line2.X2 : s.Line2.X1;
+                double a2y = Math.Abs(s.Line2.X1 - s.MouthX2) + Math.Abs(s.Line2.Y1 - s.MouthY2) < Math.Abs(s.Line2.X2 - s.MouthX2) + Math.Abs(s.Line2.Y2 - s.MouthY2) ? s.Line2.Y2 : s.Line2.Y1;
+
+                double q1x = a1x + (s.MouthX1 - a1x) * 0.78, q1y = a1y + (s.MouthY1 - a1y) * 0.78;
+                double q2x = a2x + (s.MouthX2 - a2x) * 0.78, q2y = a2y + (s.MouthY2 - a2y) * 0.78;
+                var p1 = ToSheet(v, q1x, q1y);
+                var p2 = ToSheet(v, q2x, q2y);
+                var pc = ToSheet(v, s.Cx, s.Cy);
+                var pm = ToSheet(v, (s.MouthX1 + s.MouthX2) * 0.5, (s.MouthY1 + s.MouthY2) * 0.5);
+                if (mapBrokenCoord != null) {
+                    p1 = new[] { mapBrokenCoord(p1[0], true), mapBrokenCoord(p1[1], false) };
+                    p2 = new[] { mapBrokenCoord(p2[0], true), mapBrokenCoord(p2[1], false) };
+                    pc = new[] { mapBrokenCoord(pc[0], true), mapBrokenCoord(pc[1], false) };
+                    pm = new[] { mapBrokenCoord(pm[0], true), mapBrokenCoord(pm[1], false) };
+                }
+                double openDx = pm[0] - pc[0], openDy = pm[1] - pc[1];
+
+                d = dims.AddDistanceBetweenObjects(Ref(v, s.Line1.Tag), p1[0], p1[1], 0, false, Ref(v, s.Line2.Tag), p2[0], p2[1], 0, false);
+                EnsureStyle(d, StyleName);
+                if (s.Line1.IsVertical) {
+                    try { d.SetOrientation(S.DimensionOrientationConstants.igOrientationHorizontal); } catch { }
+                } else if (s.Line1.IsHorizontal) {
+                    try { d.SetOrientation(S.DimensionOrientationConstants.igOrientationVertical); } catch { }
+                }
+                if (Math.Abs(d.Value * 1000.0 - g.WidthMm) > 0.15) {
+                    d.MeasurementAxisEx = S.DimAxisModeConstants.igDimAxisModeImplied;
+                    d.MeasurementAxisDirection = true;
+                }
+                if (Math.Abs(d.Value * 1000.0 - g.WidthMm) > 0.15) {
+                    d.MeasurementAxisDirection = false;
+                }
+                if (Math.Abs(d.Value * 1000.0 - g.WidthMm) > 0.15) {
+                    try { d.Delete(); } catch { }
+                    d = null;
+                    return false;
+                }
+                if (g.Count > 1) {
+                    try { d.PrefixString = g.Count + "-"; } catch { }
+                }
+                ApplyLinearTerminator(d, scale);
+
+                double sw = Space != null ? Space.SheetW : 0.420;
+                double sh = Space != null ? Space.SheetH : 0.297;
+                string shownTxt = (g.Count > 1 ? g.Count + "-" : "") + g.WidthMm.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                double halfTextW = Math.Max(0.0038, DwgSpace.TextWidth(shownTxt) * 0.55 + 0.0016);
+                bool isOrthoSlot = s.Line1.IsVertical || s.Line1.IsHorizontal;
+                double openLen = Math.Sqrt(openDx * openDx + openDy * openDy);
+                double ux = openLen > 1e-6 ? openDx / openLen : 0.0;
+                double uy = openLen > 1e-6 ? openDy / openLen : 1.0;
+                double[] tracks = {
+                    0.0065, -0.0065, 0.0095, -0.0095, 0.0135, -0.0135,
+                    0.0175, -0.0175, 0.0220, -0.0220, 0.0040, -0.0040,
+                    0.0018, -0.0018, 0.0
+                };
+                double bestTrack = 0.0;
+                double bestScore = double.MaxValue;
+                for (int i = 0; i < tracks.Length; i++) {
+                    double tr = tracks[i];
+                    try { d.TrackDistance = tr; } catch { continue; }
+                    double rx0, ry0, rx1, ry1;
+                    d.Range(out rx0, out ry0, out rx1, out ry1);
+                    if (rx0 < 0.005 || ry0 < 0.0445 || rx1 > sw - 0.005 || ry1 > sh - 0.005) continue;
+                    double tx = (rx0 + rx1) * 0.5, ty = (ry0 + ry1) * 0.5;
+                    try {
+                        int kc = d.KeyPointCount;
+                        if (kc > 0) {
+                            double kx, ky, kz; F.KeyPointType kt; int hh;
+                            d.GetKeyPoint(kc - 1, out kx, out ky, out kz, out kt, out hh);
+                            if (Math.Abs(kx) > 1e-6 || Math.Abs(ky) > 1e-6) { tx = kx; ty = ky; }
+                        }
+                    } catch { }
+                    // 仅拿尺寸数字框（不含必然穿过坐标带的尺寸界线！）与已有引线框及真实坐标数字做防叠比对，
+                    // 避免顶部/侧边坐标尺寸带把延伸线误判为重叠而把「32」逼回 U 槽内部压在中心 0 基准线上。
+                    var textBox = new[] { tx - halfTextW, ty - 0.0032, tx + halfTextW, ty + 0.0032 };
+                    if (textBox[0] < 0.005 || textBox[1] < 0.0445 || textBox[2] > sw - 0.005 || textBox[3] > sh - 0.005) continue;
+                    double textMouth = (tx - pm[0]) * ux + (ty - pm[1]) * uy;
+                    double textCenter = (tx - pc[0]) * ux + (ty - pc[1]) * uy;
+                    int ovCall = CountOverlaps(textBox, calloutBoxes);
+                    int ovDimTxt = Space != null ? Space.CountDimTextOverlaps(textBox) : 0;
+                    int ovHardBand = CountOverlaps(textBox, hardBoxes);
+                    double straddlePen = (textMouth > -0.0044 && textMouth < 0.0046) ? 12.0 : 0.0;
+                    double bottomPen = (textMouth <= -0.0044 && textCenter < 0.0010) ? 5.0 : 0.0;
+                    double insidePen = (isOrthoSlot && textMouth <= -0.0010) ? 3.6 : (textMouth <= -0.0010 ? 0.8 : 0.0);
+                    double outsideBonus = (textMouth >= 0.0046) ? -1.4 : 0.0;
+                    double score = (ovCall + ovDimTxt) * 18.0 + ovHardBand * 2.2 + straddlePen + bottomPen + insidePen + outsideBonus + Math.Abs(tr) * 11.0;
+                    if (score < bestScore) { bestScore = score; bestTrack = tr; }
+                }
+                if (bestScore >= double.MaxValue * 0.5) {
+                    // 所有轨道均越出图框（如断裂视图引线外甩）：立即删除越界尺寸，绝不允许飞出纸面（[OOB!]）
+                    try { d.Delete(); } catch { }
+                    d = null;
+                    return false;
+                }
+                try { d.TrackDistance = bestTrack; } catch { }
+                double fx0, fy0, fx1, fy1;
+                d.Range(out fx0, out fy0, out fx1, out fy1);
+                if (fx0 < 0.004 || fy0 < 0.044 || fx1 > sw - 0.004 || fy1 > sh - 0.004) {
+                    try { d.Delete(); } catch { }
+                    d = null;
+                    return false;
+                }
+                Created++;
+                Occupy(d);
+                if (fx1 > fx0 + 1e-5 && fy1 > fy0 + 1e-5) calloutBoxes.Add(new[] { fx0, fy0, fx1, fy1 });
+                return true;
+            } catch (Exception e) {
+                if (d != null) try { d.Delete(); } catch { }
+                Log.Write("DrawingOpenSlotWidth", e);
+                return false;
+            }
+        }
+
+        // 斜向平底矩形开口槽的槽深线性标注（正交槽深已由坐标串表达，仅针对无法进正交坐标串的斜向槽补标垂直槽深）
+        public bool OpenSlotDepth(D.DrawingView v, OpenSlotFeature s, double scale, Func<double, bool, double> mapBrokenCoord = null){
+            if (v == null || s == null || !s.IsFlatBottom || s.FloorLine == null || s.Line1 == null) return false;
+            if (s.FloorLine.Tag == null || s.Line1.Tag == null) return false;
+            if (s.Line1.IsHorizontal || s.Line1.IsVertical) return false;
+            S.Dimension d = null;
+            try {
+                var pf = ToSheet(v, s.Cx, s.Cy);
+                var pm = ToSheet(v, s.MouthX1, s.MouthY1);
+                if (mapBrokenCoord != null) {
+                    pf = new[] { mapBrokenCoord(pf[0], true), mapBrokenCoord(pf[1], false) };
+                    pm = new[] { mapBrokenCoord(pm[0], true), mapBrokenCoord(pm[1], false) };
+                }
+                d = dims.AddDistanceBetweenObjects(Ref(v, s.FloorLine.Tag), pf[0], pf[1], 0, false, Ref(v, s.Line1.Tag), pm[0], pm[1], 0, true);
+                EnsureStyle(d, StyleName);
+                d.MeasurementAxisEx = S.DimAxisModeConstants.igDimAxisModeImplied;
+                d.MeasurementAxisDirection = true;
+                if (Math.Abs(d.Value * 1000.0 - s.DepthMm) > 0.25) {
+                    d.MeasurementAxisDirection = false;
+                }
+                if (Math.Abs(d.Value * 1000.0 - s.DepthMm) > 0.25) {
+                    try { d.Delete(); } catch { }
+                    d = null;
+                    return false;
+                }
+                ApplyLinearTerminator(d, scale);
+                double sw = Space != null ? Space.SheetW : 0.420;
+                double sh = Space != null ? Space.SheetH : 0.297;
+                var guard = new List<double[]>(calloutBoxes.Count + hardBoxes.Count);
+                guard.AddRange(calloutBoxes);
+                guard.AddRange(hardBoxes);
+                double[] tracks = { 0.0065, -0.0065, 0.0095, -0.0095, 0.0130, -0.0130, 0.0040, -0.0040 };
+                double bestTrack = 0.0, bestScore = double.MaxValue;
+                for (int i = 0; i < tracks.Length; i++) {
+                    double tr = tracks[i];
+                    try { d.TrackDistance = tr; } catch { continue; }
+                    double rx0, ry0, rx1, ry1;
+                    d.Range(out rx0, out ry0, out rx1, out ry1);
+                    if (rx0 < 0.005 || ry0 < 0.0445 || rx1 > sw - 0.005 || ry1 > sh - 0.005) continue;
+                    int ov = CountOverlaps(new[] { rx0, ry0, rx1, ry1 }, guard);
+                    double score = ov * 14.0 + Math.Abs(tr) * 15.0;
+                    if (score < bestScore) { bestScore = score; bestTrack = tr; }
+                }
+                if (bestScore >= double.MaxValue * 0.5) {
+                    try { d.Delete(); } catch { }
+                    d = null;
+                    return false;
+                }
+                try { d.TrackDistance = bestTrack; } catch { }
+                Created++;
+                Occupy(d);
+                double fx0, fy0, fx1, fy1;
+                d.Range(out fx0, out fy0, out fx1, out fy1);
+                if (fx1 > fx0 + 1e-5 && fy1 > fy0 + 1e-5) calloutBoxes.Add(new[] { fx0, fy0, fx1, fy1 });
+                return true;
+            } catch (Exception e) {
+                if (d != null) try { d.Delete(); } catch { }
+                Log.Write("DrawingOpenSlotDepth", e);
+                return false;
+            }
+        }
+
+        // 斜向平底矩形开口槽沿所在斜边的定位尺寸（如 020.par 右侧 45° 斜边上的 24×25 平底开口槽：无半圆圆心入 XY 坐标链，必须标出槽壁到斜边端角沿斜边方向的距离）
+        public bool OpenSlotSlantLocation(D.DrawingView v, OpenSlotFeature s, IList<DwgEdge> viewEdges, double scale, Func<double, bool, double> mapBrokenCoord = null){
+            if (v == null || s == null || !s.IsFlatBottom || s.Line1 == null || s.Line2 == null || viewEdges == null) return false;
+            if (s.Line1.IsHorizontal || s.Line1.IsVertical) return false;
+            const double ptTol = 1.5e-4;
+            double wx = s.Line1.X2 - s.Line1.X1, wy = s.Line1.Y2 - s.Line1.Y1;
+            double wl = Math.Sqrt(wx * wx + wy * wy);
+            if (wl < 1e-6) return false;
+            wx /= wl; wy /= wl;
+
+            DwgEdge bestHost = null;
+            DwgEdge bestWall = null;
+            double bestMx = 0, bestMy = 0, bestCx = 0, bestCy = 0;
+            foreach (var e in viewEdges) {
+                if (e == null || e.Kind != DwgKind.Line || e.Tag == null || e.Length < 0.003) continue;
+                if (ReferenceEquals(e, s.Line1) || ReferenceEquals(e, s.Line2) || ReferenceEquals(e, s.FloorLine)
+                    || ReferenceEquals(e, s.ChamferLine1) || ReferenceEquals(e, s.ChamferLine2)) continue;
+                double ex = e.X2 - e.X1, ey = e.Y2 - e.Y1;
+                double el = Math.Sqrt(ex * ex + ey * ey);
+                if (el < 1e-6) continue;
+                // 所在外轮廓斜边与槽壁互相垂直（即与平底槽底平行）
+                if (Math.Abs((ex / el) * wx + (ey / el) * wy) > 0.12) continue;
+
+                for (int side = 1; side <= 2; side++) {
+                    double mx = side == 1 ? s.MouthX1 : s.MouthX2;
+                    double my = side == 1 ? s.MouthY1 : s.MouthY2;
+                    var wall = side == 1 ? s.Line1 : s.Line2;
+                    bool hit1 = Math.Abs(e.X1 - mx) <= ptTol && Math.Abs(e.Y1 - my) <= ptTol;
+                    bool hit2 = !hit1 && Math.Abs(e.X2 - mx) <= ptTol && Math.Abs(e.Y2 - my) <= ptTol;
+                    if (!hit1 && !hit2) continue;
+                    double cx = hit1 ? e.X2 : e.X1;
+                    double cy = hit1 ? e.Y2 : e.Y1;
+                    // 优先选靠上方/左侧起始角点的共线斜边段（符合从上/左基准起算习惯）
+                    if (bestHost == null || cy > bestCy + 1e-4 || (Math.Abs(cy - bestCy) <= 1e-4 && cx < bestCx)) {
+                        bestHost = e; bestWall = wall;
+                        bestMx = mx; bestMy = my; bestCx = cx; bestCy = cy;
+                    }
+                }
+            }
+            if (bestHost == null || bestWall == null || bestWall.Tag == null) return false;
+
+            S.Dimension d = null;
+            try {
+                double expectedM = bestHost.Length;
+                var pm = ToSheet(v, bestMx, bestMy);
+                var pcorn = ToSheet(v, bestCx, bestCy);
+                var pSlotCenter = ToSheet(v, s.Cx, s.Cy);
+                var pSlotMouthMid = ToSheet(v, (s.MouthX1 + s.MouthX2) * 0.5, (s.MouthY1 + s.MouthY2) * 0.5);
+                if (mapBrokenCoord != null) {
+                    pm = new[] { mapBrokenCoord(pm[0], true), mapBrokenCoord(pm[1], false) };
+                    pcorn = new[] { mapBrokenCoord(pcorn[0], true), mapBrokenCoord(pcorn[1], false) };
+                    pSlotCenter = new[] { mapBrokenCoord(pSlotCenter[0], true), mapBrokenCoord(pSlotCenter[1], false) };
+                    pSlotMouthMid = new[] { mapBrokenCoord(pSlotMouthMid[0], true), mapBrokenCoord(pSlotMouthMid[1], false) };
+                }
+                double openDx = pSlotMouthMid[0] - pSlotCenter[0], openDy = pSlotMouthMid[1] - pSlotCenter[1];
+                double openLen = Math.Sqrt(openDx * openDx + openDy * openDy);
+                double ux = openLen > 1e-6 ? openDx / openLen : 0.0;
+                double uy = openLen > 1e-6 ? openDy / openLen : 1.0;
+
+                try {
+                    d = dims.AddLength(Ref(v, bestHost.Tag));
+                    EnsureStyle(d, StyleName);
+                    if (Math.Abs(d.Value - expectedM) > 2.5e-4) {
+                        try { d.Delete(); } catch { }
+                        d = null;
+                    }
+                } catch { if (d != null) { try { d.Delete(); } catch { } d = null; } }
+
+                if (d == null) {
+                    d = dims.AddDistanceBetweenObjects(Ref(v, bestWall.Tag), pm[0], pm[1], 0, false, Ref(v, bestHost.Tag), pcorn[0], pcorn[1], 0, true);
+                    EnsureStyle(d, StyleName);
+                    d.MeasurementAxisEx = S.DimAxisModeConstants.igDimAxisModeImplied;
+                    d.MeasurementAxisDirection = true;
+                    if (Math.Abs(d.Value - expectedM) > 2.5e-4) d.MeasurementAxisDirection = false;
+                    if (Math.Abs(d.Value - expectedM) > 2.5e-4) {
+                        try { d.Delete(); } catch { }
+                        d = null;
+                        return false;
+                    }
+                }
+                ApplyLinearTerminator(d, scale);
+
+                double sw = Space != null ? Space.SheetW : 0.420;
+                double sh = Space != null ? Space.SheetH : 0.297;
+                double hostMidX = (pm[0] + pcorn[0]) * 0.5, hostMidY = (pm[1] + pcorn[1]) * 0.5;
+                string shownTxt = Math.Round(expectedM * 1000.0, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                double halfTextW = Math.Max(0.0040, DwgSpace.TextWidth(shownTxt) * 0.55 + 0.0016);
+                double[] tracks = { 0.0065, -0.0065, 0.0095, -0.0095, 0.0135, -0.0135, 0.0175, -0.0175 };
+                double bestTrack = 0.0, bestScore = double.MaxValue;
+                for (int i = 0; i < tracks.Length; i++) {
+                    double tr = tracks[i];
+                    try { d.TrackDistance = tr; } catch { continue; }
+                    double rx0, ry0, rx1, ry1;
+                    d.Range(out rx0, out ry0, out rx1, out ry1);
+                    if (rx0 < 0.005 || ry0 < 0.0445 || rx1 > sw - 0.005 || ry1 > sh - 0.005) continue;
+                    double tx = (rx0 + rx1) * 0.5, ty = (ry0 + ry1) * 0.5;
+                    try {
+                        int kc = d.KeyPointCount;
+                        if (kc > 0) {
+                            double kx, ky, kz; F.KeyPointType kt; int hh;
+                            d.GetKeyPoint(kc - 1, out kx, out ky, out kz, out kt, out hh);
+                            if (Math.Abs(kx) > 1e-6 || Math.Abs(ky) > 1e-6) { tx = kx; ty = ky; }
+                        }
+                    } catch { }
+                    var textBox = new[] { tx - halfTextW, ty - 0.0032, tx + halfTextW, ty + 0.0032 };
+                    double outProj = (tx - hostMidX) * ux + (ty - hostMidY) * uy;
+                    int ovCall = CountOverlaps(textBox, calloutBoxes);
+                    int ovDimTxt = Space != null ? Space.CountDimTextOverlaps(textBox) : 0;
+                    double insidePen = outProj < 0.0020 ? 8.0 : -1.2;
+                    double score = (ovCall + ovDimTxt) * 18.0 + insidePen + Math.Abs(tr) * 12.0;
+                    if (score < bestScore) { bestScore = score; bestTrack = tr; }
+                }
+                if (bestScore >= double.MaxValue * 0.5) {
+                    try { d.Delete(); } catch { }
+                    d = null;
+                    return false;
+                }
+                try { d.TrackDistance = bestTrack; } catch { }
+                Created++;
+                Occupy(d);
+                double fx0, fy0, fx1, fy1;
+                d.Range(out fx0, out fy0, out fx1, out fy1);
+                if (fx1 > fx0 + 1e-5 && fy1 > fy0 + 1e-5) calloutBoxes.Add(new[] { fx0, fy0, fx1, fy1 });
+                return true;
+            } catch (Exception e) {
+                if (d != null) try { d.Delete(); } catch { }
+                Log.Write("DrawingOpenSlotSlantLoc", e);
+                return false;
+            }
+        }
+
+        // 两条平行线之间的距离（外形尺寸），horizontal=true 量水平距离，尺寸线放在视图真实轮廓外 gap（图纸米）：水平的放上方、竖直的放左边。
+        public bool Distance(D.DrawingView v, DwgEdge a, DwgEdge b, bool horizontal, double gap, double[] contourBox = null, bool preferBreakLow = false){
+            S.Dimension d = null;
+            try {
+                var box = ContourSheetBox(v, contourBox);
                 Func<DwgEdge, double[]> pick = e => horizontal ? (e.Y1 > e.Y2 ? ToSheet(v, e.X1, e.Y1) : ToSheet(v, e.X2, e.Y2)) : (e.X1 < e.X2 ? ToSheet(v, e.X1, e.Y1) : ToSheet(v, e.X2, e.Y2));
                 var pa = pick(a); var pb = pick(b);
-                var d = dims.AddDistanceBetweenObjects(Ref(v, a.Tag), pa[0], pa[1], 0, false, Ref(v, b.Tag), pb[0], pb[1], 0, false);
+                d = dims.AddDistanceBetweenObjects(Ref(v, a.Tag), pa[0], pa[1], 0, false, Ref(v, b.Tag), pb[0], pb[1], 0, false);
                 EnsureStyle(d, StyleName);
-                d.SetOrientation(horizontal ? S.DimensionOrientationConstants.igOrientationHorizontal : S.DimensionOrientationConstants.igOrientationVertical);
-                double want = horizontal ? box[3] + gap - Math.Max(pa[1], pb[1]) : Math.Min(pa[0], pb[0]) - (box[0] - gap);
-                d.TrackDistance = want;
-                double x0, y0, x1, y1; d.Range(out x0, out y0, out x1, out y1);
-                bool inside = horizontal ? y0 < box[3] - 1e-4 : x1 > box[0] + 1e-4;
-                if (inside) { d.TrackDistance = -want; d.Range(out x0, out y0, out x1, out y1); }
+                double expected = horizontal ? Math.Abs(b.X1 - a.X1) : Math.Abs(b.Y1 - a.Y1);
+                TryAlignLinearMeasurement(d, horizontal, expected, true);
+                double targetCoord = horizontal ? (box[3] + gap) : (box[0] - gap);
+                double want = horizontal ? (targetCoord - Math.Min(pa[1], pb[1])) : (Math.Max(pa[0], pb[0]) - targetCoord);
+                if (want < 0.005) want = 0.0075;
+                double maxTrack = (horizontal ? (box[3] - box[1]) : (box[2] - box[0])) + gap + 0.025;
+                PlaceLinearOutside(d, want, box, targetCoord, horizontal, !horizontal, maxTrack);
                 double sc = 1.0; try { sc = v.ScaleFactor; } catch { }
-                ApplyLinearTerminator(d, sc);
+                ApplyLinearTerminator(d, sc, box, horizontal, preferBreakLow);
                 Created++; Occupy(d); return true;
-            } catch (Exception e) { Failed++; Log.Write("DrawingDistance", e); return false; }
+            } catch (Exception e) {
+                if (d != null) try { d.Delete(); } catch { }
+                Failed++; Log.Write("DrawingDistance", e); return false;
+            }
         }
 
         // ---- Wave 1 新增原语：角度尺寸 / PCD 分度圆 / 车床线性直径 Ø / 阶梯式轴向线性尺寸 ----
@@ -978,7 +1513,9 @@ namespace TianGongCadSuite {
                     double midX = (Math.Min(bot.X1, bot.X2) + Math.Max(bot.X1, bot.X2)) * 0.5;
                     var mp = ToSheet(v, midX, bot.Y1);
                     double ax = Math.Max(cbox[0] + 0.004, Math.Min(cbox[2] - 0.004, mp[0]));
-                    double[] tp = new[] { rightSide ? (cbox[2] + 0.008) : Math.Max(0.016, ax - 0.010), Math.Max(0.055, cbox[1] - 0.010 - gapPaper * 0.5) };
+                    double ey = Math.Max(0.055, cbox[1] - 0.010 - gapPaper * 0.5);
+                    double pull = Math.Max(0.010, Math.Abs(mp[1] - ey) * 0.50);
+                    double[] tp = new[] { rightSide ? Math.Max(cbox[2] + 0.008, ax + pull) : Math.Max(0.016, ax - pull), ey };
                     string label = "%DI" + diaMm.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + (string.IsNullOrEmpty(fitClass) ? "" : " " + fitClass);
                     return Note(v, bot, midX, bot.Y1, label, tp) != null;
                 }
@@ -996,24 +1533,13 @@ namespace TianGongCadSuite {
         }
 
         // 车床轴中部的窄卡簧槽/退刀槽直径引线标注（如 2×Ø38）：从槽底水平边向下引出至视图下方空白区，
-        // 避免长延伸线横穿整根轴身或将槽径尺寸困在轴体内部；支持传入已换算到断裂后纸面坐标的箭头点 anchorSheet。
+        // 统一经 Note 执行钝角折点与左右方向校准（避免长延伸线横穿整根轴身、避免文字钻入引线锐角）；支持传入已换算到断裂后纸面坐标的箭头点 anchorSheet。
         public bool UndercutDiameterCallout(D.DrawingView v, DwgEdge botEdge, double diaMm, int count, double[] textPos, double[] anchorSheet = null){
             if (botEdge == null || botEdge.Tag == null) return false;
             string pre = count > 1 ? (count + "×") : "";
             string label = pre + "%DI" + diaMm.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
-            if (anchorSheet != null && anchorSheet.Length >= 2) {
-                try {
-                    var b = ((S.Balloons)sheet.Balloons).AddByTerminator(Ref(v, botEdge.Tag), anchorSheet[0], anchorSheet[1], 0, false);
-                    EnsureStyle(b, StyleName);
-                    try { b.Callout = 1; } catch { }
-                    b.BalloonText = label;
-                    if (textPos != null) try { b.AddVertex(textPos[0], textPos[1], 0); } catch { }
-                    Created++; Occupy(b);
-                    return true;
-                } catch (Exception e) { Log.Write("DrawingUndercutCallout", e); }
-            }
             double midX = (Math.Min(botEdge.X1, botEdge.X2) + Math.Max(botEdge.X1, botEdge.X2)) * 0.5;
-            return Note(v, botEdge, midX, botEdge.Y1, label, textPos) != null;
+            return Note(v, botEdge, midX, botEdge.Y1, label, textPos, anchorSheet) != null;
         }
 
         // 断裂视图恢复断裂态后仅复核展开期新建的线性/直径尺寸是否严守图框边界（绝不误删坐标基准 0 导致整条坐标链级联消失）
@@ -1050,11 +1576,22 @@ namespace TianGongCadSuite {
                     Ref(v, a.Edge.Tag), pa[0], pa[1], 0, a.KeyPoint,
                     Ref(v, b.Edge.Tag), pb[0], pb[1], 0, b.KeyPoint);
                 EnsureStyle(d, StyleName);
-                d.SetOrientation(horizontal ? S.DimensionOrientationConstants.igOrientationHorizontal : S.DimensionOrientationConstants.igOrientationVertical);
                 double expected = Math.Abs(b.Coord - a.Coord);
-                if (expected > 1e-6 && Math.Abs(d.Value - expected) > Math.Max(1e-4, expected * 0.02)) {
+                if (!TryAlignLinearMeasurement(d, horizontal, expected, !a.KeyPoint && !b.KeyPoint)) {
                     try { d.Delete(); } catch { }
-                    return false;
+                    d = null;
+                    if (!a.KeyPoint || !b.KeyPoint) {
+                        d = dims.AddDistanceBetweenObjects(
+                            Ref(v, a.Edge.Tag), pa[0], pa[1], 0, true,
+                            Ref(v, b.Edge.Tag), pb[0], pb[1], 0, true);
+                        EnsureStyle(d, StyleName);
+                        if (!TryAlignLinearMeasurement(d, horizontal, expected, false)) {
+                            try { d.Delete(); } catch { }
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
                 }
                 double targetCoord = horizontal
                     ? (lowSide ? cbox[1] - gapPaper : cbox[3] + gapPaper)
@@ -1221,7 +1758,46 @@ namespace TianGongCadSuite {
             }
         }
 
-        // 通用公差带写入（支持孔 H7 / H8 / J7 及轴 g6 / k6 / h6 / f7 等）
+        // 焊接件标准「焊高对照表」（来源：my-cad-standards/03-结构做法库/焊接件-焊高对照与工艺要求.md）
+        // 紧凑 2 列 × 6 行（总宽 42mm、总高 ~28mm），originX/originY 为表格左上角图纸坐标（米）。
+        public bool WeldHeightTable(D.DraftDocument dft, D.Sheet targetSheet, double originX, double originY){
+            if (dft == null || targetSheet == null) return false;
+            try {
+                try { targetSheet.Activate(); } catch { }
+                var rows = DrawingStandardsRules.WeldHeightTableRows;
+                const double colW1 = 0.023, colW2 = 0.023;
+                const double hdrH = 0.0054, rowH = 0.0051;
+                var tbl = dft.Tables.Add();
+                try { tbl.ShowColumnHeader = false; } catch { }
+                try { tbl.HeaderFixedRowHeight = hdrH; } catch { }
+                try { tbl.DataFixedRowHeight = rowH; } catch { }
+
+                var cols = tbl.Columns;
+                while (cols.Count < 2) cols.Add(cols.Count, true);
+                try { cols.Item(1).Width = colW1; } catch { }
+                try { cols.Item(2).Width = colW2; } catch { }
+
+                var tRows = tbl.Rows;
+                while (tRows.Count < rows.Length + 1) tRows.Add(tRows.Count, true);
+                try { tbl.Cell[1, 1].value = "板厚(mm)"; } catch { }
+                try { tbl.Cell[1, 2].value = "焊高K(mm)"; } catch { }
+                for (int i = 0; i < rows.Length; i++) {
+                    try { tbl.Cell[i + 2, 1].value = rows[i][0]; } catch { }
+                    try { tbl.Cell[i + 2, 2].value = rows[i][1]; } catch { }
+                }
+                tbl.SetOrigin(originX, originY);
+                tbl.Update();
+                Created++;
+                double totalH = hdrH + rows.Length * rowH;
+                if (Space != null) Space.Add(originX - 0.002, originY - totalH - 0.002, originX + colW1 + colW2 + 0.002, originY + 0.002);
+                return true;
+            } catch (Exception e) {
+                Log.Write("DrawingWeldHeightTable", e);
+                return false;
+            }
+        }
+
+        // 通用公差带写入（支持完整 ISO 286 优先配合：孔 H7/H8/J7/G7 与轴 k6/g6/h6/js6/m6/f6/f7/f8/e8，偏差严格 3 位小数）
         public bool ApplyFitClass(S.Dimension d, string fitClass, double diameterMm){
             if (d == null || string.IsNullOrEmpty(fitClass)) return false;
             try {
@@ -1230,19 +1806,14 @@ namespace TianGongCadSuite {
                 if (isHole) d.HoleClassString = fitClass; else d.ShaftClassString = fitClass;
                 d.PrimaryToleranceSymbol = fitClass;
                 d.DisplayType = S.DimDispTypeConstants.igDimDisplayTypeClassPlusMinus;
+                EnforceTolDecimal3(d);
                 string up = ""; try { up = d.PrimaryUpperTolerance ?? ""; } catch { }
                 if (up.Length == 0) {
-                    if (fitClass == "H7") {
+                    double u, l;
+                    if (DrawingTolerance.Iso286Deviation(fitClass, diameterMm, out u, out l)) {
                         d.UseStandardLimitAndFitTolerance = false;
-                        d.PrimaryUpperTolerance = "+" + DrawingTolerance.H7Upper(diameterMm).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
-                        d.PrimaryLowerTolerance = "0";
-                    } else {
-                        double u, l;
-                        if (DrawingTolerance.ShaftFitDeviation(fitClass, diameterMm, out u, out l)) {
-                            d.UseStandardLimitAndFitTolerance = false;
-                            d.PrimaryUpperTolerance = (u > 0 ? "+" : "") + u.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
-                            d.PrimaryLowerTolerance = (l > 0 ? "+" : "") + l.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
-                        }
+                        d.PrimaryUpperTolerance = DrawingTolerance.FormatLimitDeviation3(u);
+                        d.PrimaryLowerTolerance = DrawingTolerance.FormatLimitDeviation3(l);
                     }
                 }
                 return true;

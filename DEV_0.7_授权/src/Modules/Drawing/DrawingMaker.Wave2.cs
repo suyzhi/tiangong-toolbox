@@ -255,11 +255,13 @@ namespace TianGongCadSuite {
         static HashSet<DwgEdge> PlanMainHoleTable(D.DrawingView main, List<DwgEdge> mainEdges, double[] mainBox,
             List<ModelHole> holes, double[] range, ModelFacts facts, DrawingOptions opt,
             HashSet<DwgEdge> pcdCircles, double originXView, double originYView,
+            string primaryDatum, HashSet<string> emittedPinWarnings, DrawingOutcome o,
             out List<HoleTableRow> tableRows){
             tableRows = new List<HoleTableRow>();
             var handled = new HashSet<DwgEdge>();
             if (opt == null || !opt.AutoHoleTable || main == null || mainEdges == null || mainEdges.Count == 0) return handled;
             if (facts.PartKind != DrawingPartKind.Standard) return handled;
+            double partMaxMm = Math.Max(facts.Size[0], Math.Max(facts.Size[1], facts.Size[2])) * 1000.0;
 
             double maxD = Math.Min(mainBox[2] - mainBox[0], mainBox[3] - mainBox[1]) * 1.01;
             var map = HoleMap(main, mainEdges, holes, range);
@@ -295,9 +297,18 @@ namespace TianGongCadSuite {
                 var pinHole = ResolvePinHole(mh, true, g.DiameterMm, axisHoles);
                 bool cbOrCs = pinHole != null && (pinHole.CbRadius > 0 || pinHole.CsRadius > 0
                     || (pinHole.Spec != null && (pinHole.Spec.Kind == HoleKind.Counterbore || pinHole.Spec.Kind == HoleKind.Countersink)));
-                bool directPin = opt.TolPinHoles
+                bool rawDirectPin = opt.TolPinHoles
                     && DrawingTolerance.IsContextPinHole(g.DiameterMm, nonPcd.Count, pinHole != null, val.Length > 0, cbOrCs || sub.Length > 0, hasCompanionMounting);
-                string spec = FormatHoleTableSpec(val, g.DiameterMm, suf, sub, directPin);
+                PinTolerancePolicy htPolicy = null;
+                bool directPin = false;
+                if (rawDirectPin) {
+                    htPolicy = DrawingStandardsRules.ResolvePinTolerancePolicy(facts.ProcessCategory, facts.MaterialFamily, GroupMaxSpanMm(nonPcd), partMaxMm);
+                    if (!string.IsNullOrEmpty(htPolicy.WarningNote) && emittedPinWarnings != null && emittedPinWarnings.Add(htPolicy.WarningNote) && o != null) {
+                        o.Notes.Add(htPolicy.WarningNote);
+                    }
+                    directPin = htPolicy.ApplyFit;
+                }
+                string spec = FormatHoleTableSpec(val, g.DiameterMm, suf, sub, directPin, htPolicy != null ? htPolicy.FitClass : DrawingTolerance.PinFit);
                 bool isPin = directPin;
 
                 // 识别与通孔同轴的背面/正面定位销座孔（如 02-031 的 2×Ø6.6 贯通 + 同轴 2×Ø12 ↧5 H7）：
@@ -339,24 +350,32 @@ namespace TianGongCadSuite {
                         else if (Math.Abs(matchedOuterDiaMm - cOuterDia) > 0.1) { allHaveLocatingBore = false; break; }
                     }
                     if (allHaveLocatingBore && matchedOuterDiaMm > 0) {
-                        isPin = true;
-                        string outerStr = "Ø" + matchedOuterDiaMm.ToString("0.##", CultureInfo.InvariantCulture)
-                            + " H7深" + matchedOuterDepthMm.ToString("0.#", CultureInfo.InvariantCulture);
-                        spec = spec.Replace(" ", "") + "/" + outerStr;
-                        foreach (var c in nonPcd) {
-                            foreach (var oc in mainEdges) {
-                                if (oc.Kind == DwgKind.Circle && Math.Abs(oc.Cx - c.Cx) < 2e-4 && Math.Abs(oc.Cy - c.Cy) < 2e-4
-                                    && Math.Abs(oc.R * 2000.0 - matchedOuterDiaMm) < 0.15) {
-                                    extraHandled.Add(oc);
+                        htPolicy = DrawingStandardsRules.ResolvePinTolerancePolicy(facts.ProcessCategory, facts.MaterialFamily, GroupMaxSpanMm(nonPcd), partMaxMm);
+                        if (!string.IsNullOrEmpty(htPolicy.WarningNote) && emittedPinWarnings != null && emittedPinWarnings.Add(htPolicy.WarningNote) && o != null) {
+                            o.Notes.Add(htPolicy.WarningNote);
+                        }
+                        if (htPolicy.ApplyFit) {
+                            isPin = true;
+                            string outerStr = "Ø" + matchedOuterDiaMm.ToString("0.##", CultureInfo.InvariantCulture)
+                                + " " + htPolicy.FitClass + "深" + matchedOuterDepthMm.ToString("0.#", CultureInfo.InvariantCulture);
+                            spec = spec.Replace(" ", "") + "/" + outerStr;
+                            foreach (var c in nonPcd) {
+                                foreach (var oc in mainEdges) {
+                                    if (oc.Kind == DwgKind.Circle && Math.Abs(oc.Cx - c.Cx) < 2e-4 && Math.Abs(oc.Cy - c.Cy) < 2e-4
+                                        && Math.Abs(oc.R * 2000.0 - matchedOuterDiaMm) < 0.15) {
+                                        extraHandled.Add(oc);
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                string gdt = isPin
-                    ? (opt.TolDatumsAndGdt ? DrawingTolerance.HoleTableCoaxialityFrameA : DrawingTolerance.HoleTableCoaxialityFrame)
-                    : "";
+                string gdt = "";
+                if (isPin && (htPolicy == null || htPolicy.ApplyPosition)) {
+                    string posTol = htPolicy != null && !string.IsNullOrEmpty(htPolicy.PositionTolMm) ? htPolicy.PositionTolMm : "0.03";
+                    gdt = DrawingTolerance.HoleTableCoaxialityFrameFor(opt.TolDatumsAndGdt ? primaryDatum : "", posTol);
+                }
                 var grpInput = new HoleTableGroupInput { SpecText = spec, IsPinHole = isPin, GdtFrame = gdt };
                 grpInput.Circles.AddRange(nonPcd);
                 specGroups.Add(grpInput);
@@ -371,9 +390,9 @@ namespace TianGongCadSuite {
             return handled;
         }
 
-        static string FormatHoleTableSpec(string val, double diaMm, string suf, string sub, bool pin){
+        static string FormatHoleTableSpec(string val, double diaMm, string suf, string sub, bool pin, string fitClass){
             string baseSpec = val.Length > 0 ? val : ("Ø" + diaMm.ToString("0.##", CultureInfo.InvariantCulture));
-            if (pin) baseSpec += " H7";
+            if (pin) baseSpec += " " + (string.IsNullOrEmpty(fitClass) ? DrawingTolerance.PinFit : fitClass);
             string s = (baseSpec + (suf ?? "") + (string.IsNullOrEmpty(sub) ? "" : " " + sub))
                 .Replace("%DP", "深")
                 .Replace("%DI", "Ø")
@@ -409,6 +428,7 @@ namespace TianGongCadSuite {
         static void BuildSheet2AndDetails(D.DraftDocument dft, D.Sheet sheet1, D.ModelLink link, DwgWriter w1,
             Dictionary<DwgViewRole, D.DrawingView> views, DwgLayout lay, List<ModelHole> holes, double[] range,
             ModelFacts facts, ModelDatum3D datum3D, DrawingOptions opt, Wave2Carry wave2,
+            DrawingLetterAllocator letters, bool needWeldTableOnSheet2,
             string dimStyle, string centerStyle, string restoreStyle, F.Application app, DrawingOutcome o){
             if (opt == null) return;
             var mainSpec = lay.Get(DwgViewRole.Main);
@@ -460,7 +480,7 @@ namespace TianGongCadSuite {
                         RoleHint = DwgViewRole.Below
                     });
                 }
-                var obliquePlans = DrawingWave2Rules.PlanObliqueViews(holes, range);
+                var obliquePlans = DrawingWave2Rules.PlanObliqueViews(holes, range, letters);
                 overflowPlans.AddRange(obliquePlans);
             }
 
@@ -474,7 +494,7 @@ namespace TianGongCadSuite {
                 double[] spot = FindFreeDetailBox(lay.Zones, w1.Space, dDiam, dDiam);
                 if (spot != null) {
                     if (CreateAndAnnotateDetailOnSheet1(dft, sheet1, main, cl, (spot[0] + spot[2]) * 0.5, (spot[1] + spot[3]) * 0.5,
-                        "I", w1, facts, centerStyle, dimStyle, restoreStyle, app)) {
+                        DrawingLetterAllocator.RomanNumeral(1), w1, facts, centerStyle, dimStyle, restoreStyle, app)) {
                         o.Views++;
                         detailClusters.Clear();
                     }
@@ -483,8 +503,14 @@ namespace TianGongCadSuite {
 
             // 实测（天工 225）：AddDetailView 跨页迁移与 CroppingBoundaryProfile 圆形裁剪对零件视图均不生效，
             // 因此不在第 2 页为不可裁剪详图预留空网格（杜绝 02-007 第 2 页出现上下半区畸形留白及误报详图数量）。
-            if (overflowPlans.Count == 0 && holeRows.Count == 0) return;
-            if (!opt.AutoMultiSheet) return;
+            if (overflowPlans.Count == 0 && holeRows.Count == 0) {
+                if (needWeldTableOnSheet2) o.Notes.Add("焊接规范 图面空间紧凑，未自动放置「焊高对照表」，请人工在空位补附");
+                return;
+            }
+            if (!opt.AutoMultiSheet) {
+                if (needWeldTableOnSheet2) o.Notes.Add("焊接规范 图面空间紧凑，未自动放置「焊高对照表」，请人工在空位补附");
+                return;
+            }
 
             // 创建第 2 页「图页2」，继承公司模板背景图框与纸张规格（标题栏自动显示「共 2 页 第 2 页」）
             D.Sheet sheet2 = null;
@@ -619,7 +645,15 @@ namespace TianGongCadSuite {
 
                 if (!keepSheet2) {
                     try { sheet1.Activate(); Idle(app); sheet2.Delete(); } catch { }
+                    if (needWeldTableOnSheet2) o.Notes.Add("焊接规范 图面空间紧凑，未自动放置「焊高对照表」，请人工在空位补附");
                     return;
+                }
+
+                // 若第 1 页无空位放焊接件「焊高对照表」，顺手落在第 2 页空位
+                if (needWeldTableOnSheet2) {
+                    if (!PlaceWeldHeightTable(dft, sheet2, w2, s2Zones, facts, opt, o)) {
+                        o.Notes.Add("焊接规范 图面空间紧凑，未自动放置「焊高对照表」，请人工在空位补附");
+                    }
                 }
 
                 DwgWriter.ClearCollectionStyles(sheet2);
@@ -949,7 +983,7 @@ namespace TianGongCadSuite {
                 dv = sheet1.DrawingViews.AddDetailView(main, cs[0], cs[1], radSheet, cl.TargetScale, destX, destY, true);
                 Idle(app);
                 if (dv == null) return false;
-                SetViewCaption(dv, "详图 " + label);
+                SetViewCaption(dv, "局部视图 " + label);
                 SetViewScaleText(dv, cl.TargetScale);
                 try { dv.Update(); } catch { }
                 Idle(app);

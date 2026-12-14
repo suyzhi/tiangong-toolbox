@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using A=SolidEdgeAssembly;
 using P=SolidEdgePart;
 using G=SolidEdgeGeometry;
 
@@ -37,7 +40,7 @@ namespace TianGongCadSuite {
                         Array p = new double[3], n = new double[3];
                         try { plane.GetPlaneData(ref p, ref n); } catch { continue; }
                         int a = AxisOf(n);
-                        if (a < 0) { Chamfer(face, n, f); continue; }
+                        if (a < 0) { Chamfer(face, n, range, f); continue; }
                         f.FaceArea[a] += area;
                         double pos = Convert.ToDouble(p.GetValue(a));
                         offsets[a].Add(pos);
@@ -71,9 +74,12 @@ namespace TianGongCadSuite {
                                 bool seen = false;
                                 foreach (var h in holeAxes[a]) if (Math.Abs(h[0] - u) < 1e-5 && Math.Abs(h[1] - v) < 1e-5) { seen = true; break; }
                                 if (!seen) holeAxes[a].Add(new[] { u, v });
+                                if (f.SheetMetal) CollectSheetBendRadius(face, r, a, f);
                             } else {
                                 EdgeRound(face, cyl, f);
                             }
+                        } else if (hole && f.SheetMetal) {
+                            CollectSheetBendRadius(face, r, -1, f);
                         } else if (!hole) {
                             EdgeRound(face, cyl, f);
                         }
@@ -129,10 +135,16 @@ namespace TianGongCadSuite {
                 f.RevHasNonCircularEnd = hasNonAxisPlaneOnEnd;
             }
 
-            // 读取模型文件名与材料用于型材辅助判定，自动分流最终出图形态
-            string docName = "", matName = "";
+            // 读取模型文件名、材料、表面处理、热处理、名称及钣金厚度，自动分流最终出图形态与工艺类别
+            string docName = "", matName = "", surfTreat = "", heatTreat = "", partDispName = "";
             try { docName = Convert.ToString(((dynamic)document).Name) ?? ""; } catch { }
-            try { matName = ReadMaterialName(document); } catch { }
+            try { ReadModelProperties(document, out matName, out surfTreat, out heatTreat, out partDispName); } catch { }
+            f.ModelName = docName;
+            f.Material = matName;
+            f.SurfaceTreatment = surfTreat;
+            f.HeatTreatment = heatTreat;
+            f.PartDisplayName = partDispName;
+            if (f.SheetMetal) f.SheetThicknessMm = ReadSheetThicknessMm(document, f);
             int extAxis;
             var pk = DrawingProfileRules.ClassifyProfileOrFrame(f, docName, matName, out extAxis);
             if (pk != DrawingPartKind.Standard) {
@@ -141,6 +153,10 @@ namespace TianGongCadSuite {
             } else if (DrawingLatheRules.IsLathePart(f)) {
                 f.PartKind = DrawingPartKind.Lathe;
             }
+            string stem = System.IO.Path.GetFileNameWithoutExtension(docName);
+            var meta = f.ToMeta(stem);
+            f.MaterialFamily = DrawingStandardsRules.ClassifyMaterial(matName, partDispName + " " + stem);
+            f.ProcessCategory = DrawingStandardsRules.ClassifyProcess(f, meta, false);
             return f;
         }
 
@@ -172,24 +188,487 @@ namespace TianGongCadSuite {
             }
         }
 
-        static string ReadMaterialName(object document){
+        internal static void ReadModelPropertiesForAudit(object document, out string material, out string surfaceTreatment, out string heatTreatment, out string partName, out string category8){
+            ReadModelProperties(document, out material, out surfaceTreatment, out heatTreatment, out partName, out category8);
+        }
+
+        static void ReadModelProperties(object document, out string material, out string surfaceTreatment, out string heatTreatment, out string partName){
+            string cat8;
+            ReadModelProperties(document, out material, out surfaceTreatment, out heatTreatment, out partName, out cat8);
+        }
+
+        static void ReadModelProperties(object document, out string material, out string surfaceTreatment, out string heatTreatment, out string partName, out string category8){
+            material = ""; surfaceTreatment = ""; heatTreatment = ""; partName = ""; category8 = "";
             try {
                 dynamic props = ((dynamic)document).Properties;
-                if (props == null) return "";
+                if (props == null) return;
                 for (int i = 1; i <= (int)props.Count; i++) {
                     dynamic set = props.Item(i);
                     string sn = ""; try { sn = Convert.ToString(set.Name) ?? ""; } catch { }
-                    if (!sn.Equals("MechanicalModeling", StringComparison.OrdinalIgnoreCase) && !sn.Equals("Custom", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!sn.Equals("MechanicalModeling", StringComparison.OrdinalIgnoreCase)
+                        && !sn.Equals("Custom", StringComparison.OrdinalIgnoreCase)
+                        && !sn.Equals("SummaryInformation", StringComparison.OrdinalIgnoreCase)) continue;
                     for (int j = 1; j <= (int)set.Count; j++) {
                         dynamic p = set.Item(j);
-                        string pn = ""; try { pn = Convert.ToString(p.Name) ?? ""; } catch { }
-                        if (pn.Equals("Material", StringComparison.OrdinalIgnoreCase) || pn == "材料") {
-                            return Convert.ToString(p.Value) ?? "";
+                        string pn = ""; try { pn = (Convert.ToString(p.Name) ?? "").Trim(); } catch { }
+                        string pv = ""; try { pv = (Convert.ToString(p.Value) ?? "").Trim(); } catch { }
+                        if (pn.Length == 0 || pv.Length == 0) continue;
+                        if (material.Length == 0 && (pn.Equals("Material", StringComparison.OrdinalIgnoreCase) || pn == "材料" || pn == "材质")) {
+                            material = pv;
+                        } else if (surfaceTreatment.Length == 0 && (pn == "表面处理" || pn == "材料处理" || pn.Equals("SurfaceTreatment", StringComparison.OrdinalIgnoreCase))) {
+                            surfaceTreatment = pv;
+                        } else if (heatTreatment.Length == 0 && (pn == "热处理" || pn.Equals("HeatTreatment", StringComparison.OrdinalIgnoreCase))) {
+                            heatTreatment = pv;
+                        } else if (partName.Length == 0 && (pn == "零件名称" || pn == "零件名" || pn == "名称" || pn == "图纸名称" || pn == "标题" || pn.Equals("Title", StringComparison.OrdinalIgnoreCase))) {
+                            partName = pv;
+                        } else if (category8.Length == 0 && (pn == "零件八大类" || pn == "八大类" || pn == "零件类别")) {
+                            category8 = pv;
                         }
                     }
                 }
             } catch { }
-            return "";
+        }
+
+        // 读取 .asm 装配文档的结构框架特征、自定义属性与递归子件构成，供 ClassifyAssemblyRole 精准区分 BOM 总装图 vs 型材框架图 vs 方管焊接架图
+        public static AssemblyFrameFacts ReadAssemblyFrameFacts(object asmDoc, string asmPath){
+            var af = new AssemblyFrameFacts();
+            af.FileStem = string.IsNullOrEmpty(asmPath) ? "" : Path.GetFileNameWithoutExtension(asmPath);
+            if (asmDoc == null) return af;
+            string mat, surf, heat, pname, cat8;
+            ReadModelProperties(asmDoc, out mat, out surf, out heat, out pname, out cat8);
+            af.Material = mat;
+            af.SurfaceTreatment = surf;
+            af.HeatTreatment = heat;
+            af.PartName = pname;
+            af.Category8 = cat8;
+            try { af.StructuralFrameCount += (int)((dynamic)asmDoc).StructuralFrames.Count; } catch { }
+
+            var distinctChildren = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var distinctSubAsms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var walkedAsms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var leafMatCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var leafSecCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(asmPath)) {
+                try { walkedAsms.Add(Path.GetFullPath(asmPath)); } catch { walkedAsms.Add(asmPath); }
+            }
+            WalkAssemblyForFrameFacts(asmDoc as A.AssemblyDocument, af.FileStem, 0, af, distinctChildren, distinctSubAsms, walkedAsms, leafMatCache, leafSecCache);
+            af.DistinctOtherProjectPartCount = distinctChildren.Count;
+            af.DistinctOtherProjectSubAsmCount = distinctSubAsms.Count;
+            return af;
+        }
+
+        // 递归提取 .asm 框架/焊件在世界坐标系下的真实三维包围盒与全部子件三维孔特征（按文件名缓存子件孔解析，零磁盘写入）：
+        //   · 铝型材框架（hideNonProfile=true）自动跳过与视图一致的非型材附件实例；
+        //   · 将每个子零件的孔位 Point、孔轴 Axis 及开口方向精确经实例 4×4 刚体矩阵变换至装配世界坐标，使 HoleMap / Mouths / 盲孔螺纹深度在 .asm 焊件上 100% 生效。
+        public static void ReadAssemblyWorldGeometry(object asmDoc, bool hideNonProfile, out double[] worldRange, out List<ModelHole> worldHoles){
+            worldRange = null;
+            worldHoles = new List<ModelHole>();
+            var asm = asmDoc as A.AssemblyDocument;
+            if (asm == null) return;
+            double[] bounds = { double.MaxValue, double.MaxValue, double.MaxValue, double.MinValue, double.MinValue, double.MinValue };
+            var holeCache = new Dictionary<string, List<ModelHole>>(StringComparer.OrdinalIgnoreCase);
+            var bodyRangeCache = new Dictionary<string, List<double[]>>(StringComparer.OrdinalIgnoreCase);
+            WalkAssemblyWorldGeometry(asm, Transform.Identity, hideNonProfile, 0, bounds, worldHoles, holeCache, bodyRangeCache);
+            if (bounds[0] <= bounds[3] && bounds[1] <= bounds[4] && bounds[2] <= bounds[5]) {
+                worldRange = bounds;
+            }
+        }
+
+        static Transform ComposeTransform(Transform parent, Transform local){
+            if (parent == null) return local ?? Transform.Identity;
+            if (local == null) return parent;
+            var lx = new V3(local.M[0], local.M[1], local.M[2]);
+            var ly = new V3(local.M[4], local.M[5], local.M[6]);
+            var lz = new V3(local.M[8], local.M[9], local.M[10]);
+            var lo = new V3(local.M[12], local.M[13], local.M[14]);
+            return Transform.Frame(parent.Point(lo), parent.Vector(lx), parent.Vector(ly), parent.Vector(lz));
+        }
+
+        static void WalkAssemblyWorldGeometry(A.AssemblyDocument asm, Transform parentTf, bool hideNonProfile, int depth,
+            double[] bounds, List<ModelHole> worldHoles,
+            Dictionary<string, List<ModelHole>> holeCache,
+            Dictionary<string, List<double[]>> bodyRangeCache){
+            if (asm == null || depth > 5) return;
+            A.Occurrences occs = null;
+            try { occs = asm.Occurrences; } catch { return; }
+            if (occs == null) return;
+            int n = 0; try { n = occs.Count; } catch { return; }
+            for (int i = 1; i <= n; i++) {
+                A.Occurrence occ = null;
+                try { occ = occs.Item(i); } catch { continue; }
+                if (occ == null) continue;
+                try { if (!occ.Visible || occ.DisplayAsReference) continue; } catch { }
+                string f = ""; try { f = occ.OccurrenceFileName ?? ""; } catch { }
+                string cn = ""; try { cn = occ.Name ?? ""; } catch { }
+
+                Transform occTf = parentTf;
+                try {
+                    Array mat = new double[16];
+                    occ.GetMatrix(ref mat);
+                    occTf = ComposeTransform(parentTf, new Transform(mat));
+                } catch { continue; }
+
+                bool isSub = false;
+                try { isSub = occ.Subassembly; } catch { isSub = f.EndsWith(".asm", StringComparison.OrdinalIgnoreCase); }
+                if (isSub) {
+                    A.AssemblyDocument subDoc = null;
+                    try { subDoc = occ.OccurrenceDocument as A.AssemblyDocument; } catch { }
+                    if (subDoc != null) {
+                        WalkAssemblyWorldGeometry(subDoc, occTf, hideNonProfile, depth + 1, bounds, worldHoles, holeCache, bodyRangeCache);
+                    }
+                    continue;
+                }
+
+                if (hideNonProfile && DrawingStandardsRules.ShouldHideInProfileFrameView(f, cn)) continue;
+
+                object leafDoc = null;
+                try { leafDoc = occ.OccurrenceDocument; } catch { }
+                if (leafDoc == null) continue;
+                string cacheKey = f;
+                try { if (f.Length > 0) cacheKey = Path.GetFullPath(f); } catch { }
+                if (cacheKey.Length == 0) cacheKey = cn + "#" + i;
+
+                List<double[]> localBoxes;
+                if (!bodyRangeCache.TryGetValue(cacheKey, out localBoxes)) {
+                    localBoxes = new List<double[]>();
+                    foreach (var body in Bodies(leafDoc)) {
+                        try {
+                            Array bmin = new double[3], bmax = new double[3];
+                            body.GetRange(ref bmin, ref bmax);
+                            localBoxes.Add(new[] {
+                                Convert.ToDouble(bmin.GetValue(0)), Convert.ToDouble(bmin.GetValue(1)), Convert.ToDouble(bmin.GetValue(2)),
+                                Convert.ToDouble(bmax.GetValue(0)), Convert.ToDouble(bmax.GetValue(1)), Convert.ToDouble(bmax.GetValue(2))
+                            });
+                        } catch { }
+                    }
+                    bodyRangeCache[cacheKey] = localBoxes;
+                }
+                foreach (var lb in localBoxes) {
+                    for (int c = 0; c < 8; c++) {
+                        var pt = occTf.Point(new V3(lb[(c & 1) == 0 ? 0 : 3], lb[(c & 2) == 0 ? 1 : 4], lb[(c & 4) == 0 ? 2 : 5]));
+                        if (pt.X < bounds[0]) bounds[0] = pt.X;
+                        if (pt.Y < bounds[1]) bounds[1] = pt.Y;
+                        if (pt.Z < bounds[2]) bounds[2] = pt.Z;
+                        if (pt.X > bounds[3]) bounds[3] = pt.X;
+                        if (pt.Y > bounds[4]) bounds[4] = pt.Y;
+                        if (pt.Z > bounds[5]) bounds[5] = pt.Z;
+                    }
+                }
+
+                // 型材标准挤压件不提取拉伸通长的端面中心挤压内腔孔，仅提取非挤压轴向的侧壁后加工孔或攻丝孔；焊件板材提取全部孔特征
+                List<ModelHole> localHoles;
+                if (!holeCache.TryGetValue(cacheKey, out localHoles)) {
+                    localHoles = Holes(leafDoc);
+                    holeCache[cacheKey] = localHoles;
+                }
+                bool isAluMember = hideNonProfile && DrawingStandardsRules.IsAluminumProfileMemberName(f, cn);
+                double maxLocalSpan = 0;
+                int extLocalAxis = -1;
+                if (isAluMember && localBoxes.Count > 0) {
+                    double sxL = localBoxes.Max(b => b[3]) - localBoxes.Min(b => b[0]);
+                    double syL = localBoxes.Max(b => b[4]) - localBoxes.Min(b => b[1]);
+                    double szL = localBoxes.Max(b => b[5]) - localBoxes.Min(b => b[2]);
+                    maxLocalSpan = Math.Max(sxL, Math.Max(syL, szL));
+                    extLocalAxis = szL >= sxL && szL >= syL ? 2 : (sxL >= syL ? 0 : 1);
+                }
+                foreach (var lh in localHoles) {
+                    if (lh == null) continue;
+                    if (isAluMember && extLocalAxis >= 0 && maxLocalSpan > 0.08) {
+                        double[] la = { Math.Abs(lh.Axis.X), Math.Abs(lh.Axis.Y), Math.Abs(lh.Axis.Z) };
+                        if (la[extLocalAxis] > 0.99 && (lh.Spec == null || lh.Spec.Kind != HoleKind.Tapped)) continue;
+                    }
+                    V3 wAxisRaw = occTf.Vector(lh.Axis);
+                    if (!wAxisRaw.Finite || wAxisRaw.Length < 1e-9) continue;
+                    var wh = new ModelHole {
+                        Point = occTf.Point(lh.Point),
+                        Axis = wAxisRaw.Unit(),
+                        Radius = lh.Radius,
+                        Lo = lh.Lo,
+                        Hi = lh.Hi,
+                        Depth = lh.Depth,
+                        Through = lh.Through,
+                        BlindLo = lh.BlindLo,
+                        BlindHi = lh.BlindHi,
+                        CbRadius = lh.CbRadius,
+                        CbDepth = lh.CbDepth,
+                        CsRadius = lh.CsRadius,
+                        CsAngle = lh.CsAngle,
+                        Spec = lh.Spec
+                    };
+                    foreach (var sg in lh.Segments) {
+                        wh.Segments.Add(new ModelHole { Point = wh.Point, Axis = wh.Axis, Radius = sg.Radius, Lo = sg.Lo, Hi = sg.Hi, BlindLo = sg.BlindLo, BlindHi = sg.BlindHi });
+                    }
+                    worldHoles.Add(wh);
+                }
+            }
+        }
+
+        static void WalkAssemblyForFrameFacts(A.AssemblyDocument asm, string rootStem, int depth, AssemblyFrameFacts af,
+            HashSet<string> distinctChildren, HashSet<string> distinctSubAsms, HashSet<string> walkedAsms,
+            Dictionary<string, string> leafMatCache, Dictionary<string, string> leafSecCache){
+            if (asm == null || depth > 4) return;
+            A.Occurrences occs = null;
+            try { occs = asm.Occurrences; } catch { return; }
+            if (occs == null) return;
+            int n = 0; try { n = occs.Count; } catch { }
+            for (int i = 1; i <= n; i++) {
+                A.Occurrence occ = null;
+                try { occ = occs.Item(i); } catch { continue; }
+                if (occ == null) continue;
+                try { if (!occ.Visible || occ.DisplayAsReference) continue; } catch { }
+                string f = ""; try { f = occ.OccurrenceFileName ?? ""; } catch { }
+                string cn = ""; try { cn = occ.Name ?? ""; } catch { }
+                string stem = "";
+                if (f.Length > 0) {
+                    try { stem = Path.GetFileNameWithoutExtension(f); } catch { stem = f; }
+                }
+                bool isSub = false;
+                try { isSub = occ.Subassembly; } catch { isSub = f.EndsWith(".asm", StringComparison.OrdinalIgnoreCase); }
+                if (isSub) {
+                    bool otherProj = DrawingStandardsRules.IsDistinctProjectManufacturedChild(stem, rootStem);
+                    if (otherProj) {
+                        distinctChildren.Add(stem);
+                        distinctSubAsms.Add(stem);
+                        continue;
+                    }
+                    string fullKey = f;
+                    try { if (f.Length > 0) fullKey = Path.GetFullPath(f); } catch { }
+                    if (fullKey.Length == 0 || walkedAsms.Add(fullKey)) {
+                        A.AssemblyDocument subDoc = null;
+                        try { subDoc = occ.OccurrenceDocument as A.AssemblyDocument; } catch { }
+                        if (subDoc != null) {
+                            try { af.StructuralFrameCount += (int)((dynamic)subDoc).StructuralFrames.Count; } catch { }
+                            WalkAssemblyForFrameFacts(subDoc, rootStem, depth + 1, af, distinctChildren, distinctSubAsms, walkedAsms, leafMatCache, leafSecCache);
+                        }
+                    }
+                    continue;
+                }
+
+                af.TotalLeafCount++;
+                bool threePart;
+                if (DrawingStandardsRules.IsAluminumProfileMemberName(f, cn)) {
+                    af.AluProfileLeafCount++;
+                    string tok = DrawingStandardsRules.ExtractSectionSpecToken(f, cn, out threePart);
+                    tok = ResolveVerifiedMemberSectionToken(occ, f, cn, tok, false, leafSecCache);
+                    if (tok.Length > 0) af.AluSectionTokens.Add(tok);
+                } else if (DrawingStandardsRules.IsSteelSectionMemberName(f, cn)) {
+                    af.SteelTubeLeafCount++;
+                    string tok = DrawingStandardsRules.ExtractSectionSpecToken(f, cn, out threePart);
+                    tok = ResolveVerifiedMemberSectionToken(occ, f, cn, tok, true, leafSecCache);
+                    if (tok.Length > 0) af.SteelSectionTokens.Add(tok);
+                } else if (DrawingBatch.IsStandardOrVendorName(f, cn)) {
+                    af.StandardOrVendorLeafCount++;
+                } else {
+                    if (DrawingStandardsRules.IsWeldPlateOrBlockName(f, cn)) {
+                        af.WeldPlateOrBlockLeafCount++;
+                    }
+                    bool isParentSub = DrawingStandardsRules.IsInternalSubPieceOfParent(stem, rootStem);
+                    if (isParentSub) {
+                        af.ParentSubPieceLeafCount++;
+                    }
+                    if (isParentSub || DrawingBatch.IsRawMemberOrGussetFile(f, DrawingBatch.IsPotentialFabricationAsmStem(rootStem))) {
+                        af.InternalSubPieceLeafCount++;
+                    }
+                    if (DrawingStandardsRules.IsDistinctProjectManufacturedChild(stem, rootStem)) {
+                        distinctChildren.Add(stem);
+                    }
+                }
+
+                bool isCustomNonHardwareChild = !DrawingBatch.IsStandardOrVendorName(f, cn)
+                    && (DrawingStandardsRules.IsSteelSectionMemberName(f, cn)
+                        || DrawingStandardsRules.IsWeldPlateOrBlockName(f, cn)
+                        || DrawingStandardsRules.IsDistinctProjectManufacturedChild(stem, rootStem)
+                        || DrawingStandardsRules.IsInternalSubPieceOfParent(stem, rootStem)
+                        || stem.Length > 0);
+                if (string.IsNullOrEmpty(af.Material) && af.ChildMaterials.Count < 16 && isCustomNonHardwareChild) {
+                    string mKey = f.Length > 0 ? f : (cn + "#" + i);
+                    string lMat;
+                    if (!leafMatCache.TryGetValue(mKey, out lMat)) {
+                        lMat = "";
+                        try {
+                            object lDoc = occ.OccurrenceDocument;
+                            if (lDoc != null) {
+                                string lm, ls, lh, lp, lc;
+                                ReadModelProperties(lDoc, out lm, out ls, out lh, out lp, out lc);
+                                lMat = (lm ?? "").Trim();
+                            }
+                        } catch { }
+                        leafMatCache[mKey] = lMat;
+                    }
+                    if (!string.IsNullOrEmpty(lMat)) af.ChildMaterials.Add(lMat);
+                }
+            }
+        }
+
+        // 实测三维实体截面尺寸与壁厚校核（解决设计师借用「方形型钢 F 40×40×3.par」改草图为 60×60×4 却未改子零件文件名导致错标「使用40*40*3方管焊接」的问题）
+        static string ResolveVerifiedMemberSectionToken(A.Occurrence occ, string filePath, string compName, string nameToken, bool isSteelTube, Dictionary<string, string> cache){
+            string key = (isSteelTube ? "S|" : "A|") + (!string.IsNullOrEmpty(filePath) ? filePath : (compName ?? ""));
+            string cached;
+            if (cache != null && key.Length > 2 && cache.TryGetValue(key, out cached)) {
+                return cached.Length > 0 ? cached : (nameToken ?? "");
+            }
+            string measured = "";
+            try {
+                object lDoc = occ != null ? occ.OccurrenceDocument : null;
+                if (lDoc != null) measured = MeasureActualSectionToken(lDoc, nameToken ?? "", isSteelTube);
+            } catch { }
+            if (cache != null && key.Length > 2) cache[key] = measured;
+            return measured.Length > 0 ? measured : (nameToken ?? "");
+        }
+
+        static string MeasureActualSectionToken(object leafDoc, string fallbackToken, bool isSteelTube){
+            var bodies = new List<G.Body>(Bodies(leafDoc));
+            if (bodies.Count == 0) return "";
+            double x0 = double.MaxValue, y0 = double.MaxValue, z0 = double.MaxValue;
+            double x1 = double.MinValue, y1 = double.MinValue, z1 = double.MinValue;
+            double totalVolMm3 = 0;
+            var axisPlanes = new[] { new List<double>(), new List<double>(), new List<double>() };
+            foreach (var b in bodies) {
+                try {
+                    Array lo = new double[3], hi = new double[3];
+                    b.GetExactRange(ref lo, ref hi);
+                    x0 = Math.Min(x0, Convert.ToDouble(lo.GetValue(0)));
+                    y0 = Math.Min(y0, Convert.ToDouble(lo.GetValue(1)));
+                    z0 = Math.Min(z0, Convert.ToDouble(lo.GetValue(2)));
+                    x1 = Math.Max(x1, Convert.ToDouble(hi.GetValue(0)));
+                    y1 = Math.Max(y1, Convert.ToDouble(hi.GetValue(1)));
+                    z1 = Math.Max(z1, Convert.ToDouble(hi.GetValue(2)));
+                    double vol = Math.Abs(b.Volume);
+                    if (!double.IsNaN(vol) && !double.IsInfinity(vol)) totalVolMm3 += vol * 1e9;
+                    if (isSteelTube) {
+                        G.Faces faces = (G.Faces)b.get_Faces(G.FeatureTopologyQueryTypeConstants.igQueryAll);
+                        foreach (G.Face f in faces) {
+                            var pl = f.Geometry as G.Plane;
+                            if (pl == null) continue;
+                            Array pp = new double[3], nn = new double[3];
+                            pl.GetPlaneData(ref pp, ref nn);
+                            int a = AxisOf(nn);
+                            if (a >= 0) axisPlanes[a].Add(Convert.ToDouble(pp.GetValue(a)));
+                        }
+                    }
+                } catch { }
+            }
+            if (x0 >= x1 || y0 >= y1 || z0 >= z1) return "";
+            double[] mins = { x0, y0, z0 };
+            double[] maxs = { x1, y1, z1 };
+            double[] spansMm = { (x1 - x0) * 1000.0, (y1 - y0) * 1000.0, (z1 - z0) * 1000.0 };
+            int[] idx = { 0, 1, 2 };
+            Array.Sort(idx, (u, v) => spansMm[u].CompareTo(spansMm[v]));
+            double s0 = spansMm[idx[0]], s1 = spansMm[idx[1]], s2 = spansMm[idx[2]];
+            if (s0 < 12.0 || s1 > 260.0 || s2 < Math.Max(45.0, s1 * 1.35)) return "";
+            int aMm = (int)Math.Round(s0);
+            int bMm = (int)Math.Round(s1);
+            if (!isSteelTube) {
+                if (!string.IsNullOrEmpty(fallbackToken)) {
+                    var ps = fallbackToken.Split('*');
+                    double fa, fb;
+                    if (ps.Length >= 2
+                        && double.TryParse(ps[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fa)
+                        && double.TryParse(ps[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fb)) {
+                        double fMin = Math.Min(fa, fb), fMax = Math.Max(fa, fb);
+                        if (Math.Abs(fMin - aMm) <= 1.5 && Math.Abs(fMax - bMm) <= 1.5) return fallbackToken;
+                    }
+                }
+                return aMm.ToString(System.Globalization.CultureInfo.InvariantCulture) + "*" + bMm.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            // 方管/矩管：测量真实壁厚（优先取横截面内腔对称平行平面距外壁距离，兜底按实心横截面积反解）
+            double wallMm = 0;
+            var wallCands = new List<double>();
+            foreach (int ca in new[] { idx[0], idx[1] }) {
+                var distinct = DrawingPlan.Distinct(axisPlanes[ca], 2e-5);
+                if (distinct.Count < 4) continue;
+                double outerLo = mins[ca], outerHi = maxs[ca];
+                double maxWall = Math.Min(s0, s1) * 0.25;
+                foreach (double p in distinct) {
+                    double dLo = (p - outerLo) * 1000.0;
+                    if (dLo >= 0.9 && dLo <= maxWall) {
+                        bool hasSymHi = distinct.Any(q => Math.Abs(((outerHi - q) * 1000.0) - dLo) <= 0.25);
+                        if (hasSymHi) wallCands.Add(dLo);
+                    }
+                }
+            }
+            if (wallCands.Count > 0) {
+                wallMm = Math.Round(wallCands.OrderBy(w => w).ElementAt(wallCands.Count / 2) * 2.0) / 2.0;
+            } else if (totalVolMm3 > 100.0 && s2 > 10.0) {
+                double areaMm2 = totalVolMm3 / s2;
+                double sumAB = s0 + s1;
+                double disc = sumAB * sumAB - 4.0 * areaMm2;
+                if (disc > 0 && areaMm2 < s0 * s1 * 0.72) {
+                    double tEst = (sumAB - Math.Sqrt(disc)) / 4.0;
+                    if (tEst >= 0.9 && tEst <= Math.Min(s0, s1) * 0.25) {
+                        wallMm = Math.Round(tEst * 2.0) / 2.0;
+                    }
+                }
+            }
+            if (wallMm < 0.9) {
+                if (!string.IsNullOrEmpty(fallbackToken)) {
+                    var ps = fallbackToken.Split('*');
+                    double fa, fb;
+                    if (ps.Length >= 3
+                        && double.TryParse(ps[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fa)
+                        && double.TryParse(ps[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fb)
+                        && Math.Abs(Math.Min(fa, fb) - aMm) <= 1.5 && Math.Abs(Math.Max(fa, fb) - bMm) <= 1.5) {
+                        return fallbackToken;
+                    }
+                }
+                return "";
+            }
+            string tStr = Math.Abs(wallMm - Math.Round(wallMm)) < 0.05
+                ? ((int)Math.Round(wallMm)).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : wallMm.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+            return aMm.ToString(System.Globalization.CultureInfo.InvariantCulture) + "*" + bMm.ToString(System.Globalization.CultureInfo.InvariantCulture) + "*" + tStr;
+        }
+
+        // 读取钣金件料厚（毫米）：优先读天工钣金变量表的 Material Thickness / 料厚，失败时回退最小轴尺寸
+        static double ReadSheetThicknessMm(object document, ModelFacts f){
+            try {
+                dynamic vars = ((dynamic)document).Variables;
+                if (vars != null) {
+                    foreach (var vName in new[] { "Material Thickness", "MaterialThickness", "材料厚度", "料厚", "Thickness" }) {
+                        try {
+                            dynamic v = vars.Item(vName);
+                            if (v != null) {
+                                double val = Math.Abs(Convert.ToDouble(v.Value)) * 1000.0;
+                                if (val >= 0.1 && val <= 40.0) return Math.Round(val, 2);
+                            }
+                        } catch { }
+                    }
+                }
+            } catch { }
+            if (f != null && f.Size != null && f.Size.Length >= 3) {
+                double m = Math.Min(f.Size[0], Math.Min(f.Size[1], f.Size[2])) * 1000.0;
+                if (m >= 0.1 && m <= 30.0) return Math.Round(m, 2);
+            }
+            return 0;
+        }
+
+        // 收集钣金折弯内圆角半径（凹圆柱面但不是整圆孔：圆弧边扫角 < 190° 且轴向弯边长度 ≥ 4mm），供厚板刨槽折弯红线检测
+        static void CollectSheetBendRadius(G.Face face, double radiusM, int axis, ModelFacts f){
+            double rMm = Math.Round(radiusM * 1000.0, 2);
+            if (rMm < 0.15 || rMm > 30.0) return;
+            try {
+                bool hasFullCircle = false, hasArc = false;
+                foreach (G.Edge e in (G.Edges)face.Edges) {
+                    if (e.Geometry is G.Circle) {
+                        bool closed = true;
+                        try { closed = e.IsClosed; } catch { }
+                        if (closed) { hasFullCircle = true; break; }
+                        hasArc = true;
+                    }
+                }
+                if (hasFullCircle || !hasArc) return;
+                Array lo = new double[3], hi = new double[3];
+                face.GetExactRange(ref lo, ref hi);
+                double span = 0;
+                if (axis >= 0 && axis <= 2) {
+                    span = Math.Abs(Convert.ToDouble(hi.GetValue(axis)) - Convert.ToDouble(lo.GetValue(axis)));
+                } else {
+                    for (int k = 0; k < 3; k++) span = Math.Max(span, Math.Abs(Convert.ToDouble(hi.GetValue(k)) - Convert.ToDouble(lo.GetValue(k))));
+                }
+                if (span < 0.004) return;
+                if (!f.BendInnerRadiiMm.Any(x => Math.Abs(x - rMm) < 0.05)) f.BendInnerRadiiMm.Add(rMm);
+            } catch { }
         }
 
         // 回转体 / 销子端部的 45° 锥面外倒角（如 02-029 销底 C1）：记录精确倒角边长供 DropNearOutline 过滤掉紧贴 0 的 1mm 坐标线
@@ -207,8 +686,8 @@ namespace TianGongCadSuite {
             } catch { }
         }
 
-        // 倒角面：法向在两个轴之间 45°、窄（两个方向的宽度都不超过 6mm）。记下边长（C 几）
-        static void Chamfer(G.Face face, Array n, ModelFacts f){
+        // 倒角面：法向在两个轴之间 45°、窄（常规 ≤6mm；外轮廓正交角大倒角如 4-C10 放宽到 ≤15mm 且不超短边 28%）。记下边长（C 几）
+        static void Chamfer(G.Face face, Array n, double[] range, ModelFacts f){
             try {
                 double[] v = { Math.Abs(Convert.ToDouble(n.GetValue(0))), Math.Abs(Convert.ToDouble(n.GetValue(1))), Math.Abs(Convert.ToDouble(n.GetValue(2))) };
                 int big = 0; for (int i = 0; i < 3; i++) if (v[i] > 0.2) big++;
@@ -216,9 +695,21 @@ namespace TianGongCadSuite {
                 int i1 = -1, i2 = -1; for (int i = 0; i < 3; i++) if (v[i] > 0.2) { if (i1 < 0) i1 = i; else i2 = i; }
                 if (Math.Abs(v[i1] - v[i2]) > 0.02) return;   // 不是 45°
                 Array a = new double[3], b = new double[3]; face.GetExactRange(ref a, ref b);
-                double e1 = Math.Abs(Convert.ToDouble(b.GetValue(i1)) - Convert.ToDouble(a.GetValue(i1))), e2 = Math.Abs(Convert.ToDouble(b.GetValue(i2)) - Convert.ToDouble(a.GetValue(i2)));
+                double a1 = Convert.ToDouble(a.GetValue(i1)), b1 = Convert.ToDouble(b.GetValue(i1));
+                double a2 = Convert.ToDouble(a.GetValue(i2)), b2 = Convert.ToDouble(b.GetValue(i2));
+                double e1 = Math.Abs(b1 - a1), e2 = Math.Abs(b2 - a2);
                 double leg = Math.Min(e1, e2);
-                if (leg > 0.006 || leg < 1e-5) return;
+                if (leg < 1e-5 || leg > 0.015 + 1e-6) return;
+                if (leg > 0.006) {
+                    if (Math.Abs(e1 - e2) > 2e-4) return;
+                    if (leg > 0.28 * Math.Min(f.Size[i1], f.Size[i2])) return;
+                    if (range == null || range.Length < 6) return;
+                    double rLo1 = Math.Min(range[i1], range[i1 + 3]), rHi1 = Math.Max(range[i1], range[i1 + 3]);
+                    double rLo2 = Math.Min(range[i2], range[i2 + 3]), rHi2 = Math.Max(range[i2], range[i2 + 3]);
+                    bool onOuter1 = Math.Abs(Math.Min(a1, b1) - rLo1) <= 2e-4 || Math.Abs(Math.Max(a1, b1) - rHi1) <= 2e-4;
+                    bool onOuter2 = Math.Abs(Math.Min(a2, b2) - rLo2) <= 2e-4 || Math.Abs(Math.Max(a2, b2) - rHi2) <= 2e-4;
+                    if (!onOuter1 || !onOuter2) return;
+                }
                 f.Chamfers.Add(Math.Round(leg * 1000, 2));
                 f.AddEdgeOffset(i1, leg); f.AddEdgeOffset(i2, leg);
             } catch { }
@@ -290,8 +781,24 @@ namespace TianGongCadSuite {
                     lo = Math.Min(lo, t); hi = Math.Max(hi, t);
                 }
             } catch { }
-            if (lo > hi) {
-                try { Array a = new double[3], b = new double[3]; face.GetExactRange(ref a, ref b); double t1 = (V3.From(a) - p).Dot(axis), t2 = (V3.From(b) - p).Dot(axis); lo = Math.Min(t1, t2); hi = Math.Max(t1, t2); } catch { return false; }
+            if (hi - lo <= 1e-6) {
+                try {
+                    Array a = new double[3], b = new double[3];
+                    face.GetExactRange(ref a, ref b);
+                    int domAx = AxisOf(new double[] { axis.X, axis.Y, axis.Z });
+                    if (domAx >= 0) {
+                        double p0 = domAx == 0 ? p.X : (domAx == 1 ? p.Y : p.Z);
+                        double sg = (domAx == 0 ? axis.X : (domAx == 1 ? axis.Y : axis.Z)) >= 0 ? 1.0 : -1.0;
+                        double t1 = (Convert.ToDouble(a.GetValue(domAx)) - p0) * sg;
+                        double t2 = (Convert.ToDouble(b.GetValue(domAx)) - p0) * sg;
+                        lo = Math.Min(lo, Math.Min(t1, t2));
+                        hi = Math.Max(hi, Math.Max(t1, t2));
+                    } else {
+                        double t1 = (V3.From(a) - p).Dot(axis), t2 = (V3.From(b) - p).Dot(axis);
+                        lo = Math.Min(lo, Math.Min(t1, t2));
+                        hi = Math.Max(hi, Math.Max(t1, t2));
+                    }
+                } catch { if (lo > hi) return false; }
             }
             return hi - lo > 1e-7;
         }
@@ -348,6 +855,11 @@ namespace TianGongCadSuite {
 
         static bool DiskWithin(G.Face f, V3 center, V3 axis, double r){
             try {
+                // 沉孔/台阶孔底部的环形肩面（外径 R = r、内有通孔 r_in）外接框同样是 [-r, +r]，但面积远小于实心圆盘 πr²；
+                // 必须校验平面面积接近完整实心圆盘（≥ 94% πr²），防止把 Ø28/Ø22 台阶环面误判为盲孔平底封口而拆断台阶孔剖视。
+                double area = 0;
+                try { area = Math.Abs(f.Area); } catch { }
+                if (area > 1e-12 && area < Math.PI * r * r * 0.94) return false;
                 Array a = new double[3], b = new double[3]; f.GetExactRange(ref a, ref b);
                 var lo = V3.From(a); var hi = V3.From(b);
                 // 轴对齐的外框：垂直于轴的两个方向上半宽不超过 r（留 1% 余量）

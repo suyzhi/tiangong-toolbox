@@ -153,11 +153,53 @@ namespace TianGongCadSuite {
                     raw.Add(new DwgTarget { Edge = e, KeyPoint = true, X = e.Cx, Y = e.Cy, Coord = horizontal ? e.Cx : e.Cy });
                 }
             }
-            // 外形的最外端是圆弧（销子的球头、圆头板）时那里没有直线，总长就标不出来：补一个落在圆弧最外点上的落点
+            // 被圆柱接缝拆成两段相邻共圆弧的半圆槽底（|Sweep1|+|Sweep2|≈π）：同样提取其圆心作为坐标落点
+            var partArcs = edges.Where(e => e != null && e.Kind == DwgKind.Arc && Math.Abs(e.Sweep) >= 0.25 && Math.Abs(e.Sweep) < Math.PI - 1e-6).ToList();
+            for (int i = 0; i < partArcs.Count; i++) {
+                var a = partArcs[i];
+                for (int j = i + 1; j < partArcs.Count; j++) {
+                    var b = partArcs[j];
+                    if (Math.Abs(a.Cx - b.Cx) <= SameCoord * 2 && Math.Abs(a.Cy - b.Cy) <= SameCoord * 2
+                        && Math.Abs(a.R - b.R) <= SameCoord && Math.Abs((Math.Abs(a.Sweep) + Math.Abs(b.Sweep)) - Math.PI) < 0.14
+                        && EdgesShareEndpoint(a, b, SameCoord * 2.5)) {
+                        raw.Add(new DwgTarget { Edge = a, KeyPoint = true, X = a.Cx, Y = a.Cy, Coord = horizontal ? a.Cx : a.Cy });
+                        break;
+                    }
+                }
+            }
+            // 外形的最外端是圆弧（销子的球头、圆头板）或纯斜线尖角（角垫片 305.06 尖端）时那里没有正交直线，补一个关键点落点保住总长/总宽
             var box = Box(edges);
+            // 斜面过渡折点与斜撑/筋板 T 型搭接端点（如角垫片 100、V 型块 10/45/55/90、型材架 45° 斜撑 228.28/3791.72、焊接立柱角筋板 90）：
+            // 非倒角长斜线（min(|dx|,|dy|) > 6mm）的端点只要落在任一正交边端点或边身上，即记为该斜线自身的端点 KeyPoint 落点（兼容 .asm 连续立柱无中点分割）
+            foreach (var s in edges) {
+                if (s == null || s.Kind != DwgKind.Line || s.IsHorizontal || s.IsVertical) continue;
+                if (Math.Min(Math.Abs(s.X2 - s.X1), Math.Abs(s.Y2 - s.Y1)) <= 0.006 + 1e-6) continue;
+                if (IsChamferEdge(s, edges, box)) continue;
+                double[,] spts = { { s.X1, s.Y1 }, { s.X2, s.Y2 } };
+                for (int pi = 0; pi < 2; pi++) {
+                    double px = spts[pi, 0], py = spts[pi, 1];
+                    bool touchesOrtho = false;
+                    foreach (var e in edges) {
+                        if (e == null || e.Kind != DwgKind.Line || e.Length < 0.0015) continue;
+                        if (!e.IsHorizontal && !e.IsVertical) continue;
+                        if (PointOnOrthoSegment(e, px, py, 1e-4)) {
+                            touchesOrtho = true;
+                            break;
+                        }
+                    }
+                    if (touchesOrtho) {
+                        raw.Add(new DwgTarget {
+                            Edge = s, KeyPoint = true,
+                            X = px, Y = py,
+                            Coord = horizontal ? px : py
+                        });
+                    }
+                }
+            }
             double blo = horizontal ? box[0] : box[1], bhi = horizontal ? box[2] : box[3];
             foreach (double ext in new[] { blo, bhi }) {
                 if (raw.Any(t => Math.Abs(t.Coord - ext) <= SameCoord)) continue;
+                bool addedArc = false;
                 foreach (var e in edges) {
                     if (e.Kind == DwgKind.Line) continue;
                     double c = horizontal ? e.Cx : e.Cy, sgn = ext > c ? 1 : -1;
@@ -166,7 +208,26 @@ namespace TianGongCadSuite {
                     if (e.Kind == DwgKind.Arc && !OnArc(e, px, py)) continue;
                     // 关键点 = 圆弧的象限点（天工圆弧有上下左右四个轮廓关键点）；按"线上一点"挂会建不出来（e2e-8 的 029 失败 4 个）
                     raw.Add(new DwgTarget { Edge = e, KeyPoint = true, Quadrant = true, X = px, Y = py, Coord = ext });
+                    addedArc = true;
                     break;
+                }
+                if (!addedArc) {
+                    DwgEdge bestLine = null;
+                    double bestPx = 0, bestPy = 0;
+                    foreach (var e in edges) {
+                        if (e == null || e.Kind != DwgKind.Line) continue;
+                        double c1 = horizontal ? e.X1 : e.Y1;
+                        double c2 = horizontal ? e.X2 : e.Y2;
+                        if (Math.Abs(c1 - ext) <= SameCoord && (bestLine == null || e.Length > bestLine.Length)) {
+                            bestLine = e; bestPx = e.X1; bestPy = e.Y1;
+                        }
+                        if (Math.Abs(c2 - ext) <= SameCoord && (bestLine == null || e.Length > bestLine.Length)) {
+                            bestLine = e; bestPx = e.X2; bestPy = e.Y2;
+                        }
+                    }
+                    if (bestLine != null) {
+                        raw.Add(new DwgTarget { Edge = bestLine, KeyPoint = true, X = bestPx, Y = bestPy, Coord = ext });
+                    }
                 }
             }
             // 图元向尺寸线一侧伸到的极值（按 0.5mm 量化，同侧平齐的两条边再按长度挑更长的主轮廓边）
@@ -182,11 +243,17 @@ namespace TianGongCadSuite {
                 }
                 return Math.Round(p * 2000.0);
             };
+            // 同坐标优先级：圆/弧心(2) > 正交直线边(1) > 斜面折点顶点(0)
+            Func<DwgTarget, int> kindRank = t => {
+                if (t.KeyPoint && t.Edge != null && t.Edge.Kind != DwgKind.Line) return 2;
+                if (!t.KeyPoint) return 1;
+                return 0;
+            };
             var result = new List<DwgTarget>();
             foreach (var g in Cluster(raw, t => t.Coord, SameCoord)) {
-                var best = g.OrderByDescending(t => t.KeyPoint ? 1 : 0)
+                var best = g.OrderByDescending(kindRank)
                     .ThenByDescending(reach)
-                    .ThenByDescending(t => t.KeyPoint ? t.Edge.R : t.Edge.Length)
+                    .ThenByDescending(t => (t.KeyPoint && t.Edge.Kind != DwgKind.Line) ? t.Edge.R : t.Edge.Length)
                     .First();
                 result.Add(best);
             }
@@ -264,6 +331,42 @@ namespace TianGongCadSuite {
 
         // 点 (x,y)（已在圆上）是不是落在这段弧扫过的范围里
         static bool OnArc(DwgEdge a, double x, double y){ return OnArcAngle(a, Math.Atan2(y - a.Cy, x - a.Cx)); }
+        public static bool IsPointOnArc(DwgEdge a, double x, double y){ return a != null && OnArc(a, x, y); }
+
+        // 判断投影视图是否为「纯等厚平板侧边厚度视图」（无圆、无弧、无斜边，厚度方向仅上下/左右两条轮廓线且无任何半厚盲槽/台阶）：
+        // 此类视图在工程图上仅用于标板厚（如 2mm / 5mm 垫片），沿板长方向的内部竖线全是主视图斜面/槽口投影线，不应再标一排小数坐标。
+        public static bool IsUniformThicknessEdgeView(IList<DwgEdge> edges, bool thicknessAlongY){
+            if (edges == null || edges.Count < 4) return false;
+            var thickCoords = new List<double>();
+            var alongCoords = new List<double>();
+            var perpLines = new List<DwgEdge>();
+            foreach (var e in edges) {
+                if (e == null) continue;
+                if (e.Kind != DwgKind.Line) return false;
+                if (!e.IsHorizontal && !e.IsVertical) return false;
+                if (thicknessAlongY ? e.IsHorizontal : e.IsVertical) {
+                    thickCoords.Add(thicknessAlongY ? e.Y1 : e.X1);
+                    alongCoords.Add(thicknessAlongY ? e.X1 : e.Y1);
+                    alongCoords.Add(thicknessAlongY ? e.X2 : e.Y2);
+                } else {
+                    perpLines.Add(e);
+                    alongCoords.Add(thicknessAlongY ? e.X1 : e.Y1);
+                }
+            }
+            var dThick = Distinct(thickCoords, 5e-5);
+            if (dThick.Count != 2 || perpLines.Count < 2) return false;
+            double tLo = dThick[0], tHi = dThick[1];
+            double thick = tHi - tLo;
+            if (thick <= 1e-4) return false;
+            double aLo = alongCoords.Min(), aHi = alongCoords.Max();
+            if (aHi - aLo < thick * 3.5) return false;
+            foreach (var p in perpLines) {
+                double pLo = thicknessAlongY ? Math.Min(p.Y1, p.Y2) : Math.Min(p.X1, p.X2);
+                double pHi = thicknessAlongY ? Math.Max(p.Y1, p.Y2) : Math.Max(p.X1, p.X2);
+                if (Math.Abs(pLo - tLo) > 5e-5 || Math.Abs(pHi - tHi) > 5e-5) return false;
+            }
+            return true;
+        }
 
         // 圆弧真正的中点（弧曲线上，而非圆心）：给 R 标注找最近空地与测引线长度用。
         // 以前拿圆心当锚点，大半径圆弧（02-010 的 R35/R34）会被误以为在零件正中间，把引线横穿整张视图拉到对侧。
@@ -282,6 +385,17 @@ namespace TianGongCadSuite {
             if (run == null || run.Origin == null || run.Targets.Count != 2) return false;
             if (!run.Origin.KeyPoint || run.Origin.Edge == null || run.Origin.Edge.Kind != DwgKind.Circle) return false;
             return run.Targets.All(t => t.Quadrant && t.Edge != null && t.Edge.Kind == DwgKind.Circle);
+        }
+
+        // 提取一条坐标尺寸链已标注的全部视图轴向坐标（含基准 Origin 与全部 Targets），供单斜边角度过约束去重校验
+        public static List<double> RunCoords(OrdinateRun run){
+            var list = new List<double>();
+            if (run == null || run.Origin == null) return list;
+            list.Add(run.Origin.Coord);
+            foreach (var t in run.Targets) {
+                if (t != null) list.Add(t.Coord);
+            }
+            return list;
         }
 
         // 在一组同类孔 / 圆弧 / 倒角中挑选最合适的引线代表：
@@ -429,7 +543,7 @@ namespace TianGongCadSuite {
             }
             var sorted = targets.OrderBy(t => t.Coord).ToList();
             double lo = sorted[0].Coord, hi = sorted[sorted.Count - 1].Coord, mid = (lo + hi) / 2;
-            var center = sorted.FirstOrDefault(t => t.KeyPoint && Math.Abs(t.Coord - mid) <= SameCoord);
+            var center = sorted.FirstOrDefault(t => t.KeyPoint && (t.Edge == null || t.Edge.Kind != DwgKind.Line) && Math.Abs(t.Coord - mid) <= SameCoord);
             if (center != null && sorted.Count >= 3) {
                 bool sym = sorted.All(t => sorted.Any(u => Math.Abs((u.Coord - mid) + (t.Coord - mid)) <= SameCoord * 2));
                 if (sym) { symmetric = true; return center; }
@@ -481,10 +595,14 @@ namespace TianGongCadSuite {
             return Ordinate(edges, horizontal, scale, box, lowSide, offsetPaper, chamferTol, exactOffsets, sheetMetal, null, false);
         }
         public static OrdinateRun Ordinate(IList<DwgEdge> edges, bool horizontal, double scale, double[] box, bool lowSide, double offsetPaper, double chamferTol, IList<double> exactOffsets, bool sheetMetal, double? forcedOriginCoord, bool frameSimplify){
+            return Ordinate(edges, horizontal, scale, box, lowSide, offsetPaper, chamferTol, exactOffsets, sheetMetal, forcedOriginCoord, frameSimplify, 0.0);
+        }
+        public static OrdinateRun Ordinate(IList<DwgEdge> edges, bool horizontal, double scale, double[] box, bool lowSide, double offsetPaper, double chamferTol, IList<double> exactOffsets, bool sheetMetal, double? forcedOriginCoord, bool frameSimplify, double profileSectionM){
             var ts = Targets(edges, horizontal, lowSide);
             ts = DropNearOutline(ts, edges, horizontal, box, chamferTol, exactOffsets, sheetMetal);
+            ts = DropChamferSeamTargets(ts, edges, horizontal, box);
             if (frameSimplify) {
-                ts = DrawingProfileRules.SimplifyFrameTargets(ts, edges, horizontal, box, forcedOriginCoord, 16);
+                ts = DrawingProfileRules.SimplifyFrameTargets(ts, edges, horizontal, box, forcedOriginCoord, 16, profileSectionM);
             }
             int beforeSig = ts.Count;
             ts = Significant(ts, horizontal ? box[3] - box[1] : box[2] - box[0]);
@@ -499,6 +617,71 @@ namespace TianGongCadSuite {
             double off = offsetPaper / Math.Max(scale, 1e-9);
             run.Line = horizontal ? (lowSide ? box[1] - off : box[3] + off) : (lowSide ? box[0] - off : box[2] + off);
             return run;
+        }
+
+        // 过滤内部肋板/台阶上 2D 倒角的短止口分界线（如 SKSD-SP14-001 俯视图 Z=8 主法兰面 + 2-C3 倒角在 Z=11 留下的短止口线），避免 8、11、2-C3 过标注
+        static List<DwgTarget> DropChamferSeamTargets(List<DwgTarget> targets, IList<DwgEdge> edges, bool horizontal, double[] box){
+            if (targets == null || targets.Count <= 2 || edges == null || box == null || box.Length < 4) return targets;
+            var chams = Chamfers(edges);
+            if (chams.Count == 0) return targets;
+            double blo = horizontal ? box[0] : box[1], bhi = horizontal ? box[2] : box[3];
+            var drop = new HashSet<DwgTarget>();
+            foreach (var g in chams) {
+                foreach (var c in g.Arcs) {
+                    double leg = Math.Abs(c.X2 - c.X1);
+                    double c1 = horizontal ? c.X1 : c.Y1;
+                    double c2 = horizontal ? c.X2 : c.Y2;
+                    var t1 = targets.FirstOrDefault(t => !t.KeyPoint && t.Edge != null && t.Edge.Kind == DwgKind.Line && Math.Abs(t.Coord - c1) <= SameCoord * 3);
+                    var t2 = targets.FirstOrDefault(t => !t.KeyPoint && t.Edge != null && t.Edge.Kind == DwgKind.Line && Math.Abs(t.Coord - c2) <= SameCoord * 3);
+                    if (t1 == null || t2 == null || ReferenceEquals(t1, t2)) continue;
+                    double len1 = SumCollinearLength(edges, horizontal, t1.Coord);
+                    double len2 = SumCollinearLength(edges, horizontal, t2.Coord);
+                    DwgTarget cand = null;
+                    double candLen = 0, refLen = 0;
+                    if (len2 < len1 * 0.55 && t2.Coord > blo + SameCoord * 3 && t2.Coord < bhi - SameCoord * 3) {
+                        cand = t2; candLen = len2; refLen = len1;
+                    } else if (len1 < len2 * 0.55 && t1.Coord > blo + SameCoord * 3 && t1.Coord < bhi - SameCoord * 3) {
+                        cand = t1; candLen = len1; refLen = len2;
+                    }
+                    if (cand != null && candLen <= leg * 6.5 && refLen > candLen * 1.8 && EdgesShareEndpoint(cand.Edge, c, 6e-5)) {
+                        drop.Add(cand);
+                    }
+                }
+            }
+            return drop.Count == 0 ? targets : targets.Where(t => !drop.Contains(t)).ToList();
+        }
+
+        static double SumCollinearLength(IList<DwgEdge> edges, bool measureHoriz, double coord){
+            double sum = 0;
+            foreach (var e in edges) {
+                if (e == null || e.Kind != DwgKind.Line) continue;
+                if (measureHoriz ? !e.IsVertical : !e.IsHorizontal) continue;
+                double c = measureHoriz ? e.X1 : e.Y1;
+                if (Math.Abs(c - coord) <= SameCoord * 3) sum += e.Length;
+            }
+            return sum;
+        }
+
+        static bool PointOnOrthoSegment(DwgEdge e, double px, double py, double tol){
+            if (e.IsHorizontal) {
+                double lo = Math.Min(e.X1, e.X2) - tol, hi = Math.Max(e.X1, e.X2) + tol;
+                return Math.Abs(py - e.Y1) <= tol && px >= lo && px <= hi;
+            }
+            if (e.IsVertical) {
+                double lo = Math.Min(e.Y1, e.Y2) - tol, hi = Math.Max(e.Y1, e.Y2) + tol;
+                return Math.Abs(px - e.X1) <= tol && py >= lo && py <= hi;
+            }
+            return false;
+        }
+
+        static bool EdgesShareEndpoint(DwgEdge a, DwgEdge b, double tol){
+            if (a == null || b == null) return false;
+            double[,] pa = { { a.X1, a.Y1 }, { a.X2, a.Y2 } };
+            double[,] pb = { { b.X1, b.Y1 }, { b.X2, b.Y2 } };
+            for (int i = 0; i < 2; i++)
+                for (int j = 0; j < 2; j++)
+                    if (Math.Abs(pa[i, 0] - pb[j, 0]) <= tol && Math.Abs(pa[i, 1] - pb[j, 1]) <= tol) return true;
+            return false;
         }
 
         // 投影/补充视图去重：将 Origin 与 Targets 一并纳入已标集合比对；
@@ -522,6 +705,7 @@ namespace TianGongCadSuite {
                     r.Targets.Clear();
                     foreach (var t in novel) if (!ReferenceEquals(t, forced)) r.Targets.Add(t);
                     if (r.Targets.Count == 0) return null;
+                    EnsureFarOuterBoundForContext(r, all);
                     var spreadForced = new List<DwgTarget>(r.Targets) { r.Origin };
                     Spread(spreadForced, TextPitch / Math.Max(scale, 1e-9));
                     return r;
@@ -547,9 +731,31 @@ namespace TianGongCadSuite {
                 }
             }
             if (r.Targets.Count == 0) return null;
+            EnsureFarOuterBoundForContext(r, all);
             var spreadList = new List<DwgTarget>(r.Targets) { r.Origin };
             Spread(spreadList, TextPitch / Math.Max(scale, 1e-9));
             return r;
+        }
+
+        // 当副视图（Below / Right）存在新特征坐标点（如中间横梁 980/1980 或底板孔距 20/130）时，
+        // 补回距基准 0 最远的外轮廓端边（如 3980 / 2400 / 150），使整串坐标首尾闭合，避免出现悬在半截的断头坐标链。
+        static void EnsureFarOuterBoundForContext(OrdinateRun r, List<DwgTarget> all){
+            if (r == null || r.Origin == null || r.Targets.Count == 0 || all == null || all.Count < 3) return;
+            double minC = all.Min(t => t.Coord), maxC = all.Max(t => t.Coord);
+            double span = maxC - minC;
+            if (span < 1e-4) return;
+            bool originAtLo = Math.Abs(r.Origin.Coord - minC) <= 2e-4;
+            bool originAtHi = Math.Abs(r.Origin.Coord - maxC) <= 2e-4;
+            if (!originAtLo && !originAtHi) return;
+            double farCoord = originAtLo ? maxC : minC;
+            if (r.Targets.Any(t => Math.Abs(t.Coord - farCoord) <= 2e-4)) return;
+            var farTarget = all.Where(t => Math.Abs(t.Coord - farCoord) <= 2e-4)
+                .OrderBy(t => t.KeyPoint ? 1 : 0)
+                .FirstOrDefault();
+            if (farTarget != null) {
+                r.Targets.Add(farTarget);
+                r.Targets.Sort((a, b) => a.Coord.CompareTo(b.Coord));
+            }
         }
 
         // 按工艺签名拆分同直径孔组：避免同径不同深、通孔/盲孔、光孔/沉孔、M6底孔Ø5/Ø5 H7销孔被并成同一个标注互相覆盖
@@ -614,12 +820,19 @@ namespace TianGongCadSuite {
             return groups;
         }
 
-        // 圆角：扫角小于半圆、半径一样的弧一组（大于等于半圆的是腰孔头 / 半圆缺口，按孔的办法标宽度）。
+        // 圆角：扫角小于半圆、半径一样的弧一组（封闭腰孔与开口 U 型槽的槽底半圆由 excludedSlotArcs 精确排除，不再误杀非槽类的同半径半圆头）。
         public static List<RadiusGroup> Radii(IList<DwgEdge> edges){
-            // 半圆以上的弧：成对的是腰孔两头（宽度由两条直边的坐标表达，不标 R）；单独一个的是圆头（销子的 R6 球头）要标
-            var big = edges.Where(e => e.Kind == DwgKind.Arc && Math.Abs(e.Sweep) >= Math.PI - 1e-6 && e.R > 1e-5).ToList();
-            var lone = big.Where(a => !big.Any(b => !ReferenceEquals(a, b) && Math.Abs(a.R - b.R) < SameCoord && (Math.Abs(a.Cx - b.Cx) > SameCoord || Math.Abs(a.Cy - b.Cy) > SameCoord))).ToList();
-            var arcs = edges.Where(e => e.Kind == DwgKind.Arc && Math.Abs(e.Sweep) < Math.PI - 1e-6 && e.R > 1e-5).Concat(lone).ToList();
+            return Radii(edges, null);
+        }
+        public static List<RadiusGroup> Radii(IList<DwgEdge> edges, HashSet<DwgEdge> excludedSlotArcs){
+            List<DwgEdge> arcs;
+            if (excludedSlotArcs != null) {
+                arcs = edges.Where(e => e != null && e.Kind == DwgKind.Arc && e.R > 1e-5 && !excludedSlotArcs.Contains(e)).ToList();
+            } else {
+                var big = edges.Where(e => e.Kind == DwgKind.Arc && Math.Abs(e.Sweep) >= Math.PI - 1e-6 && e.R > 1e-5).ToList();
+                var lone = big.Where(a => !big.Any(b => !ReferenceEquals(a, b) && Math.Abs(a.R - b.R) < SameCoord && (Math.Abs(a.Cx - b.Cx) > SameCoord || Math.Abs(a.Cy - b.Cy) > SameCoord))).ToList();
+                arcs = edges.Where(e => e.Kind == DwgKind.Arc && Math.Abs(e.Sweep) < Math.PI - 1e-6 && e.R > 1e-5).Concat(lone).ToList();
+            }
             var r = new List<RadiusGroup>();
             foreach (var g in Cluster(arcs, a => a.R, SameCoord)) {
                 var rg = new RadiusGroup { RadiusMm = Math.Round(g[0].R * 1000, 3) };
@@ -630,13 +843,43 @@ namespace TianGongCadSuite {
             return r;
         }
 
-        // 倒角：视图里 45° 的短斜线（两条直角边各 C），同样大小归一组。
-        // 下限 0.1mm 过滤掉三维投影里的微小数值碎片（避免出现「2-C0」），上限 6mm 排除斜面。
+        // 判定一条 45° 斜线段是否属于倒角（C0.1~C6 常规倒角，以及外轮廓正交角上 C6~C15 的大角倒角如 4-C10）：
+        //   · ≤ 6mm 的 45° 短斜线一律认作倒角；
+        //   · 6mm < C ≤ 15mm 时，必须满足 C ≤ 28% 视图短边、至少一端贴在视图外包框边界上、且两端分别连接一条水平边与一条竖直边（排除 V 型槽与内部长斜坡）。
+        public static bool IsChamferEdge(DwgEdge l, IList<DwgEdge> allEdges, double[] box){
+            if (l == null || l.Kind != DwgKind.Line || l.IsHorizontal || l.IsVertical) return false;
+            double adx = Math.Abs(l.X2 - l.X1), ady = Math.Abs(l.Y2 - l.Y1);
+            if (Math.Abs(adx - ady) >= 1e-5 || adx < 0.0001 - 1e-9) return false;
+            if (adx <= 0.006 + 1e-9) return true;
+            if (adx > 0.015 + 1e-9 || allEdges == null || box == null || box.Length < 4) return false;
+            double minSpan = Math.Min(box[2] - box[0], box[3] - box[1]);
+            if (adx > minSpan * 0.28 + 1e-9) return false;
+            const double bTol = 1e-4;
+            bool p1OnBox = Math.Abs(l.X1 - box[0]) <= bTol || Math.Abs(l.X1 - box[2]) <= bTol
+                || Math.Abs(l.Y1 - box[1]) <= bTol || Math.Abs(l.Y1 - box[3]) <= bTol;
+            bool p2OnBox = Math.Abs(l.X2 - box[0]) <= bTol || Math.Abs(l.X2 - box[2]) <= bTol
+                || Math.Abs(l.Y2 - box[1]) <= bTol || Math.Abs(l.Y2 - box[3]) <= bTol;
+            if (!p1OnBox && !p2OnBox) return false;
+            bool p1H = false, p1V = false, p2H = false, p2V = false;
+            foreach (var o in allEdges) {
+                if (o == null || ReferenceEquals(o, l) || o.Kind != DwgKind.Line) continue;
+                if (!o.IsHorizontal && !o.IsVertical) continue;
+                if ((Math.Abs(o.X1 - l.X1) <= 6e-5 && Math.Abs(o.Y1 - l.Y1) <= 6e-5)
+                    || (Math.Abs(o.X2 - l.X1) <= 6e-5 && Math.Abs(o.Y2 - l.Y1) <= 6e-5)) {
+                    if (o.IsHorizontal) p1H = true; else p1V = true;
+                }
+                if ((Math.Abs(o.X1 - l.X2) <= 6e-5 && Math.Abs(o.Y1 - l.Y2) <= 6e-5)
+                    || (Math.Abs(o.X2 - l.X2) <= 6e-5 && Math.Abs(o.Y2 - l.Y2) <= 6e-5)) {
+                    if (o.IsHorizontal) p2H = true; else p2V = true;
+                }
+            }
+            return (p1H && p2V) || (p1V && p2H);
+        }
+
+        // 倒角：视图里 45° 的倒角斜线（C0.1~C6 及外轮廓角 C6~C15），同样大小归一组。
         public static List<RadiusGroup> Chamfers(IList<DwgEdge> edges){
-            var lines = edges.Where(e => e.Kind == DwgKind.Line && !e.IsHorizontal && !e.IsVertical
-                && Math.Abs(Math.Abs(e.X2 - e.X1) - Math.Abs(e.Y2 - e.Y1)) < 1e-5
-                && Math.Abs(e.X2 - e.X1) >= 0.0001 - 1e-9
-                && Math.Abs(e.X2 - e.X1) <= 0.006 + 1e-9).ToList();
+            var box = Box(edges);
+            var lines = edges.Where(e => IsChamferEdge(e, edges, box)).ToList();
             var r = new List<RadiusGroup>();
             foreach (var g in Cluster(lines, l => Math.Round(Math.Abs(l.X2 - l.X1), 6), SameCoord)) {
                 var rg = new RadiusGroup { RadiusMm = Math.Round(Math.Abs(g[0].X2 - g[0].X1) * 1000, 2) };
@@ -793,11 +1036,17 @@ namespace TianGongCadSuite {
     }
 
     public static class DrawingText {
-        // 粗牙普通螺纹的标准攻丝底孔（GB/T 20330），查不到就用模型里的孔径
+        // 公制普通螺纹的标准攻丝底孔（GB/T 20330）：粗牙查标准表，细牙（如 M10×1 / M12x1.25）按 公称径-螺距 换算，绝不直接带出 CAD 理论小径
         public static double TapDrill(string thread, double modelMm){
-            switch ((thread ?? "").ToUpperInvariant()) {
+            string s = (thread ?? "").Trim().ToUpperInvariant();
+            double nom, pitch;
+            if (DrawingStandardsRules.ParseMetricThread(s, out nom, out pitch) && pitch > 0.05 && nom > pitch) {
+                return Math.Round(nom - pitch, 2);
+            }
+            switch (s) {
                 case "M2": return 1.6; case "M2.5": return 2.05; case "M3": return 2.5; case "M4": return 3.3; case "M5": return 4.2; case "M6": return 5;
-                case "M8": return 6.8; case "M10": return 8.5; case "M12": return 10.2; case "M14": return 12; case "M16": return 14; case "M20": return 17.5; case "M24": return 21; case "M30": return 26.5;
+                case "M8": return 6.8; case "M10": return 8.5; case "M12": return 10.2; case "M14": return 12; case "M16": return 14;
+                case "M18": return 15.5; case "M20": return 17.5; case "M22": return 19.5; case "M24": return 21; case "M27": return 24; case "M30": return 26.5; case "M36": return 32;
             }
             return modelMm;
         }

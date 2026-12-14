@@ -45,6 +45,28 @@ namespace TianGongCadSuite {
         public bool RevHasNonCircularEnd;             // 端面存在键槽 / 扁位 / 非圆轮廓（需补端面视图）
         public DrawingPartKind PartKind = DrawingPartKind.Standard;
         public int ProfileExtrusionAxis = -1;         // 单根型材拉伸轴（0/1/2）
+        // Wave 4：零件材质、表面/热处理属性与钣金厚度/折弯内圆角（用于工艺分类、防过严公差、技术要求与工艺红线审计）
+        public string ModelName = "";
+        public string PartDisplayName = "";
+        public string Material = "";
+        public string SurfaceTreatment = "";
+        public string HeatTreatment = "";
+        public double SheetThicknessMm;
+        public bool IsAssemblyFabrication;
+        public double ProfileSectionMm;
+        public string FrameSpecNote = "";
+        public readonly List<double> BendInnerRadiiMm = new List<double>();
+        public DrawingMaterialFamily MaterialFamily = DrawingMaterialFamily.Unknown;
+        public DrawingProcessCategory ProcessCategory = DrawingProcessCategory.MachinedSmall;
+        public DrawingMeta ToMeta(string fileStem){
+            return new DrawingMeta {
+                FileStem = fileStem ?? "",
+                PartName = PartDisplayName ?? "",
+                Material = Material ?? "",
+                SurfaceTreatment = SurfaceTreatment ?? "",
+                HeatTreatment = HeatTreatment ?? ""
+            };
+        }
         // 每个模型轴上"外形边里侧多近的线算倒角 / 倒圆分界线"（米）：倒角 / 倒圆只把线往它切掉的那两个轴的方向挪
         public double[] EdgeTol = new double[3];
         // 每个模型轴上真实记录到的倒角边长 / 非钣金外倒圆半径集合（米），用于精确匹配分界线，避免按最大容差一刀切抹掉薄壁或台阶
@@ -84,8 +106,8 @@ namespace TianGongCadSuite {
         // 公司 SK先惠 模板（2026-11-03 量自 A3-SK图纸.dft / A4-SK图纸.dft 导出的 PDF）：
         //   A3 420×297：标题栏 x≥219、y≤43；右上未注公差表 x≥300、y≥247；左上图号框 y≥278；右边小方框 x 378～410、y 62～90；左下技术要求 x≤95、y≤43
         //   A4 297×210：标题栏 x≥97、y≤43；右上公差表 x≥217、y≥173；左上图号框 y≥194；小方框 x 272～292、y 43～61
-        public static SheetZones A3(){ return new SheetZones { Name = "A3", Width = 0.420, Height = 0.297, Main = new[] { 0.010, 0.050, 0.290, 0.272 }, Iso = new[] { 0.295, 0.095, 0.412, 0.242 } }; }
-        public static SheetZones A4(){ return new SheetZones { Name = "A4", Width = 0.297, Height = 0.210, Main = new[] { 0.008, 0.048, 0.205, 0.190 }, Iso = new[] { 0.208, 0.064, 0.290, 0.170 } }; }
+        public static SheetZones A3(){ return new SheetZones { Name = "A3", Width = 0.420, Height = 0.297, Main = new[] { 0.010, 0.050, 0.290, 0.269 }, Iso = new[] { 0.295, 0.095, 0.412, 0.242 } }; }
+        public static SheetZones A4(){ return new SheetZones { Name = "A4", Width = 0.297, Height = 0.210, Main = new[] { 0.008, 0.048, 0.205, 0.186 }, Iso = new[] { 0.208, 0.064, 0.290, 0.170 } }; }
         // 按实际打开模板的纸张尺寸（米）匹配绘图区域：标准 A4 / A3 直接用公司实测区，自定义/更大图幅按比例安全留边。
         public static SheetZones ForSheetSize(double widthM, double heightM){
             if (double.IsNaN(widthM) || double.IsNaN(heightM) || widthM < 0.10 || heightM < 0.10) return A4();
@@ -132,18 +154,47 @@ namespace TianGongCadSuite {
         //   右（左视图，显示 竖直轴 × 视线轴）：竖直方向上有孔（轴沿水平轴的孔在左视图里是圆）——不，左视图看到的是轴沿"水平轴"的孔；
         //   下（俯视图，显示 水平轴 × 视线轴）：看到轴沿"竖直轴"的孔。
         // 两个都没有孔时只要一个，用来表达厚度 / 台阶：主视图扁（宽 ≥ 高）放下面（俯视图矮），否则放右边。
-        // 孔口朝向统计（三维孔 → ModelFacts）
-        public static void Mouths(ModelFacts f, IEnumerable<ModelHole> holes){
+        // 孔口朝向统计（三维孔 → ModelFacts；当传入实体外框 range 时，同时识别外表面打入内腔主孔的单侧径向交叉孔，如衬套块侧面 M4 紧定螺钉孔）
+        public static void Mouths(ModelFacts f, IEnumerable<ModelHole> holes, double[] range = null){
+            bool hasRange = range != null && range.Length >= 6;
             foreach (var h in holes) {
+                if (h == null) continue;
                 double[] a = { h.Axis.X, h.Axis.Y, h.Axis.Z };
                 int k = -1; for (int i = 0; i < 3; i++) if (Math.Abs(a[i]) > 0.9998) k = i;
                 if (k < 0) continue;
                 if (ModelFacts.IsStepped(h)) f.Stepped[k] = true;
                 int sg = a[k] > 0 ? 1 : -1;
-                // Hi 那头朝 +Axis 开口，Lo 那头朝 -Axis
-                if (!h.BlindHi) { if (sg > 0) f.MouthPlus[k]++; else f.MouthMinus[k]++; }
-                if (!h.BlindLo) { if (sg > 0) f.MouthMinus[k]++; else f.MouthPlus[k]++; }
-                if (h.BlindHi != h.BlindLo) { bool plus = (!h.BlindHi) == (sg > 0); if (plus) f.BlindPlus[k]++; else f.BlindMinus[k]++; }
+                bool openPlus = sg > 0 ? !h.BlindHi : !h.BlindLo;
+                bool openMinus = sg > 0 ? !h.BlindLo : !h.BlindHi;
+                if (hasRange && openPlus && openMinus) {
+                    double rLo = Math.Min(range[k], range[k + 3]);
+                    double rHi = Math.Max(range[k], range[k + 3]);
+                    double span = rHi - rLo;
+                    if (span > 0.004) {
+                        double p0 = k == 0 ? h.Point.X : (k == 1 ? h.Point.Y : h.Point.Z);
+                        double minT = h.Lo, maxT = h.Hi;
+                        if (h.Segments != null) {
+                            foreach (var seg in h.Segments) {
+                                if (seg.Lo < minT) minT = seg.Lo;
+                                if (seg.Hi > maxT) maxT = seg.Hi;
+                            }
+                        }
+                        double c1 = p0 + sg * minT, c2 = p0 + sg * maxT;
+                        double pMin = Math.Min(c1, c2), pMax = Math.Max(c1, c2);
+                        if (pMax > pMin + 1e-5) {
+                            double dMinus = pMin - rLo, dPlus = rHi - pMax;
+                            double deepCut = Math.Max(0.0025, span * 0.20);
+                            if (dPlus <= 0.002 && dMinus > deepCut) openMinus = false;
+                            else if (dMinus <= 0.002 && dPlus > deepCut) openPlus = false;
+                        }
+                    }
+                }
+                if (openPlus) f.MouthPlus[k]++;
+                if (openMinus) f.MouthMinus[k]++;
+                if (openPlus != openMinus) {
+                    if (openPlus) f.BlindPlus[k]++;
+                    else f.BlindMinus[k]++;
+                }
             }
         }
 
@@ -155,11 +206,15 @@ namespace TianGongCadSuite {
                 return ChooseSingleProfile(f);
             }
             int axis = 0;
+            bool isFrame = f != null && f.PartKind == DrawingPartKind.ProfileFrame;
             for (int a = 1; a < 3; a++) {
-                if (f.Holes[a] > f.Holes[axis]) axis = a;
-                else if (f.Holes[a] == f.Holes[axis]) {
+                if (!isFrame && f.Holes[a] > f.Holes[axis]) axis = a;
+                else if (isFrame || f.Holes[a] == f.Holes[axis]) {
                     if (f.FaceArea[a] > f.FaceArea[axis] * 1.05) axis = a;
-                    else if (Math.Abs(f.FaceArea[a] - f.FaceArea[axis]) <= f.FaceArea[axis] * 0.05 && f.Size[a] < f.Size[axis]) axis = a;
+                    else if (Math.Abs(f.FaceArea[a] - f.FaceArea[axis]) <= f.FaceArea[axis] * 0.05) {
+                        if (f.Holes[a] > f.Holes[axis]) axis = a;
+                        else if (f.Holes[a] == f.Holes[axis] && f.Size[a] < f.Size[axis]) axis = a;
+                    }
                 }
             }
             int u = (axis + 1) % 3, v = (axis + 2) % 3;
@@ -169,12 +224,25 @@ namespace TianGongCadSuite {
             // 盲孔开口多的那一面朝外：销子一头的 M5 孔从另一头看是看不见的（YF25.07G01-L1-M30-02-029）
             int sign = axis == 1 ? -1 : 1;
             if (f.MouthPlus[axis] > f.MouthMinus[axis]) sign = 1; else if (f.MouthMinus[axis] > f.MouthPlus[axis]) sign = -1;
-            r.Add(new DwgViewSpec { Role = DwgViewRole.Main, Axis = axis, Sign = sign, Horizontal = horiz, Vertical = vert, W = f.Size[horiz], H = f.Size[vert] });
             bool right = f.Holes[horiz] > 0;     // 轴沿水平轴的孔 → 从右边看（左视图）是圆
             bool below = f.Holes[vert] > 0;      // 轴沿竖直轴的孔 → 从下面看（俯视图）是圆
             bool steps = f.Steps[axis] > 2;
-            if (!right && !below) { if (f.Size[horiz] >= f.Size[vert]) below = true; else right = true; }
-            else if (steps && !below && !right) below = true;
+            bool spatialFrame = isFrame && Math.Min(f.Size[0], Math.Min(f.Size[1], f.Size[2])) >= 0.120;
+            if (spatialFrame) {
+                below = true;
+                right = true;
+            } else if (!right && !below) {
+                if (f.Size[horiz] >= f.Size[vert]) below = true; else right = true;
+            } else if (steps && !below && !right) {
+                below = true;
+            }
+            // 第一角左视图（Right，折到主视图右侧）视线为 -HorzSign*Unit(horiz)：当 +horiz 端盲孔/孔口更多时翻转 HorzSign=-1，使左视图直接正对孔口端，免补第四视图
+            int horzSign = 1;
+            if (right && (f.BlindPlus[horiz] > f.BlindMinus[horiz]
+                || (f.BlindPlus[horiz] == f.BlindMinus[horiz] && f.MouthPlus[horiz] > f.MouthMinus[horiz]))) {
+                horzSign = -1;
+            }
+            r.Add(new DwgViewSpec { Role = DwgViewRole.Main, Axis = axis, Sign = sign, HorzSign = horzSign, Horizontal = horiz, Vertical = vert, W = f.Size[horiz], H = f.Size[vert] });
             // 沿主视图视线有台阶孔（衬套块的 Ø22 / Ø28 / Ø29.5 退刀槽）：下面那个视图换成全剖 A-A，台阶深度、各段直径在剖视里标（人画的 003 就是这样）
             bool section = f.Stepped[axis];
             if (section) below = true;
@@ -217,14 +285,15 @@ namespace TianGongCadSuite {
         public static void Facing(ModelFacts f, List<DwgViewSpec> r, int axis, int sign, int horiz, int vert){
             Func<int, int, int> blind = (a, s) => s > 0 ? f.BlindPlus[a] : f.BlindMinus[a];
             var main = r[0];
-            // 俯视图（折到下面）的视线 = 主视图屏幕上方 = 视线 × 屏幕 x；左视图（折到右边）的视线 = -屏幕 x
+            int hSign = main.HorzSign != 0 ? main.HorzSign : 1;
+            // 俯视图（折到下面）的视线 = 主视图屏幕上方 = 视线 × 屏幕 x；左视图（折到右边）的视线 = -屏幕 x = -hSign * Unit(horiz)
             var d = new V3(axis == 0 ? sign : 0, axis == 1 ? sign : 0, axis == 2 ? sign : 0);
-            var x = new V3(horiz == 0 ? 1 : 0, horiz == 1 ? 1 : 0, horiz == 2 ? 1 : 0);
-            var up = d.Cross(x); int upSign = (vert == 0 ? up.X : vert == 1 ? up.Y : up.Z) > 0 ? 1 : -1;
+            var x = new V3(horiz == 0 ? hSign : 0, horiz == 1 ? hSign : 0, horiz == 2 ? hSign : 0);
+            var up = d.Cross(x); int upSign = (vert == 0 ? up.X : vert == 1 ? up.Y : vert == 2 ? up.Z : 1) > 0 ? 1 : -1;
             f.BottomBlind = blind(vert, -upSign);
             var right = r.FirstOrDefault(v => v.Role == DwgViewRole.Right);
-            if (right != null && blind(horiz, 1) > 0)
-                r.Add(new DwgViewSpec { Role = DwgViewRole.Left, Axis = horiz, Horizontal = axis, Vertical = vert, W = right.W, H = right.H, Extra = true });
+            if (right != null && blind(horiz, hSign) > 0)
+                r.Add(new DwgViewSpec { Role = DwgViewRole.Left, Axis = horiz, Sign = hSign, Horizontal = axis, Vertical = vert, W = right.W, H = right.H, Extra = true });
             if (blind(axis, -sign) > 0) r.Add(new DwgViewSpec { Role = DwgViewRole.Back, Axis = axis, Sign = -sign, Horizontal = horiz, Vertical = vert, W = main.W, H = main.H, Extra = true });
         }
 
@@ -374,8 +443,24 @@ namespace TianGongCadSuite {
                 if (score > bestScore) { bestScore = score; bestZone = zone; bestScale = s; }
             }
             if (bestZone == null) return false;
+            double halfW = (iw * bestScale) * 0.5;
+            double halfH = (ih * bestScale) * 0.5;
             cx = (bestZone[0] + bestZone[2]) / 2;
             cy = (bestZone[1] + bestZone[3]) / 2;
+            // 明细表上方区域：优先将轴测图移至右上未注公差表左侧净空，并在底部保留 ≥16mm 球标缓冲带防止下方件号冲入明细表；仅当轴测图确需延伸到公差表正下方时才适度下沉顶部
+            if (bestZone[3] >= z.Iso[3] - 0.005) {
+                double tolLeft = z.Name == "A4" ? 0.214 : 0.298;
+                double leftCx = Math.Max(bestZone[0] + 0.012 + halfW, Math.Min(cx, tolLeft - 0.008 - halfW));
+                if (leftCx >= bestZone[0] + halfW && leftCx <= bestZone[2] - halfW) cx = leftCx;
+                if (cx + halfW > tolLeft - 0.004) {
+                    double lowCy = bestZone[1] + 0.015 + halfH;
+                    if (lowCy < cy) cy = lowCy;
+                } else {
+                    double minSafeCy = bestZone[1] + 0.016 + halfH;
+                    double maxSafeCy = z.Height - 0.022 - halfH;
+                    if (minSafeCy < maxSafeCy && cy < minSafeCy) cy = minSafeCy;
+                }
+            }
             isoScale = bestScale;
             return true;
         }
@@ -393,13 +478,27 @@ namespace TianGongCadSuite {
         public DwgSpace(SheetZones z){
             SheetW = z.Width; SheetH = z.Height;
             allowed.Add(z.Main); allowed.Add(z.Iso);
-            // 主区与轴测区之间连成一整块（不要切成 5mm 孤立窄条，否则宽 20mm 的孔标注跨过 Main[2] 接缝被判越界、全部退化叠在一起）
+            // 主区与轴测区之间连成一整块（不要切成 5mm 孤立窄条，否则宽 20~50mm 的孔标注与刻字跨过 Main[2]/Iso[0] 接缝被判越界）
             allowed.Add(new[] { z.Main[0], z.Iso[1], z.Iso[0], z.Main[3] });
+            allowed.Add(new[] { z.Main[0], z.Iso[1], z.Iso[2], z.Iso[3] });
+            // 标题栏上方至轴测区底边之间的空白带（避开纸面最右侧小方框：A4 x<269mm、A3 x<375mm），供等轴测左下钝角刻字与焊高表紧凑落位
+            double lowerClearRight = string.Equals(z.Name, "A4", StringComparison.OrdinalIgnoreCase)
+                ? Math.Min(z.Iso[2], 0.269)
+                : (string.Equals(z.Name, "A3", StringComparison.OrdinalIgnoreCase) ? Math.Min(z.Iso[2], 0.375) : z.Iso[0]);
+            if (lowerClearRight > z.Main[0] + 0.020 && z.Iso[3] > z.Main[1] + 0.010) {
+                allowed.Add(new[] { z.Main[0], z.Main[1], lowerClearRight, z.Iso[3] });
+            }
         }
         public void Add(double[] r){ if (r != null && r[2] > r[0] && r[3] > r[1]) used.Add(r); }
         public void Add(double x0, double y0, double x1, double y1){ Add(new[] { Math.Min(x0, x1), Math.Min(y0, y1), Math.Max(x0, x1), Math.Max(y0, y1) }); }
         public void AddView(double[] r){ if (r != null && r[2] > r[0] && r[3] > r[1]) { used.Add(r); viewBoxes.Add(r); } }
         public void AddDimText(double[] r){ if (r != null && r[2] > r[0] && r[3] > r[1]) dimTexts.Add(r); }
+        public int CountDimTextOverlaps(double[] r){
+            if (r == null || r.Length < 4) return 0;
+            int n = 0;
+            foreach (var dt in dimTexts) if (Overlap(dt, r)) n++;
+            return n;
+        }
         public void AddLeader(double x1, double y1, double x2, double y2){ leaders.Add(new[] { x1, y1, x2, y2 }); }
         static bool Overlap(double[] a, double[] b){ return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]; }
         static bool SameBox(double[] a, double[] b){

@@ -3179,12 +3179,10 @@ namespace TianGongCadSuite {
                     if (stopRequested) { SetStatus("已停止补出图。", Ui.Warn); break; }
                     SetStatus("正在出图 " + (done + 1) + "/" + todo.Count + "：" + r.Rename.FileName, Ui.Muted);
                     try { Application.DoEvents(); } catch { }
-                    var opt = new DrawingOptions {
-                        TemplatePath = optTemplate,
-                        Overwrite = false,
-                        Close = todo.Count > 1,
-                        DimensionStyle = optStyle
-                    };
+                    var opt = DrawingOptions.LoadFromChoices(optTemplate);
+                    opt.Overwrite = false;
+                    opt.Close = todo.Count > 1;
+                    opt.DimensionStyle = optStyle;
                     var o = r.Bom.IsAssembly ? DrawingMaker.Assembly(app, r.Rename.Path, opt) : DrawingMaker.Part(app, r.Rename.Path, opt);
                     if (o.Ok) {
                         ok++;

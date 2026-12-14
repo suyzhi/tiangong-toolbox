@@ -26,12 +26,13 @@ namespace TianGongCadSuite {
         readonly Button searchClearBtn = Ui.Small("×");
         readonly CheckBox overwrite = new CheckBox(), openAfter = new CheckBox();
         readonly CheckBox autoBreak = new CheckBox(), autoHoleTable = new CheckBox();
-        readonly Button btnTolRules = Ui.Small("公差规则…");
+        readonly Button btnTolRules = Ui.Small("出图规则…");
         readonly Button btnTemplate = Ui.Small("替换模板…");
         readonly Button btnResetTemplate = Ui.Small("恢复默认");
         readonly ComboBox dimStyleBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = Ui.F9 };
         string customTemplate = "";
         bool tolPinHoles = true, tolBearings = true, tolGuideRails = true, tolDatumsAndGdt = true, tolRoughness = true, autoMultiSheet = true;
+        bool autoTechReq = true, standardsAudit = true, exportSameDirPdf = false, exportSheetDxf = false;
         readonly SlimProgress bar = new SlimProgress { Visible = false };
         readonly FlatButton run = (FlatButton)Ui.Primary("出图", 128, 40);
         readonly Button close = Ui.Secondary("关闭", 90, 36);
@@ -195,10 +196,14 @@ namespace TianGongCadSuite {
             tolDatumsAndGdt = LoadFlag("drawing.tol.gdt", true);
             tolRoughness = LoadFlag("drawing.tol.rough", true);
             autoMultiSheet = LoadFlag("drawing.automultisheet", true);
+            autoTechReq = LoadFlag("drawing.autotechreq", true);
+            standardsAudit = LoadFlag("drawing.stdaudit", true);
+            exportSameDirPdf = LoadFlag("drawing.exportpdf", false);
+            exportSheetDxf = LoadFlag("drawing.exportsheetdxf", false);
             ((FlatButton)btnTolRules).SetFore(Ui.Text2);
             btnTolRules.Margin = Ui.SPad(0, 2, 0, 0);
             btnTolRules.Click += (s, e) => EditToleranceRules();
-            tips.SetToolTip(btnTolRules, "配置单零件智能公差（定位销孔/轴承位/导轨面/基准与形位公差/粗糙度）及多页补图规则。");
+            tips.SetToolTip(btnTolRules, "配置智能公差、多页补图、按工艺大类生成技术要求/焊高表、规范自查及同步导出 PDF/钣金 DXF。");
 
             busyLockControls.Add(dimStyleBox);
             busyLockControls.Add(btnTemplate);
@@ -357,10 +362,10 @@ namespace TianGongCadSuite {
             var asm = doc as A.AssemblyDocument;
             topProject = DrawingBatch.Project(Path.GetFileNameWithoutExtension(file));
             var dftDirCache = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-            jobs.Add(new DrawingJob { File = file, Kind = DrawingBatch.KindOf(file), Count = 1, Selected = true, HasDrawing = DrawingBatch.HasDrawingCached(file, dftDirCache) });
+            jobs.Add(new DrawingJob { File = file, Kind = DrawingBatch.KindOf(file), Count = 1, Selected = true, ExplicitSelected = true, HasDrawing = DrawingBatch.HasDrawingCached(file, dftDirCache) });
             if (asm != null) {
                 var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                Collect(asm, counts);
+                Collect(asm, file, counts);
                 var existsCache = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 foreach (var kv in counts.OrderBy(k => Path.GetFileName(k.Key), StringComparer.OrdinalIgnoreCase)) {
                     // 跳过磁盘上已缺失的断链子件，避免默认勾进批量队列后逐个报错
@@ -368,6 +373,10 @@ namespace TianGongCadSuite {
                     string why;
                     bool custom = DrawingBatch.Custom(kv.Key, topProject, out why);
                     jobs.Add(new DrawingJob { File = kv.Key, Kind = DrawingBatch.KindOf(kv.Key), Count = kv.Value, Selected = custom, Reason = why, HasDrawing = DrawingBatch.HasDrawingCached(kv.Key, dftDirCache) });
+                }
+                DrawingBatch.ApplyBatchContext(jobs, topProject, 1);
+                if (string.IsNullOrEmpty(topProject)) {
+                    topProject = DrawingBatch.InferDominantProject(jobs.Select(j => j.File));
                 }
             }
             RebuildList();
@@ -485,7 +494,7 @@ namespace TianGongCadSuite {
                     foreach (string f in Directory.EnumerateFiles(cur)) {
                         string name = Path.GetFileName(f) ?? "";
                         if (name.StartsWith("~$", StringComparison.Ordinal)) continue;
-                        if (IsSupportedModel(f)) res.Add(f);
+                        if (IsSupportedModel(f) && !DrawingBatch.IsStructuralFrameInternalFile(f)) res.Add(f);
                     }
                 } catch { skippedDirs++; continue; }
                 try {
@@ -502,25 +511,42 @@ namespace TianGongCadSuite {
         }
 
         int AppendModelFiles(IEnumerable<string> paths, bool selectAllExplicit) {
+            var pathList = paths != null ? paths.Where(p => !string.IsNullOrEmpty(p)).ToList() : new List<string>();
             var existing = new HashSet<string>(jobs.Select(j => j.File), StringComparer.OrdinalIgnoreCase);
             var dftDirCache = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var allKnownFiles = jobs.Select(j => j.File).Concat(pathList).ToList();
+            if (!selectAllExplicit && string.IsNullOrEmpty(topProject)) {
+                topProject = DrawingBatch.InferDominantProject(allKnownFiles);
+            }
+            var asmStems = allKnownFiles
+                .Where(p => p.EndsWith(".asm", StringComparison.OrdinalIgnoreCase) && !DrawingBatch.IsStructuralFrameInternalFile(p))
+                .Select(p => Path.GetFileNameWithoutExtension(p) ?? "")
+                .Where(s => s.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
             int added = 0;
-            foreach (string f in paths) {
-                if (string.IsNullOrEmpty(f) || !File.Exists(f) || !IsSupportedModel(f)) continue;
+            foreach (string f in pathList) {
+                if (!File.Exists(f) || !IsSupportedModel(f)) continue;
                 if (!existing.Add(f)) continue;
                 string why;
-                bool custom = DrawingBatch.Custom(f, topProject, out why);
+                bool custom = DrawingBatch.Custom(f, topProject, out why, asmStems);
                 jobs.Add(new DrawingJob {
                     File = f,
                     Kind = DrawingBatch.KindOf(f),
                     Count = 1,
                     Selected = selectAllExplicit || custom,
+                    ExplicitSelected = selectAllExplicit,
                     Reason = selectAllExplicit ? "" : why,
                     HasDrawing = DrawingBatch.HasDrawingCached(f, dftDirCache)
                 });
                 added++;
             }
-            if (added > 0) RebuildList();
+            if (added > 0) {
+                if (!selectAllExplicit) {
+                    DrawingBatch.ApplyBatchContext(jobs, topProject, 0);
+                }
+                RebuildList();
+            }
             return added;
         }
 
@@ -546,18 +572,31 @@ namespace TianGongCadSuite {
 
         // 收集装配里的全部有效加工/子装文件（对齐 AssemblyParts 的隐藏/参考过滤）：
         //   1. 跳过隐藏、仅参考、不计物理属性与已抑制实例（如运动范围包络件）；
-        //   2. 优先走 SubOccurrences（无需强加载轻量化子装配文档），且对相同子装配文件做记忆化缓存，避免重复子装呈指数级遍历。
-        static void Collect(A.AssemblyDocument asm, Dictionary<string, int> counts) {
+        //   2. 跳过结构框架内部子装（框架_1.asm）及 Frames\ 下料构件；
+        //   3. 对识别为铝型材框架或焊接件的 .asm，不将其内部原始型材/方管/无图号板材及 <ParentStem>-1 焊件拆分下料子件展开为独立出图任务。
+        static void Collect(A.AssemblyDocument asm, string asmPath, Dictionary<string, int> counts) {
             var subMemo = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
-            CollectAsm(asm, counts, 0, subMemo);
+            CollectAsm(asm, asmPath, counts, 0, subMemo);
         }
 
-        static void CollectAsm(A.AssemblyDocument asm, Dictionary<string, int> counts, int depth, Dictionary<string, Dictionary<string, int>> subMemo) {
+        static void CollectAsm(A.AssemblyDocument asm, string asmPath, Dictionary<string, int> counts, int depth, Dictionary<string, Dictionary<string, int>> subMemo) {
             if (asm == null || depth > 8) return;
+            string parentStem = string.IsNullOrEmpty(asmPath) ? "" : (Path.GetFileNameWithoutExtension(asmPath) ?? "");
+            bool isFabricationAsm = false;
+            try {
+                var af = DrawingModelRead.ReadAssemblyFrameFacts(asm, asmPath);
+                var role = DrawingStandardsRules.ClassifyAssemblyRole(af);
+                isFabricationAsm = (role == AssemblyDrawingRole.AluminumProfileFrame || role == AssemblyDrawingRole.WeldmentFrame);
+            } catch { }
+
             foreach (A.Occurrence occ in asm.Occurrences) {
                 if (IsIgnoredOcc(occ)) continue;
                 string f = ""; try { f = occ.OccurrenceFileName ?? ""; } catch { }
-                if (f.Length == 0) continue;
+                if (f.Length == 0 || DrawingBatch.IsStructuralFrameInternalFile(f)) continue;
+                string childStem = Path.GetFileNameWithoutExtension(f) ?? "";
+                if (isFabricationAsm && !DrawingStandardsRules.IsDistinctProjectManufacturedChild(childStem, parentStem)) {
+                    continue;
+                }
                 AddCount(counts, f, 1);
                 bool sub = false;
                 try { sub = occ.Subassembly; } catch { sub = f.EndsWith(".asm", StringComparison.OrdinalIgnoreCase); }
@@ -571,16 +610,19 @@ namespace TianGongCadSuite {
                 var local = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 bool walked = false;
                 try {
-                    var subs = occ.SubOccurrences;
-                    if (subs != null && subs.Count > 0) {
-                        CollectSubs(subs, local, depth + 1, subMemo);
+                    var d = occ.OccurrenceDocument as A.AssemblyDocument;
+                    if (d != null) {
+                        CollectAsm(d, f, local, depth + 1, subMemo);
                         walked = true;
                     }
                 } catch { }
                 if (!walked) {
                     try {
-                        var d = occ.OccurrenceDocument as A.AssemblyDocument;
-                        if (d != null) CollectAsm(d, local, depth + 1, subMemo);
+                        var subs = occ.SubOccurrences;
+                        if (subs != null && subs.Count > 0) {
+                            CollectSubs(subs, childStem, local, depth + 1, subMemo);
+                            walked = true;
+                        }
                     } catch { }
                 }
                 subMemo[f] = local;
@@ -588,14 +630,20 @@ namespace TianGongCadSuite {
             }
         }
 
-        static void CollectSubs(A.SubOccurrences subs, Dictionary<string, int> counts, int depth, Dictionary<string, Dictionary<string, int>> subMemo) {
+        static void CollectSubs(A.SubOccurrences subs, string parentStem, Dictionary<string, int> counts, int depth, Dictionary<string, Dictionary<string, int>> subMemo) {
             if (subs == null || depth > 8) return;
+            bool hasFabParent = DrawingBatch.IsPotentialFabricationAsmStem(parentStem);
             int n = 0; try { n = subs.Count; } catch { }
             for (int i = 1; i <= n; i++) {
                 A.SubOccurrence s = null; try { s = subs.Item(i); } catch { }
                 if (s == null || IsIgnoredSub(s)) continue;
                 string f = ""; try { f = s.SubOccurrenceFileName ?? ""; } catch { }
-                if (f.Length == 0) continue;
+                if (f.Length == 0 || DrawingBatch.IsStructuralFrameInternalFile(f)) continue;
+                string childStem = Path.GetFileNameWithoutExtension(f) ?? "";
+                if (DrawingBatch.IsRawMemberOrGussetFile(f, hasFabParent)
+                    || DrawingStandardsRules.IsInternalSubPieceOfParent(childStem, parentStem)) {
+                    continue;
+                }
                 AddCount(counts, f, 1);
                 bool sub = false;
                 try { sub = s.Subassembly; } catch { sub = f.EndsWith(".asm", StringComparison.OrdinalIgnoreCase); }
@@ -609,16 +657,19 @@ namespace TianGongCadSuite {
                 var local = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 bool walked = false;
                 try {
-                    var childSubs = s.SubOccurrences;
-                    if (childSubs != null && childSubs.Count > 0) {
-                        CollectSubs(childSubs, local, depth + 1, subMemo);
+                    var d = s.SubOccurrenceDocument as A.AssemblyDocument;
+                    if (d != null) {
+                        CollectAsm(d, f, local, depth + 1, subMemo);
                         walked = true;
                     }
                 } catch { }
                 if (!walked) {
                     try {
-                        var d = s.SubOccurrenceDocument as A.AssemblyDocument;
-                        if (d != null) CollectAsm(d, local, depth + 1, subMemo);
+                        var childSubs = s.SubOccurrences;
+                        if (childSubs != null && childSubs.Count > 0) {
+                            CollectSubs(childSubs, childStem, local, depth + 1, subMemo);
+                            walked = true;
+                        }
                     } catch { }
                 }
                 subMemo[f] = local;
@@ -933,6 +984,7 @@ namespace TianGongCadSuite {
             bool optAutoHoleTable = autoHoleTable.Checked;
             bool optAutoMultiSheet = autoMultiSheet;
             bool optTolPin = tolPinHoles, optTolBearing = tolBearings, optTolRail = tolGuideRails, optTolGdt = tolDatumsAndGdt, optTolRough = tolRoughness;
+            bool optAutoTech = autoTechReq, optStdAudit = standardsAudit, optExportPdf = exportSameDirPdf, optExportDxf = exportSheetDxf;
             string optStyle = SelectedDimensionStyle();
             string optTemplate = (customTemplate ?? "").Trim();
             if (optTemplate.Length > 0 && !File.Exists(optTemplate)) {
@@ -1004,7 +1056,11 @@ namespace TianGongCadSuite {
                         TolBearings = optTolBearing,
                         TolGuideRails = optTolRail,
                         TolDatumsAndGdt = optTolGdt,
-                        TolRoughness = optTolRough
+                        TolRoughness = optTolRough,
+                        AutoTechRequirements = optAutoTech,
+                        StandardsAudit = optStdAudit,
+                        ExportSameDirPdf = optExportPdf,
+                        ExportSheetMetalDxf = optExportDxf
                     };
                     var o = j.Kind == "装配" ? DrawingMaker.Assembly(app, j.File, opt) : DrawingMaker.Part(app, j.File, opt);
                     j.Result = o;
@@ -1079,39 +1135,54 @@ namespace TianGongCadSuite {
             Choices.Set(key, val ? "1" : "0");
         }
 
-        // 精简公差与多页规则弹窗（保持主窗口清爽，零新增列）
+        // 精简公差、绘图规范与同步导出规则弹窗（保持主窗口清爽，零新增列）
         void EditToleranceRules() {
             if (busy) return;
             using (var dlg = new Form()) {
-                Ui.Shell(dlg, "智能公差与出图规则", 480, 360, 440, 320);
+                Ui.Shell(dlg, "智能公差与出图规范", 520, 520, 480, 480);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
                 dlg.MinimizeBox = false;
                 dlg.StartPosition = FormStartPosition.CenterParent;
 
-                var stack = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(18, 14, 18, 10), Gap = Ui.S(8), AutoScroll = false };
+                var stack = new VerticalStack { Dock = DockStyle.Fill, Padding = Ui.SPad(18, 14, 18, 10), Gap = Ui.S(6), AutoScroll = false };
                 var note = new Label {
                     AutoSize = false, MinimumSize = new Size(0, Ui.S(34)), Tag = "autoheight", Font = Ui.F8, ForeColor = Ui.Muted, BackColor = Ui.Bg,
-                    Text = "仅基于单零件自身几何与孔特征自动补充公差及第 2 页详图/盲孔视图，取消勾选即跳过对应规则："
+                    Text = "按绘图规范自动补充公差、技术要求与工艺自查（非金属/钣金/大跨距>1500mm 自动放宽门控）："
                 };
                 stack.Add(note);
 
                 Func<string, bool, CheckBox> mk = (txt, on) => new CheckBox {
-                    Text = txt, Checked = on, AutoSize = false, Height = Ui.S(26), Font = Ui.F9, ForeColor = Ui.Text, BackColor = Ui.Bg
+                    Text = txt, Checked = on, AutoSize = false, Height = Ui.S(25), Font = Ui.F9, ForeColor = Ui.Text, BackColor = Ui.Bg
                 };
-                var cPin = mk("定位销孔自动加 H7 + 位置度 Ø0.03（含成对 Ø10 销孔）", tolPinHoles);
-                var cBear = mk("轴承座孔 H7 / 轴承轴颈 k6 / 定位销外径 g6", tolBearings);
-                var cRail = mk("导轨安装面平面度 0.02 + 靠山垂直度 0.02 A", tolGuideRails);
-                var cGdt = mk("自动标注基准 A 与平行度 / 垂直度 / 同轴度", tolDatumsAndGdt);
+                var cPin = mk("定位销孔自动加 H7 + 位置度（大跨距/非金属/钣金自动门控）", tolPinHoles);
+                var cBear = mk("轴承座孔 H7 / 轴承轴颈 k6 / 定位销外径 g6（非金属放宽 f8）", tolBearings);
+                var cRail = mk("导轨安装面平面度 0.02 + 靠山垂直度 0.02", tolGuideRails);
+                var cGdt = mk("自动标注基准（避开剖面字母 A）与大底板平面度 / 形位公差", tolDatumsAndGdt);
                 var cRough = mk("配合面自动标注粗糙度（Ra3.2 / 轴承位 Ra1.6）", tolRoughness);
                 var cMulti = mk("底面/背面/斜孔溢出与密孔详图自动建第 2 页", autoMultiSheet);
                 foreach (var c in new[] { cPin, cBear, cRail, cGdt, cRough, cMulti }) stack.Add(c);
+
+                var secTitle = new Label {
+                    AutoSize = false, Height = Ui.S(22), Font = Ui.F9B, ForeColor = Ui.Text2, BackColor = Ui.Bg,
+                    Text = "绘图规范与同步导出", TextAlign = ContentAlignment.BottomLeft
+                };
+                stack.Add(secTitle);
+                var cTech = mk("按零件大类生成/净化技术要求（薄板去 C1、焊接件附焊高表）", autoTechReq);
+                var cAudit = mk("启用工艺红线与图面门禁自查（盲孔退刀/材质处理/属性断链）", standardsAudit);
+                var cPdf = mk("出图时同步在同目录导出多页 PDF", exportSameDirPdf);
+                var cDxf = mk("钣金件同步导出 1:1 纯展开轮廓 DXF（同名同目录）", exportSheetDxf);
+                foreach (var c in new[] { cTech, cAudit, cPdf, cDxf }) stack.Add(c);
 
                 var barBtns = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(54), Padding = Ui.SPad(18, 0, 18, 0) };
                 var bReset = Ui.Secondary("全部默认", 88, 32);
                 var bCancel = Ui.Secondary("取消", 76, 32);
                 var bOk = Ui.Primary("确定", 84, 34);
-                bReset.Click += (s, e) => { cPin.Checked = cBear.Checked = cRail.Checked = cGdt.Checked = cRough.Checked = cMulti.Checked = true; };
+                bReset.Click += (s, e) => {
+                    cPin.Checked = cBear.Checked = cRail.Checked = cGdt.Checked = cRough.Checked = cMulti.Checked = true;
+                    cTech.Checked = cAudit.Checked = true;
+                    cPdf.Checked = cDxf.Checked = false;
+                };
                 bCancel.Click += (s, e) => { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); };
                 bOk.Click += (s, e) => { dlg.DialogResult = DialogResult.OK; dlg.Close(); };
                 barBtns.AddLeft(bReset);
@@ -1129,6 +1200,10 @@ namespace TianGongCadSuite {
                 tolDatumsAndGdt = cGdt.Checked; SaveFlag("drawing.tol.gdt", tolDatumsAndGdt);
                 tolRoughness = cRough.Checked; SaveFlag("drawing.tol.rough", tolRoughness);
                 autoMultiSheet = cMulti.Checked; SaveFlag("drawing.automultisheet", autoMultiSheet);
+                autoTechReq = cTech.Checked; SaveFlag("drawing.autotechreq", autoTechReq);
+                standardsAudit = cAudit.Checked; SaveFlag("drawing.stdaudit", standardsAudit);
+                exportSameDirPdf = cPdf.Checked; SaveFlag("drawing.exportpdf", exportSameDirPdf);
+                exportSheetDxf = cDxf.Checked; SaveFlag("drawing.exportsheetdxf", exportSheetDxf);
             }
         }
 
