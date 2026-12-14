@@ -56,6 +56,87 @@ namespace TianGongCadSuite {
             return IsFinite(normX)&&IsFinite(normY);
         }
 
+        static List<PointF> ClipPolyHalfPlane(List<PointF> poly, int edge) {
+            var res = new List<PointF>(poly.Count + 2);
+            if (poly.Count == 0) return res;
+            Func<PointF, bool> inside = p => {
+                if (edge == 0) return p.X >= 0f;
+                if (edge == 1) return p.X <= 1f;
+                if (edge == 2) return p.Y >= 0f;
+                return p.Y <= 1f;
+            };
+            Func<PointF, PointF, PointF> intersect = (a, b) => {
+                double t = 0;
+                if (edge == 0) t = Math.Abs(b.X - a.X) > 1e-12 ? (0.0 - a.X) / (b.X - a.X) : 0.0;
+                else if (edge == 1) t = Math.Abs(b.X - a.X) > 1e-12 ? (1.0 - a.X) / (b.X - a.X) : 0.0;
+                else if (edge == 2) t = Math.Abs(b.Y - a.Y) > 1e-12 ? (0.0 - a.Y) / (b.Y - a.Y) : 0.0;
+                else t = Math.Abs(b.Y - a.Y) > 1e-12 ? (1.0 - a.Y) / (b.Y - a.Y) : 0.0;
+                return new PointF((float)(a.X + t * (b.X - a.X)), (float)(a.Y + t * (b.Y - a.Y)));
+            };
+            PointF prev = poly[poly.Count - 1];
+            bool prevIn = inside(prev);
+            for (int i = 0; i < poly.Count; i++) {
+                PointF cur = poly[i];
+                bool curIn = inside(cur);
+                if (curIn) {
+                    if (!prevIn) res.Add(intersect(prev, cur));
+                    res.Add(cur);
+                } else if (prevIn) {
+                    res.Add(intersect(prev, cur));
+                }
+                prev = cur;
+                prevIn = curIn;
+            }
+            return res;
+        }
+
+        // 用 Sutherland-Hodgman 将大面/跨边三角精确裁切到 [0,1]×[0,1]，既支持超大特写面跨越画框，又彻底杜绝视野外零件借松散包围盒贴边误标
+        static bool TrySelectClippedTriangleAnchor(IList<PointF> triPts, out double normX, out double normY) {
+            normX = 0; normY = 0;
+            var centers = new List<PointF>();
+            double sumX = 0, sumY = 0, sumW = 0;
+            for (int i = 0; i + 2 < triPts.Count; i += 3) {
+                var p0 = triPts[i]; var p1 = triPts[i + 1]; var p2 = triPts[i + 2];
+                if (!IsFinite(p0.X) || !IsFinite(p0.Y) || !IsFinite(p1.X) || !IsFinite(p1.Y) || !IsFinite(p2.X) || !IsFinite(p2.Y)) continue;
+                float minX = Math.Min(p0.X, Math.Min(p1.X, p2.X));
+                float maxX = Math.Max(p0.X, Math.Max(p1.X, p2.X));
+                float minY = Math.Min(p0.Y, Math.Min(p1.Y, p2.Y));
+                float maxY = Math.Max(p0.Y, Math.Max(p1.Y, p2.Y));
+                if (maxX < 0f || minX > 1f || maxY < 0f || minY > 1f) continue;
+                var poly = new List<PointF>(6) { p0, p1, p2 };
+                for (int edge = 0; edge < 4 && poly.Count >= 3; edge++) poly = ClipPolyHalfPlane(poly, edge);
+                if (poly.Count < 3) continue;
+                double area2 = 0, cx = 0, cy = 0;
+                for (int k = 0; k < poly.Count; k++) {
+                    var a = poly[k];
+                    var b = poly[(k + 1) % poly.Count];
+                    double cross = (double)a.X * b.Y - (double)b.X * a.Y;
+                    area2 += cross;
+                    cx += (a.X + b.X) * cross;
+                    cy += (a.Y + b.Y) * cross;
+                }
+                double area = 0.5 * Math.Abs(area2);
+                if (area <= 1e-9) continue;
+                double mx = cx / (3.0 * area2);
+                double my = cy / (3.0 * area2);
+                if (!IsFinite(mx) || !IsFinite(my)) continue;
+                sumX += mx * area; sumY += my * area; sumW += area;
+                centers.Add(new PointF((float)mx, (float)my));
+            }
+            if (centers.Count == 0 || sumW <= 0) return false;
+            double avgX = sumX / sumW, avgY = sumY / sumW;
+            PointF best = centers[0];
+            double bestD = double.MaxValue;
+            for (int i = 0; i < centers.Count; i++) {
+                double dx = centers[i].X - avgX, dy = centers[i].Y - avgY;
+                double d = dx * dx + dy * dy;
+                if (d < bestD) { bestD = d; best = centers[i]; }
+            }
+            normX = Math.Max(0.002, Math.Min(0.998, best.X));
+            normY = Math.Max(0.002, Math.Min(0.998, best.Y));
+            return true;
+        }
+
         // 从实体投影后的 2D 三角形顶点列表（每 3 个点为一个三角形）计算面积加权质心，并落回最近的真实实体三角形中心，
         // 既不受倒角/螺纹网格密度影响，又保证箭头始终落在实体表面（不落入空心框、L 型件或环件的空白处）。
         public static bool SelectProjectedTriangleAnchor(IList<PointF> triPts,out double normX,out double normY){
@@ -74,7 +155,7 @@ namespace TianGongCadSuite {
                 sumX+=mx*w;sumY+=my*w;sumW+=w;
                 centers.Add(new PointF((float)mx,(float)my));
             }
-            if(centers.Count==0||sumW<=0)return false;
+            if(centers.Count==0||sumW<=0)return TrySelectClippedTriangleAnchor(triPts,out normX,out normY);
             double cx=sumX/sumW,cy=sumY/sumW;
             PointF best=centers[0];
             double bestD=double.MaxValue;
@@ -337,7 +418,7 @@ namespace TianGongCadSuite {
             return false;
         }
 
-        static bool IsTargetVisible(object target){
+        internal static bool IsTargetVisible(object target){
             var occ=target as A.Occurrence;
             if(occ!=null){
                 try{if(!occ.Visible)return false;}catch{return true;}
@@ -504,7 +585,8 @@ namespace TianGongCadSuite {
                         double ax,ay;
                         if(SelectProjectedTriangleAnchor(projTris,out ax,out ay))
                             return new LineupLocationPoint{State="ok",Method="3d-mesh-projection",X=ax,Y=ay,Pixels=projTris.Count/3};
-                        // 若所有采样三角中心都在画面外但大面跨越画框，继续交给下方包围盒投影做裁切判定
+                        // 真实实体面片（含跨画框 Sutherland-Hodgman 裁切）均未落入画面，确定在当前视角外，绝不回退到松散包围盒角点画幽灵箭头
+                        return new LineupLocationPoint{State="unresolved",Reason="该模型在当前视角画面之外，请调整视角重拍或在图上手动点选"};
                     }
                 }
             }
@@ -605,6 +687,7 @@ namespace TianGongCadSuite {
             var cam=CameraProjector.TryCreate(win,view,CaptureWidth,CaptureHeight);
             if(cam==null)return result;
 
+            var facetCache=new Dictionary<string,float[]>(StringComparer.OrdinalIgnoreCase);
             foreach(var r in project.Records){
                 if(r==null||string.IsNullOrEmpty(r.ReferenceKey))continue;
                 try{
@@ -620,7 +703,21 @@ namespace TianGongCadSuite {
                     double cx,cy;
                     PointF? centerPt=cam.Project((rx0+rx1)*0.5,(ry0+ry1)*0.5,(rz0+rz1)*0.5,out cx,out cy)?(PointF?)new PointF((float)cx,(float)cy):null;
                     double ax,ay;
-                    if(SelectProjectedBoxAnchor(pts,centerPt,out ax,out ay)&&ax>=0.005&&ax<=0.995&&ay>=0.005&&ay<=0.995){
+                    if(!SelectProjectedBoxAnchor(pts,centerPt,out ax,out ay))continue;
+                    bool centerInFrame=centerPt.HasValue&&centerPt.Value.X>=0.01f&&centerPt.Value.X<=0.99f&&centerPt.Value.Y>=0.01f&&centerPt.Value.Y<=0.99f;
+                    bool isSub=false;
+                    try{
+                        var occ=target as A.Occurrence;
+                        if(occ!=null)isSub=occ.Subassembly;
+                        else{var sub=target as A.SubOccurrence;if(sub!=null)isSub=sub.Subassembly;}
+                    }catch{}
+                    if(!centerInFrame||isSub){
+                        // 子装配或仅包围盒角点擦边的边界件，用真实实体网格投影复核，彻底拦截画面外子装配被松散 AABB 误判入框
+                        var exact=TryProjectTarget(cam,target,facetCache);
+                        if(exact==null||exact.State!="ok")continue;
+                        ax=exact.X;ay=exact.Y;
+                    }
+                    if(ax>=0.005&&ax<=0.995&&ay>=0.005&&ay<=0.995){
                         result.Add(r.Id);
                     }
                 }catch{}
@@ -764,7 +861,7 @@ namespace TianGongCadSuite {
                     }
                     var recById=new Dictionary<string,LineupRecord>(StringComparer.Ordinal);
                     foreach(var r in targetRecords)if(r!=null&&!string.IsNullOrEmpty(r.Id)&&!recById.ContainsKey(r.Id))recById[r.Id]=r;
-                    var sensorSeqByCyl=new Dictionary<string,int>(StringComparer.Ordinal);
+                    var sensorPosSeqByCyl=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
                     for(int i=0;i<package.Points.Count;i++){
                         var pt=package.Points[i];
                         if(pt==null||pt.State=="ok")continue;
@@ -786,17 +883,19 @@ namespace TianGongCadSuite {
                                 }catch{continue;}
                             }else continue;
                         }
-                        int seq=0;
-                        sensorSeqByCyl.TryGetValue(parentCyl.Id,out seq);
-                        sensorSeqByCyl[parentCyl.Id]=seq+1;
                         double dx,dy;
-                        string pos=sr.Position;
+                        string pos=(sr.Position??"").Trim().TrimStart('-','_');
                         if(string.IsNullOrEmpty(pos)){
                             string sn=(sr.Number??"").Trim();
                             string cn=(parentCyl.Number??"").Trim();
-                            if(cn.Length>0&&sn.StartsWith(cn,StringComparison.OrdinalIgnoreCase))pos=sn.Substring(cn.Length);
+                            if(cn.Length>0&&sn.StartsWith(cn,StringComparison.OrdinalIgnoreCase))pos=sn.Substring(cn.Length).TrimStart('-','_');
                         }
-                        ComputeSensorInheritOffset(pos,seq/2,out dx,out dy);
+                        string posBucket=pos.Length>0?pos.Substring(0,1).ToUpperInvariant():"O";
+                        string bucketKey=parentCyl.Id+"|"+posBucket;
+                        int posSeq=0;
+                        sensorPosSeqByCyl.TryGetValue(bucketKey,out posSeq);
+                        sensorPosSeqByCyl[bucketKey]=posSeq+1;
+                        ComputeSensorInheritOffset(pos,posSeq,out dx,out dy);
                         pt.X=Math.Max(0.006,Math.Min(0.994,cylPt.X+dx));
                         pt.Y=Math.Max(0.006,Math.Min(0.994,cylPt.Y+dy));
                         pt.State="ok";

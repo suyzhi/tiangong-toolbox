@@ -718,8 +718,8 @@ namespace TianGongCadSuite {
                 LineupAuditResult audit = total > 0 ? (precomputedAudit ?? LineupAudit.Run(project)) : null;
 
                 if (stepPills[0] != null) {
-                    int primTotal = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(r));
-                    int primBound = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(r) && !string.IsNullOrEmpty(r.ReferenceKey));
+                    int primTotal = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(project, r));
+                    int primBound = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(project, r) && !string.IsNullOrEmpty(r.ReferenceKey));
                     stepPills[0].SetState(currentStep == 0, total > 0, false, total > 0 ? total + "项" : "");
                     string markBadge = primTotal == 0 ? "" : (primBound + "/" + primTotal);
                     stepPills[1].SetState(currentStep == 1, primTotal > 0 && primBound == primTotal, false, markBadge);

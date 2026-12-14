@@ -167,6 +167,12 @@ namespace TianGongCadSuite {
             UpdateDockUndoState();
             if (highlightAllActive) RefreshAllBoundHighlight();
         }
+        public void FocusSearchBox() {
+            if (txtSearch != null && txtSearch.Visible && txtSearch.CanFocus) {
+                txtSearch.Focus();
+                txtSearch.SelectAll();
+            }
+        }
 
         public LineupModelMarkPanel(
             F.Application host,
@@ -437,7 +443,12 @@ namespace TianGongCadSuite {
             btnConflictShare.Click += (s, e) => Try(ResolveConflictBySharing);
             btnConflictReplace.Click += (s, e) => Try(ResolveConflictByReplacing);
             btnConflictJump.Click += (s, e) => Try(JumpToConflictRecord);
-            btnConflictDismiss.Click += (s, e) => ClearConflictBanner();
+            btnConflictDismiss.Click += (s, e) => {
+                ClearConflictBanner();
+                try { if (assembly != null) assembly.SelectSet.RemoveAll(); } catch { }
+                watchFingerprint = "";
+                watchHandled = "";
+            };
             confBtns.Controls.AddRange(new Control[] { btnConflictShare, btnConflictReplace, btnConflictJump, btnConflictDismiss });
             conflictBar.Controls.Add(conflictLbl);
             conflictBar.Controls.Add(confBtns);
@@ -703,12 +714,51 @@ namespace TianGongCadSuite {
             var latest = getProject != null ? getProject() : null;
             if (latest == null) return;
             project = LineupEntry.Clone(latest);
+            ClearConflictBanner();
+            ValidateIslandBanner();
             if (string.IsNullOrEmpty(selectId)) selectId = SelectedRecordId;
             RebuildMechanismDropdown();
             RebuildVisibleList(selectId);
             UpdateProgressHeader();
             UpdateDockUndoState();
             UpdateWatchTimerState();
+        }
+
+        void ValidateIslandBanner() {
+            if (!islandBar.Visible) return;
+            if (string.IsNullOrEmpty(islandSuggestSourceId) || project == null || project.Records == null) {
+                ClearIslandBanner();
+                return;
+            }
+            var src = project.Records.FirstOrDefault(r => r != null && r.Id == islandSuggestSourceId && !string.IsNullOrEmpty(r.ReferenceKey));
+            if (src == null) {
+                ClearIslandBanner();
+                return;
+            }
+            var sibs = LineupWorkflowOps.FindSiblingIslandValves(project, src, true);
+            if (sibs.Count == 0) {
+                ClearIslandBanner();
+            } else {
+                string key = LineupNumbering.IslandKey(src.Number);
+                islandLbl.Text = "阀岛 " + key + " 还有 " + sibs.Count + " 个未标阀片，可一键共用刚选中的阀岛 3D 模型";
+                btnIslandApply.Text = "一键共用 (" + sibs.Count + "个)";
+                Ui.FitButton(btnIslandApply);
+            }
+        }
+
+        bool MaybeAutoPauseWhenAllPrimaryBound(LineupProject updated) {
+            if (!autoWatchOn || updated == null || updated.Records == null) return false;
+            int primTotal = 0, primUnbound = 0;
+            foreach (var r in updated.Records) {
+                if (!LineupWorkflowOps.IsPrimaryMarkable(updated, r)) continue;
+                primTotal++;
+                if (string.IsNullOrEmpty(r.ReferenceKey)) primUnbound++;
+            }
+            if (primTotal > 0 && primUnbound == 0) {
+                AutoWatchEnabled = false;
+                return true;
+            }
+            return false;
         }
 
         void RebuildMechanismDropdown() {
@@ -763,7 +813,11 @@ namespace TianGongCadSuite {
                 }
                 foreach (var r in project.Records) {
                     bool includeHw = statusMode == 3 || catFilter == "气缸传感器";
-                    if (!LineupWorkflowOps.IsMarkableRecord(r, includeHw)) continue;
+                    if (includeHw) {
+                        if (!LineupWorkflowOps.IsMarkableRecord(r, true)) continue;
+                    } else {
+                        if (!LineupWorkflowOps.IsPrimaryMarkable(project, r)) continue;
+                    }
                     string cat = LineupTableData.Category(r.Category);
                     if (catFilter.Length > 0 && cat != catFilter) continue;
                     bool bound = !string.IsNullOrEmpty(r.ReferenceKey);
@@ -840,11 +894,11 @@ namespace TianGongCadSuite {
 
         void UpdateProgressHeader() {
             if (project == null || project.Records == null) return;
-            var primary = project.Records.Where(r => LineupWorkflowOps.IsPrimaryMarkable(r)).ToList();
+            var primary = project.Records.Where(r => LineupWorkflowOps.IsPrimaryMarkable(project, r)).ToList();
             int primTotal = primary.Count;
             int primBound = primary.Count(r => !string.IsNullOrEmpty(r.ReferenceKey));
             int allBound = project.Records.Count(r => LineupWorkflowOps.IsMarkableRecord(r, true) && !string.IsNullOrEmpty(r.ReferenceKey));
-            int hwCount = project.Records.Count(r => LineupTableData.Category(r.Category) == "气缸传感器" && !string.IsNullOrWhiteSpace(r.Number));
+            int hwCount = project.Records.Count(r => LineupTableData.Category(r.Category) == "气缸传感器" && !string.IsNullOrWhiteSpace(r.Number) && LineupWorkflowOps.ResolveParentCylinder(project, r) != null);
 
             titleLabel.Text = compactDock
                 ? ("已标 " + primBound + "/" + primTotal)
@@ -1049,6 +1103,15 @@ namespace TianGongCadSuite {
             var rec = next.Records.FirstOrDefault(r => r.Id == recordId);
             if (rec == null) return;
 
+            if (!string.IsNullOrEmpty(rec.ReferenceKey) && string.Equals(rec.ReferenceKey, captured.ReferenceKey, StringComparison.Ordinal)) {
+                ClearConflictBanner();
+                try { if (assembly != null) assembly.SelectSet.RemoveAll(); } catch { }
+                watchFingerprint = "";
+                watchHandled = "";
+                if (showToast != null) showToast("该 3D 模型已绑定到 " + rec.Number + "，无需重复绑定", Ui.Muted);
+                return;
+            }
+
             var conflict = next.Records.FirstOrDefault(r => r.Id != recordId && !string.IsNullOrEmpty(r.ReferenceKey) && r.ReferenceKey == captured.ReferenceKey);
             if (conflict != null) {
                 ShowConflictBanner(conflict, captured);
@@ -1075,7 +1138,11 @@ namespace TianGongCadSuite {
             if (siblingValves.Count > 0) ShowIslandSuggestBanner(rec, siblingValves.Count);
             else ClearIslandBanner();
             if (highlightAllActive) RefreshAllBoundHighlight();
-            if (showToast != null) showToast("✓ 已标记 " + rec.Number + (nextFocusId != recordId ? "，已自动跳到下一条" : ""), Ui.Ok);
+            bool allDonePaused = MaybeAutoPauseWhenAllPrimaryBound(next);
+            if (showToast != null) {
+                if (allDonePaused) showToast("✓ 全部主器件已标记完成！已自动暂停点选即绑，可前往「③ 截图标箭头」", Ui.Ok);
+                else showToast("✓ 已标记 " + rec.Number + (nextFocusId != recordId ? "，已自动跳到下一条" : ""), Ui.Ok);
+            }
         }
 
         void ShowIslandSuggestBanner(LineupRecord boundValve, int siblingCount) {
@@ -1128,7 +1195,11 @@ namespace TianGongCadSuite {
             if (commitProject != null) commitProject(next, nextFocus, "阀岛 " + key + " 其余 " + siblings.Count + " 个阀片已共用此 3D 模型");
             SyncFromProject(nextFocus);
             if (highlightAllActive) RefreshAllBoundHighlight();
-            if (showToast != null) showToast("✓ 阀岛 " + key + " 共 " + (siblings.Count + 1) + " 个阀片已全部标记完成！", Ui.Ok);
+            bool allDonePaused = MaybeAutoPauseWhenAllPrimaryBound(next);
+            if (showToast != null) {
+                if (allDonePaused) showToast("✓ 阀岛 " + key + " 及全部主器件均已标记完成！已自动暂停点选即绑", Ui.Ok);
+                else showToast("✓ 阀岛 " + key + " 共 " + (siblings.Count + 1) + " 个阀片已全部标记完成！", Ui.Ok);
+            }
             return siblings.Count;
         }
 
@@ -1200,7 +1271,11 @@ namespace TianGongCadSuite {
             SyncFromProject(nextFocusId);
             if (siblingValves.Count > 0) ShowIslandSuggestBanner(target, siblingValves.Count);
             if (highlightAllActive) RefreshAllBoundHighlight();
-            if (showToast != null) showToast("✓ 已将同一 3D 模型共用绑定到 " + target.Number + "（截图时箭头自动错开）", Ui.Ok);
+            bool allDonePaused = MaybeAutoPauseWhenAllPrimaryBound(next);
+            if (showToast != null) {
+                if (allDonePaused) showToast("✓ 全部主器件已标记完成！已自动暂停点选即绑", Ui.Ok);
+                else showToast("✓ 已将同一 3D 模型共用绑定到 " + target.Number + "（截图时箭头自动错开）", Ui.Ok);
+            }
         }
 
         void ResolveConflictByReplacing() {
@@ -1235,6 +1310,9 @@ namespace TianGongCadSuite {
         void JumpToConflictRecord() {
             string id = conflictRecordId;
             ClearConflictBanner();
+            try { if (assembly != null) assembly.SelectSet.RemoveAll(); } catch { }
+            watchFingerprint = "";
+            watchHandled = "";
             if (string.IsNullOrEmpty(id)) return;
             for (int i = 0; i < visibleEntries.Count; i++) {
                 if (visibleEntries[i].Record.Id == id) { itemList.SelectedIndex = i; return; }
@@ -1448,7 +1526,11 @@ namespace TianGongCadSuite {
                 if (commitProject != null) commitProject(next, null, "按型号自动绑定 " + applied + " 个 3D 模型");
                 SyncFromProject(null);
                 if (highlightAllActive) RefreshAllBoundHighlight();
-                if (showToast != null) showToast("✓ 已自动绑定 " + applied + " 个 3D 模型（可随时解绑或撤销）", Ui.Ok);
+                bool allDonePaused = MaybeAutoPauseWhenAllPrimaryBound(next);
+                if (showToast != null) {
+                    if (allDonePaused) showToast("✓ 已自动绑定 " + applied + " 个 3D 模型，全部主器件已标齐并自动暂停点选即绑", Ui.Ok);
+                    else showToast("✓ 已自动绑定 " + applied + " 个 3D 模型（可随时解绑或撤销）", Ui.Ok);
+                }
             }
         }
 

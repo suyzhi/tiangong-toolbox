@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Threading;
 
 namespace TianGongCadSuite {
@@ -99,6 +100,13 @@ namespace TianGongCadSuite {
 
         [DllImport("user32.dll")]
         static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
+        [DllImport("ole32.dll")]
+        static extern int GetRunningObjectTable(int reserved, out IRunningObjectTable prot);
+        [DllImport("ole32.dll")]
+        static extern int CreateBindCtx(int reserved, out IBindCtx ppbc);
+
+        // 供测试指定单一 COM 引擎（如 Excel.Application）验证后台写入；生产环境恒为 null
+        internal static string ForceProgIdForTest = null;
 
         sealed class ComEngine {
             public readonly string DisplayName;
@@ -119,6 +127,13 @@ namespace TianGongCadSuite {
         static readonly ComEngine EngineWpsEt = new ComEngine("WPS 表格(ET)", "ET.Application", "et", true);
 
         static ComEngine[] OrderedEngines() {
+            if (!string.IsNullOrWhiteSpace(ForceProgIdForTest)) {
+                string forced = ForceProgIdForTest.Trim();
+                if (string.Equals(forced, EngineExcel.ProgId, StringComparison.OrdinalIgnoreCase)) return new[] { EngineExcel };
+                if (string.Equals(forced, EngineWpsKet.ProgId, StringComparison.OrdinalIgnoreCase)) return new[] { EngineWpsKet };
+                if (string.Equals(forced, EngineWpsEt.ProgId, StringComparison.OrdinalIgnoreCase)) return new[] { EngineWpsEt };
+                return new[] { new ComEngine(forced, forced, "", true) };
+            }
             return LineupExcelComReader.PrefersWpsByDefault()
                 ? new[] { EngineWpsKet, EngineWpsEt, EngineExcel }
                 : new[] { EngineExcel, EngineWpsKet, EngineWpsEt };
@@ -255,10 +270,99 @@ namespace TianGongCadSuite {
             }
         }
 
+        // 通过 Windows Running Object Table (ROT) 按文件 Moniker 精确直连已打开的工作簿：
+        // 彻底解决 WPS 与 Microsoft Excel 并存（WPS 接管 Excel.Application ROT 槽位）或多 Excel 进程并存时
+        // Marshal.GetActiveObject 仅能查到首个实例、漏查目标打开窗口的问题，且绝不额外拉起任何新表格进程。
+        static ComWorkbookSession TryAttachOpenWorkbookFromRot(string fullPath) {
+            IRunningObjectTable rot = null;
+            IEnumMoniker enumMon = null;
+            IBindCtx ctx = null;
+            try {
+                if (GetRunningObjectTable(0, out rot) != 0 || rot == null) return null;
+                if (CreateBindCtx(0, out ctx) != 0 || ctx == null) return null;
+                rot.EnumRunning(out enumMon);
+                if (enumMon == null) return null;
+
+                var mons = new IMoniker[1];
+                while (enumMon.Next(1, mons, IntPtr.Zero) == 0 && mons[0] != null) {
+                    IMoniker mon = mons[0];
+                    mons[0] = null;
+                    object obj = null;
+                    object app = null;
+                    object wbs = null;
+                    try {
+                        string displayName;
+                        mon.GetDisplayName(ctx, null, out displayName);
+                        if (string.IsNullOrWhiteSpace(displayName) || displayName.StartsWith("!", StringComparison.Ordinal)) continue;
+                        if (!Path.IsPathRooted(displayName)) continue;
+                        string norm;
+                        try { norm = Path.GetFullPath(displayName); } catch { norm = displayName; }
+                        if (!string.Equals(norm, fullPath, StringComparison.OrdinalIgnoreCase)) continue;
+
+                        if (rot.GetObject(mon, out obj) != 0 || obj == null) continue;
+                        // 确认该 ROT 对象确实是 Excel / WPS Workbook（具备 Worksheets 与 Application 属性）
+                        object wsCheck = null;
+                        try { wsCheck = GetProp(obj, "Worksheets"); } catch { wsCheck = null; }
+                        if (wsCheck == null) continue;
+                        Release(wsCheck, false);
+
+                        app = GetProp(obj, "Application");
+                        if (app == null) continue;
+                        wbs = GetProp(app, "Workbooks");
+
+                        string appName = "";
+                        try { appName = Convert.ToString(GetProp(app, "Name")) ?? ""; } catch { }
+                        bool isWps = appName.IndexOf("WPS", StringComparison.OrdinalIgnoreCase) >= 0
+                            || appName.IndexOf("Kingsoft", StringComparison.OrdinalIgnoreCase) >= 0
+                            || appName.IndexOf("金山", StringComparison.OrdinalIgnoreCase) >= 0;
+                        var eng = isWps ? EngineWpsKet : EngineExcel;
+
+                        bool isRo = false;
+                        try { object ro = GetProp(obj, "ReadOnly"); if (ro is bool) isRo = (bool)ro; } catch { }
+                        if (isRo) {
+                            throw new InvalidOperationException("「" + Path.GetFileName(fullPath) + "」当前在 " + eng.DisplayName + " 中以只读方式打开，无法写入。请以可编辑模式重新打开后再试。");
+                        }
+
+                        var sess = new ComWorkbookSession {
+                            Engine = eng,
+                            App = app,
+                            Workbooks = wbs,
+                            Workbook = obj,
+                            OwnServer = false,
+                            OpenedByUs = false,
+                            WasAlreadyOpen = true
+                        };
+                        app = null; wbs = null; obj = null;
+                        return sess;
+                    } catch (InvalidOperationException) {
+                        throw;
+                    } catch {
+                    } finally {
+                        Release(wbs, false);
+                        Release(app, false);
+                        Release(obj, false);
+                        Release(mon, false);
+                    }
+                }
+            } catch (InvalidOperationException) {
+                throw;
+            } catch {
+            } finally {
+                Release(enumMon, false);
+                Release(ctx, false);
+                Release(rot, false);
+            }
+            return null;
+        }
+
         static ComWorkbookSession OpenSession(string fullPath, int[] ownedSpawnedPid) {
             var engines = OrderedEngines();
 
-            // 1. 先扫描所有正在运行的表格实例（无论是 WPS 还是 Excel），若用户已打开该工作簿则直接复用
+            // 1a. 先通过 ROT 文件 Moniker 精确直连已打开的工作簿（跨所有 Excel / WPS 实例，不受 ProgID 劫持影响）
+            var rotSession = TryAttachOpenWorkbookFromRot(fullPath);
+            if (rotSession != null) return rotSession;
+
+            // 1b. 兜底扫描通过 GetActiveObject 暴露的运行中表格实例（兼容部分不注册文件 Moniker 的 WPS 版本）
             foreach (var engine in engines) {
                 object activeApp = null;
                 try { activeApp = Marshal.GetActiveObject(engine.ProgId); } catch { activeApp = null; }
@@ -1022,7 +1126,8 @@ namespace TianGongCadSuite {
             // 2. 顶部 3 行：左右白底粗体列头 + 中央 D..I 亮黄底粗黑框插图抬头块
             WriteHeaderBlock(cadWs, r0, r1, r2, projCode, station, lineCode, pageName);
 
-            // 3. 左右标注行基础网格样式（先画左右列细框，再画中央画布中粗黑外框，避免 C 列右边 / J 列左边擦掉 D..I 左右外框线）
+            // 3. 清理目标数据区可能残留的合并单元格（如手工模板把 D4:I41 合并为贴图框），再写左右标注网格样式与中央画布外框
+            TryUnMerge(cadWs, "A" + dStart + ":L" + dEnd);
             StyleCalloutColumns(cadWs, dStart, dEnd);
 
             // 4. 中央 D..I 纯白画布 + 四边中粗黑外框（后画以覆盖共享边线）
@@ -1254,10 +1359,12 @@ namespace TianGongCadSuite {
             }
 
             string tagSuf = LineupWorkflowOps.FormatTagSuffix(co.Tag);
-            string descFormula = bomRef != null && bomRef.DescCol1 > 0
+            // 仅当该 SK 编号确实在原表 BOM 中找到（isNumFormula == true）时才写 VLOOKUP 联动公式；
+            // 否则直接写静态描述与 IO 点位，避免原表 BOM 缺该编号时 IFERROR(VLOOKUP) 求值为空导致描述和点位空白。
+            string descFormula = isNumFormula && bomRef != null && bomRef.DescCol1 > 0
                 ? LineupWorkflowOps.BuildCadVlookupFormula(bomRef, numCellRef, bomRef.DescCol1, tagSuf)
                 : "";
-            string ioFormula = bomRef != null && bomRef.AddrCol1 > 0
+            string ioFormula = isNumFormula && bomRef != null && bomRef.AddrCol1 > 0
                 ? LineupWorkflowOps.BuildCadVlookupFormula(bomRef, numCellRef, bomRef.AddrCol1, "")
                 : "";
 

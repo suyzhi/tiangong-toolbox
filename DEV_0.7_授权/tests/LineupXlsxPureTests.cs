@@ -510,6 +510,21 @@ namespace TianGongCadSuite {
                     Console.WriteLine("COM legacy .xls read PASSED (" + impXls.Records.Count + " rows)");
                 }
 
+                // 验证 COM 多页签探测跳过空白模板 BOM 页签（Sheet0=空BOM表头，Sheet1=真实清单）
+                string emptyFirstXlsx = Path.Combine(dir, "empty-bom-first.xlsx");
+                WriteEmptyFirstBomSheetXlsx(emptyFirstXlsx);
+                foreach (string progId in new[] { "Excel.Application", "KET.Application" }) {
+                    if (Type.GetTypeFromProgID(progId) == null) continue;
+                    var impFallback = LineupExcelComReader.ReadWithProgId(emptyFirstXlsx, progId, true, false);
+                    Assert(impFallback.Records.Count == 2 && impFallback.Records.Any(r => r.Number == "110-Y1C01"),
+                        progId + " skips empty-header BOM sheet and falls back to populated sheet");
+                }
+
+                // 真机测试 Microsoft Excel 已打开工作簿（WasAlreadyOpen == true）直连嵌入 + 撤回 + 未保存用户编辑保留 + 后台 Excel 写入
+                if (Type.GetTypeFromProgID("Excel.Application") != null) {
+                    RunLiveExcelOpenAndClosedEmbedTests(dir);
+                }
+
                 // 稍等进程退出并验证无后台残留 Excel/WPS 进程（WPS 守护进程换新预热实例时最多需 1~2 秒）
                 int excelAfter = Process.GetProcessesByName("EXCEL").Length;
                 int wpsAfter = Process.GetProcessesByName("et").Length;
@@ -549,6 +564,199 @@ namespace TianGongCadSuite {
                 try { if (app != null && Marshal.IsComObject(app)) Marshal.FinalReleaseComObject(app); } catch { }
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
+            }
+        }
+
+        static void RunLiveExcelOpenAndClosedEmbedTests(string dir) {
+            string pngPath = Path.Combine(dir, "excel-embed-shot.png");
+            using (var bmp = new System.Drawing.Bitmap(640, 400))
+            using (var g = System.Drawing.Graphics.FromImage(bmp)) {
+                g.Clear(System.Drawing.Color.LightGray);
+                g.FillRectangle(System.Drawing.Brushes.SteelBlue, 120, 90, 220, 140);
+                bmp.Save(pngPath, System.Drawing.Imaging.ImageFormat.Png);
+            }
+
+            string v3Template = @"d:\Antigravity工作文件夹\天工CAD插件\lineup模板\SKXX-ST110-隔热垫上线-lineup 公司内部模版-V3.0-20260610.xlsm";
+            string targetPath = Path.Combine(dir, File.Exists(v3Template) ? "v3-excel-live.xlsm" : "custom-excel-live.xlsx");
+            bool usingV3 = File.Exists(v3Template);
+            if (usingV3) File.Copy(v3Template, targetPath, true);
+            else WriteCustomTwoSheetXlsx(targetPath);
+
+            var proj = new LineupProject { ProjectCode = "SK24.18", StationCode = "ST110", LineCode = "L1" };
+            var rKnown = new LineupRecord { Category = "气缸", Number = usingV3 ? "110-Y1C01-1" : "110-Y1C01", Description = usingV3 ? "抽屉上层横移气缸1" : "夹爪气缸", Address = "Q10.0" };
+            var rCustom = new LineupRecord { Category = "其他电气件", Number = "CUSTOM-NEW-99", Description = "现场新增急停盒", Address = "I99.0" };
+            proj.Records.AddRange(new[] { rKnown, rCustom });
+            proj.CadPages.Add(new LineupCadPage {
+                Name = "Excel实机直连页", ImageFile = pngPath, Width = 640, Height = 400,
+                Points = new List<LineupLocationPoint> {
+                    new LineupLocationPoint { Id = rKnown.Id, Number = rKnown.Number, Description = rKnown.Description, State = "ok", X = 0.28, Y = 0.38 },
+                    new LineupLocationPoint { Id = rCustom.Id, Number = rCustom.Number, Description = rCustom.Description, State = "ok", X = 0.74, Y = 0.56 }
+                }
+            });
+
+            // 1. 打开目标工作簿到 Microsoft Excel（即使 WPS 同时运行并占据 Excel.Application ROT，也必须通过 ROT 文件 Moniker 直连！）
+            Type xlType = Type.GetTypeFromProgID("Excel.Application");
+            object xl = null, wbs = null, wb = null, sh1 = null, cadSh = null;
+            try {
+                xl = Activator.CreateInstance(xlType);
+                xlType.InvokeMember("Visible", BindingFlags.SetProperty, null, xl, new object[] { false });
+                xlType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, xl, new object[] { false });
+                wbs = xlType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, xl, null);
+                wb = wbs.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, wbs, new object[] { targetPath, 0, false });
+                object sheets = wb.GetType().InvokeMember("Worksheets", BindingFlags.GetProperty, null, wb, null);
+                sh1 = sheets.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, sheets, new object[] { 1 });
+                object sentinelCell = sh1.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, sh1, new object[] { "Z99" });
+                sentinelCell.GetType().InvokeMember("Value2", BindingFlags.SetProperty, null, sentinelCell, new object[] { "USER_UNSAVED_SENTINEL" });
+                Marshal.ReleaseComObject(sentinelCell);
+
+                int shapesBefore = 0;
+                if (usingV3) {
+                    cadSh = sheets.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, sheets, new object[] { "LineUP第三版_CAD" });
+                    object shps = cadSh.GetType().InvokeMember("Shapes", BindingFlags.GetProperty, null, cadSh, null);
+                    shapesBefore = Convert.ToInt32(shps.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, shps, null));
+                    Marshal.ReleaseComObject(shps);
+                }
+                Marshal.ReleaseComObject(sheets);
+
+                var res = LineupExcelComWriter.EmbedCadPages(new LineupEmbedRequest {
+                    WorkbookPath = targetPath,
+                    Project = proj,
+                    SkipExistingNumbersInTarget = false
+                });
+                Assert(res.WasAlreadyOpen && !res.SavedToDisk, "open Excel workbook attaches via ROT (WasAlreadyOpen=true, SavedToDisk=false)");
+                Assert(res.EngineName == "Excel", "open Excel workbook reports EngineName=Excel (got " + res.EngineName + ")");
+                Assert(res.CalloutsWritten == 2 && res.ArrowsWritten == 2, "open Excel embed writes 2 callouts and 2 arrows");
+
+                // 验证：未保存编辑完好、已知 BOM 编号用公式联动、非 BOM 自定义编号写静态描述/地址而非空白 VLOOKUP
+                object sCheck = sh1.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, sh1, new object[] { "Z99" });
+                string sentinelAfter = Convert.ToString(sCheck.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, sCheck, null));
+                Marshal.ReleaseComObject(sCheck);
+                Assert(sentinelAfter == "USER_UNSAVED_SENTINEL", "open Excel embed preserves user unsaved edit on Sheet1");
+
+                if (cadSh == null) {
+                    object shs2 = wb.GetType().InvokeMember("Worksheets", BindingFlags.GetProperty, null, wb, null);
+                    cadSh = shs2.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, shs2, new object[] { res.SheetName });
+                    Marshal.ReleaseComObject(shs2);
+                }
+                bool sawKnownFormula = false, sawCustomLiteral = false;
+                for (int r = res.Batch.StartRow + 3; r <= res.Batch.EndRow; r++) {
+                    object cC = cadSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, cadSh, new object[] { "C" + r });
+                    string cVal = Convert.ToString(cC.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, cC, null)) ?? "";
+                    string cForm = Convert.ToString(cC.GetType().InvokeMember("Formula", BindingFlags.GetProperty, null, cC, null)) ?? "";
+                    Marshal.ReleaseComObject(cC);
+                    if (cVal == rKnown.Number) {
+                        object cA = cadSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, cadSh, new object[] { "A" + r });
+                        string aVal = Convert.ToString(cA.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, cA, null)) ?? "";
+                        Marshal.ReleaseComObject(cA);
+                        sawKnownFormula = cForm.StartsWith("=") && aVal.Contains(rKnown.Description);
+                    }
+                    object cJ = cadSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, cadSh, new object[] { "J" + r });
+                    string jVal = Convert.ToString(cJ.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, cJ, null)) ?? "";
+                    Marshal.ReleaseComObject(cJ);
+                    if (jVal == rCustom.Number) {
+                        object cL = cadSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, cadSh, new object[] { "L" + r });
+                        string lVal = Convert.ToString(cL.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, cL, null)) ?? "";
+                        object cK = cadSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, cadSh, new object[] { "K" + r });
+                        string kVal = Convert.ToString(cK.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, cK, null)) ?? "";
+                        Marshal.ReleaseComObject(cL);
+                        Marshal.ReleaseComObject(cK);
+                        sawCustomLiteral = lVal == "现场新增急停盒" && kVal == "I99.0";
+                    }
+                }
+                Assert(sawKnownFormula, "open Excel known BOM SK uses direct ref + VLOOKUP evaluating to description");
+                Assert(sawCustomLiteral, "open Excel non-BOM custom SK writes literal description & IO (not blank VLOOKUP)");
+
+                // 仍在打开状态下撤回，验证精准清除形状与行且仍保留未保存编辑
+                var rb = LineupExcelComWriter.RollbackBatch(res.Batch);
+                Assert(rb.WasAlreadyOpen && !rb.SavedToDisk && rb.DeletedRows >= 41 && rb.DeletedShapes >= 3,
+                    "open Excel RollbackBatch removes embedded rows & shapes without force-saving");
+                if (usingV3) {
+                    object shpsAfter = cadSh.GetType().InvokeMember("Shapes", BindingFlags.GetProperty, null, cadSh, null);
+                    int shapesNow = Convert.ToInt32(shpsAfter.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, shpsAfter, null));
+                    Marshal.ReleaseComObject(shpsAfter);
+                    Assert(shapesNow == shapesBefore, "open Excel rollback restores exact shape count (" + shapesNow + "==" + shapesBefore + ")");
+                }
+                object sCheck2 = sh1.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, sh1, new object[] { "Z99" });
+                string sentinelAfterRb = Convert.ToString(sCheck2.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, sCheck2, null));
+                Marshal.ReleaseComObject(sCheck2);
+                Assert(sentinelAfterRb == "USER_UNSAVED_SENTINEL", "open Excel rollback keeps user unsaved edit intact");
+                Console.WriteLine("COM open Microsoft Excel embed + rollback PASSED");
+            } finally {
+                if (cadSh != null) { try { Marshal.ReleaseComObject(cadSh); } catch { } }
+                if (sh1 != null) { try { Marshal.ReleaseComObject(sh1); } catch { } }
+                if (wb != null) { try { wb.GetType().InvokeMember("Close", BindingFlags.InvokeMethod, null, wb, new object[] { false }); } catch { } try { Marshal.FinalReleaseComObject(wb); } catch { } }
+                if (wbs != null) { try { Marshal.FinalReleaseComObject(wbs); } catch { } }
+                if (xl != null) { try { xlType.InvokeMember("Quit", BindingFlags.InvokeMethod, null, xl, null); } catch { } try { Marshal.FinalReleaseComObject(xl); } catch { } }
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            // 2. 强制用 Microsoft Excel 后台写入已关闭的 V3.0 .xlsm 副本 + 校验 vbaProject.bin 完好 + 撤回
+            string closedCopy = Path.Combine(dir, usingV3 ? "v3-excel-closed.xlsm" : "custom-excel-closed.xlsx");
+            if (usingV3) File.Copy(v3Template, closedCopy, true);
+            else WriteCustomTwoSheetXlsx(closedCopy);
+            string prevForce = LineupExcelComWriter.ForceProgIdForTest;
+            LineupExcelComWriter.ForceProgIdForTest = "Excel.Application";
+            try {
+                var closedRes = LineupExcelComWriter.EmbedCadPages(new LineupEmbedRequest {
+                    WorkbookPath = closedCopy,
+                    Project = proj,
+                    SkipExistingNumbersInTarget = false
+                });
+                Assert(!closedRes.WasAlreadyOpen && closedRes.SavedToDisk && closedRes.EngineName == "Excel",
+                    "closed Microsoft Excel embed writes and saves via Excel.Application");
+                Assert(closedRes.CalloutsWritten == 2 && closedRes.ArrowsWritten == 2, "closed Excel embed writes 2 callouts and 2 arrows");
+                if (usingV3) {
+                    using (var z = ZipFile.OpenRead(closedCopy)) {
+                        Assert(z.GetEntry("xl/vbaProject.bin") != null, "closed Excel .xlsm embed preserves vbaProject.bin macros");
+                    }
+                }
+                var closedRb = LineupExcelComWriter.RollbackBatch(closedRes.Batch);
+                Assert(!closedRb.WasAlreadyOpen && closedRb.SavedToDisk && closedRb.DeletedRows >= 41 && closedRb.DeletedShapes >= 3,
+                    "closed Excel RollbackBatch deletes rows & shapes and saves cleanly");
+                Console.WriteLine("COM closed Microsoft Excel embed + rollback PASSED");
+            } finally {
+                LineupExcelComWriter.ForceProgIdForTest = prevForce;
+            }
+        }
+
+        static void WriteEmptyFirstBomSheetXlsx(string path) {
+            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var zip = new ZipArchive(fs, ZipArchiveMode.Create)) {
+                WriteZipEntry(zip, "[Content_Types].xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                    + "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                    + "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                    + "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+                    + "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                    + "<Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                    + "</Types>");
+                WriteZipEntry(zip, "_rels/.rels",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                    + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+                    + "</Relationships>");
+                WriteZipEntry(zip, "xl/workbook.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                    + "<sheets><sheet name=\"BOM模板\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"实际器件清单\" sheetId=\"2\" r:id=\"rId2\"/></sheets></workbook>");
+                WriteZipEntry(zip, "xl/_rels/workbook.xml.rels",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                    + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+                    + "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/>"
+                    + "</Relationships>");
+                WriteZipEntry(zip, "xl/worksheets/sheet1.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                    + "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>SK编号</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>名称/描述</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>型号</t></is></c></row>"
+                    + "</sheetData></worksheet>");
+                WriteZipEntry(zip, "xl/worksheets/sheet2.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                    + "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>No.</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>SK编号</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>Description\n描述</t></is></c><c r=\"D1\" t=\"inlineStr\"><is><t>Model\n型号</t></is></c></row>"
+                    + "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>1</t></is></c><c r=\"B2\" t=\"inlineStr\"><is><t>110-Y1C01</t></is></c><c r=\"C2\" t=\"inlineStr\"><is><t>夹爪气缸</t></is></c><c r=\"D2\" t=\"inlineStr\"><is><t>CDQ2B32</t></is></c></row>"
+                    + "<row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>2</t></is></c><c r=\"B3\" t=\"inlineStr\"><is><t>SE01</t></is></c><c r=\"C3\" t=\"inlineStr\"><is><t>到位光电</t></is></c><c r=\"D3\" t=\"inlineStr\"><is><t>E3Z-T61</t></is></c></row>"
+                    + "</sheetData></worksheet>");
             }
         }
 
@@ -1034,7 +1242,68 @@ namespace TianGongCadSuite {
             var c01hCall = leftCalls.Single(c => c.Number == "110-Y1C01H");
             Assert(Math.Abs(c01Call.ExcelRow - c01hCall.ExcelRow) == 1, "uncrossing keeps cylinder + H/W cluster contiguous");
 
-            // 7. 若本机存在公司真实 V3.0 模版，执行只读导入验证（防真实表回归）
+            // 7. 表头权重：左侧「No.」序号列绝不劫持右侧「SK编号」+ 英文在上双语表头（Model\n型号 / Description\n描述）+「电气元件编号」
+            Assert(LineupTableData.MatchBomHeaderField("Model\n型号") == 4, "English-first bilingual Model\\n型号 maps to Model");
+            Assert(LineupTableData.MatchBomHeaderField("Description\n描述") == 3, "English-first bilingual Description\\n描述 maps to Description");
+            Assert(LineupTableData.MatchBomHeaderField("Brand\n品牌") == 5, "English-first bilingual Brand\\n品牌 maps to Brand");
+            Assert(LineupTableData.MatchBomHeaderField("电气元件编号") == 0, "电气元件编号 maps to Number");
+            var noThenSkGrid = new SortedDictionary<int, Dictionary<int, string>> {
+                { 1, new Dictionary<int, string> { { 0, "No." }, { 1, "SK编号" }, { 2, "Description\n描述" }, { 3, "Model\n型号" }, { 4, "Brand\n品牌" } } },
+                { 2, new Dictionary<int, string> { { 0, "1" }, { 1, "ST110-Y1C01" }, { 2, "上料气缸" }, { 3, "CDQ2B32-20Z" }, { 4, "SMC" } } },
+                { 3, new Dictionary<int, string> { { 0, "2" }, { 1, "SE01" }, { 2, "到位传感器" }, { 3, "E3Z-T61" }, { 4, "OMRON" } } }
+            };
+            var noThenSkImp = LineupXlsxReader.ParseBomGrid(noThenSkGrid, new List<LineupCellMerge>(), false);
+            Assert(noThenSkImp.Records.Count == 2 && noThenSkImp.Records[0].Number == "ST110-Y1C01" && noThenSkImp.Records[0].Model == "CDQ2B32-20Z" && noThenSkImp.Records[0].Brand == "SMC",
+                "explicit SK编号 beats leading No. serial column and parses English-first bilingual headers");
+
+            // 8. 孤立气缸传感器（清单中无所属气缸）自动纳入项目感知主器件，避免在步骤②被静默隐藏
+            var orphanProj = new LineupProject();
+            var pairedCyl = new LineupRecord { Category = "气缸", Number = "ST10-Y1C01", Description = "气缸1" };
+            var pairedSen = new LineupRecord { Category = "气缸传感器", Number = "ST10-Y1C01H", Description = "原位", CylinderId = pairedCyl.Id };
+            var orphanSen = new LineupRecord { Category = "气缸传感器", Number = "ST10-Y9C99H", Description = "孤立磁开" };
+            orphanProj.Records.AddRange(new[] { pairedCyl, pairedSen, orphanSen });
+            Assert(!LineupWorkflowOps.IsPrimaryMarkable(orphanProj, pairedSen), "paired cylinder sensor stays deferred in primary view");
+            Assert(LineupWorkflowOps.IsPrimaryMarkable(orphanProj, orphanSen), "orphan cylinder sensor without parent cylinder is promoted to primary markable");
+
+            // 9. 密集 24 点单侧非相邻交叉压力测试：验证升级后的非相邻交换+重插解交叉算法达到 0 交叉
+            var densePage = new LineupCadPage { Name = "密集单侧非相邻交叉压测", Width = 1600, Height = 1000 };
+            for (int k = 0; k < 24; k++) {
+                // 交替放置近边点(X=0.06)和深内部点(X=0.44)，故意制造多层非相邻线段交叉
+                double x = (k % 3 == 0) ? 0.44 : ((k % 3 == 1) ? 0.25 : 0.06);
+                double y = 0.08 + k * 0.035 + ((k % 3 == 0) ? 0.04 : -0.02);
+                densePage.Points.Add(new LineupLocationPoint {
+                    Id = "d" + k, Number = "SE" + (k + 1).ToString("D2"), Description = "密集检测" + (k + 1),
+                    State = "ok", Side = "left", X = x, Y = Math.Max(0.03, Math.Min(0.96, y))
+                });
+            }
+            var densePlan = LineupCadLayout.Solve(densePage, 1, null, null, null);
+            int denseCross = LineupCadLayout.CountSideCrossings(densePlan.Callouts, "left");
+            Assert(denseCross == 0, "dense 24-point single-side non-adjacent crossing stress test achieves 0 crossings (got " + denseCross + ")");
+
+            // 10. 独立 Excel 导出时非 BOM 自定义编号直接写静态描述与 IO，绝不写返回空白的 VLOOKUP
+            string nonBomXlsx = Path.Combine(Path.GetTempPath(), "tg-nonbom-cad-" + Guid.NewGuid().ToString("N") + ".xlsx");
+            try {
+                var nbProj = new LineupProject { ProjectCode = "SK26", StationCode = "ST10", LineCode = "L1" };
+                nbProj.Records.Add(new LineupRecord { Category = "气缸", Number = "ST10-Y1C01", Description = "表内气缸", Model = "CDQ2B32", Brand = "SMC" });
+                nbProj.CadPages.Add(new LineupCadPage {
+                    Name = "混合页", Width = 800, Height = 500,
+                    Points = new List<LineupLocationPoint> {
+                        new LineupLocationPoint { Id = nbProj.Records[0].Id, Number = "ST10-Y1C01", Description = "表内气缸", State = "ok", X = 0.3, Y = 0.4 },
+                        new LineupLocationPoint { Id = "ghost", Number = "CUSTOM-99", Description = "自定义外加件", State = "ok", X = 0.7, Y = 0.6 }
+                    }
+                });
+                LineupXlsxWriter.Write(nonBomXlsx, nbProj, new LineupXlsxOptions { IncludeCadPages = true });
+                using (var z = ZipFile.OpenRead(nonBomXlsx)) {
+                    string cadXml = ReadZipText(z, "xl/worksheets/sheet4.xml");
+                    string sstXml = ReadZipText(z, "xl/sharedStrings.xml");
+                    Assert(sstXml.Contains("CUSTOM-99") && sstXml.Contains("自定义外加件"), "standalone xlsx writes literal strings for non-BOM CAD point");
+                    Assert(CountOccurrences(cadXml, "VLOOKUP(") == 2, "standalone xlsx only writes VLOOKUP for BOM-linked point (2 formulas, not 4)");
+                }
+            } finally {
+                try { File.Delete(nonBomXlsx); } catch { }
+            }
+
+            // 11. 若本机存在公司真实 V3.0 模版，执行只读导入验证（防真实表回归）
             string v3Template = @"d:\Antigravity工作文件夹\天工CAD插件\lineup模板\SKXX-ST110-隔热垫上线-lineup 公司内部模版-V3.0-20260610.xlsm";
             if (File.Exists(v3Template)) {
                 List<string> v3Dups;

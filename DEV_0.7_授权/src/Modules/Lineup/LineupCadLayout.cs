@@ -338,10 +338,10 @@ namespace TianGongCadSuite {
             long pageDataTop = RowTopEmu(3);
             long cellEdgeX = side == "left" ? ColLeftEmu(ImageFirstCol) : ColLeftEmu(ImageLastColExcl);
 
-            // 单调无重叠行求解 + 簇级 2-opt 几何交叉消除：
-            // 既保持每个气缸+H/W 簇成员紧密相邻，又在数学上消除因 X 深度差异引起的真实 2D 箭头线段交叉
+            // 单调无重叠行求解 + 簇级 2-opt/重插几何交叉消除：
+            // 既保持每个气缸+H/W 簇成员紧密相邻，又在数学上消除因 X 深度差异引起的真实 2D 箭头线段交叉（含非相邻交叉）
             int[] assigned = SolveMonotonicRows(ComputeIdealRows(ordered, plan, minRow, maxRow, pageDataTop, rowH), minRow, maxRow);
-            if (orderedClusters.Count >= 2 && orderedClusters.Count <= 60) {
+            if (orderedClusters.Count >= 2 && orderedClusters.Count <= 80) {
                 UncrossClusterOrder(orderedClusters, ordered, ref assigned, plan, cellEdgeX, minRow, maxRow, pageDataTop, rowH);
             }
 
@@ -454,6 +454,57 @@ namespace TianGongCadSuite {
             return res;
         }
 
+        static int ComputeIdealDisplacement(int[] assigned, int[] ideal) {
+            int sum = 0;
+            for (int i = 0; i < assigned.Length; i++) sum += Math.Abs(assigned[i] - ideal[i]);
+            return sum;
+        }
+
+        static List<KeyValuePair<int, int>> FindCrossingClusterPairs(
+            List<PointCluster> orderedClusters,
+            List<LineupLocationPoint> ordered,
+            int[] assigned,
+            LineupCadPagePlan plan,
+            long cellEdgeX,
+            int okClusterCount) {
+            int n = ordered.Count;
+            var ownerCluster = new int[n];
+            int pIdx = 0;
+            for (int ci = 0; ci < orderedClusters.Count; ci++) {
+                int cnt = orderedClusters[ci].Members.Count;
+                for (int k = 0; k < cnt && pIdx < n; k++) ownerCluster[pIdx++] = ci;
+            }
+            var sx = new double[n];
+            var sy = new double[n];
+            var ey = new double[n];
+            var ok = new bool[n];
+            for (int i = 0; i < n; i++) {
+                var pt = ordered[i];
+                if (pt.State != "ok" || ownerCluster[i] >= okClusterCount) continue;
+                ok[i] = true;
+                sx[i] = plan.ImageLeftEmu + Clamp01(pt.X) * plan.ImageWidthEmu;
+                sy[i] = plan.ImageTopEmu + Clamp01(pt.Y) * plan.ImageHeightEmu;
+                int rowOff = assigned[i] - plan.StartRow;
+                ey[i] = RowTopEmu(rowOff) + RowHeightEmu(rowOff) * 0.5;
+            }
+            var seen = new HashSet<long>();
+            var pairs = new List<KeyValuePair<int, int>>();
+            for (int i = 0; i < n; i++) {
+                if (!ok[i]) continue;
+                for (int j = i + 1; j < n; j++) {
+                    if (!ok[j]) continue;
+                    int c1 = ownerCluster[i], c2 = ownerCluster[j];
+                    if (c1 == c2) continue;
+                    if (SegmentsProperlyIntersect(sx[i], sy[i], cellEdgeX, ey[i], sx[j], sy[j], cellEdgeX, ey[j])) {
+                        int lo = Math.Min(c1, c2), hi = Math.Max(c1, c2);
+                        long key = ((long)lo << 32) | (uint)hi;
+                        if (seen.Add(key)) pairs.Add(new KeyValuePair<int, int>(lo, hi));
+                    }
+                }
+            }
+            return pairs;
+        }
+
         static void UncrossClusterOrder(
             List<PointCluster> orderedClusters,
             List<LineupLocationPoint> ordered,
@@ -468,27 +519,79 @@ namespace TianGongCadSuite {
             if (curCross == 0) return;
 
             int okClusterCount = orderedClusters.Count(c => c.IsOk);
-            for (int iter = 0; iter < 24 && curCross > 0; iter++) {
-                bool improved = false;
-                for (int i = 0; i < okClusterCount - 1; i++) {
-                    var tmp = orderedClusters[i];
-                    orderedClusters[i] = orderedClusters[i + 1];
-                    orderedClusters[i + 1] = tmp;
+            int[] curIdeal = ComputeIdealRows(ordered, plan, minRow, maxRow, pageDataTop, rowH);
+            int curDisp = ComputeIdealDisplacement(assigned, curIdeal);
 
-                    var candOrdered = FlattenClusters(orderedClusters);
-                    var candAssigned = SolveMonotonicRows(ComputeIdealRows(candOrdered, plan, minRow, maxRow, pageDataTop, rowH), minRow, maxRow);
+            for (int iter = 0; iter < 40 && curCross > 0; iter++) {
+                bool improved = false;
+                var crossPairs = FindCrossingClusterPairs(orderedClusters, ordered, assigned, plan, cellEdgeX, okClusterCount);
+                if (crossPairs.Count == 0) break;
+
+                // 优先针对实际发生交叉的簇对 (lo, hi) 尝试：直接交换、把 lo 插到 hi 后、把 hi 插到 lo 前（彻底跳出仅相邻交换的局部极小）
+                int bestCross = curCross;
+                int bestDisp = curDisp;
+                List<PointCluster> bestClusters = null;
+                List<LineupLocationPoint> bestOrdered = null;
+                int[] bestAssigned = null;
+
+                Action<List<PointCluster>> evalCandidate = candClusters => {
+                    var candOrdered = FlattenClusters(candClusters);
+                    var candIdeal = ComputeIdealRows(candOrdered, plan, minRow, maxRow, pageDataTop, rowH);
+                    var candAssigned = SolveMonotonicRows(candIdeal, minRow, maxRow);
                     int candCross = CountOrderCrossings(candOrdered, candAssigned, plan, cellEdgeX);
-                    if (candCross < curCross) {
-                        curCross = candCross;
-                        ordered.Clear();
-                        ordered.AddRange(candOrdered);
-                        assigned = candAssigned;
-                        improved = true;
-                        if (curCross == 0) break;
-                    } else {
-                        orderedClusters[i + 1] = orderedClusters[i];
-                        orderedClusters[i] = tmp;
+                    if (candCross < bestCross) {
+                        bestCross = candCross;
+                        bestDisp = ComputeIdealDisplacement(candAssigned, candIdeal);
+                        bestClusters = candClusters;
+                        bestOrdered = candOrdered;
+                        bestAssigned = candAssigned;
+                    } else if (candCross == bestCross && candCross < curCross) {
+                        int d = ComputeIdealDisplacement(candAssigned, candIdeal);
+                        if (d < bestDisp) {
+                            bestDisp = d;
+                            bestClusters = candClusters;
+                            bestOrdered = candOrdered;
+                            bestAssigned = candAssigned;
+                        }
                     }
+                };
+
+                foreach (var pair in crossPairs) {
+                    int lo = pair.Key, hi = pair.Value;
+                    // 1. 直接交换 (lo, hi)
+                    var cSwap = new List<PointCluster>(orderedClusters);
+                    var tmp = cSwap[lo]; cSwap[lo] = cSwap[hi]; cSwap[hi] = tmp;
+                    evalCandidate(cSwap);
+                    if (bestCross == 0) break;
+
+                    if (hi - lo > 1) {
+                        // 2. 把 lo 移到 hi 后面
+                        var cMoveLo = new List<PointCluster>(orderedClusters);
+                        var itemLo = cMoveLo[lo];
+                        cMoveLo.RemoveAt(lo);
+                        cMoveLo.Insert(hi, itemLo);
+                        evalCandidate(cMoveLo);
+                        if (bestCross == 0) break;
+
+                        // 3. 把 hi 移到 lo 前面
+                        var cMoveHi = new List<PointCluster>(orderedClusters);
+                        var itemHi = cMoveHi[hi];
+                        cMoveHi.RemoveAt(hi);
+                        cMoveHi.Insert(lo, itemHi);
+                        evalCandidate(cMoveHi);
+                        if (bestCross == 0) break;
+                    }
+                }
+
+                if (bestClusters != null && bestCross < curCross) {
+                    orderedClusters.Clear();
+                    orderedClusters.AddRange(bestClusters);
+                    ordered.Clear();
+                    ordered.AddRange(bestOrdered);
+                    assigned = bestAssigned;
+                    curCross = bestCross;
+                    curDisp = bestDisp;
+                    improved = true;
                 }
                 if (!improved) break;
             }

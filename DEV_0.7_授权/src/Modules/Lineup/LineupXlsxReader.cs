@@ -213,18 +213,13 @@ namespace TianGongCadSuite {
         }
 
         // 面向实际用户导入本地 Lineup 表格的容错入口：
-        // 若用户原表里存在重复编号（例如伺服本体与驱动器共用同一编号、或手工填表偶发重号），不强行拒导、不要求改原表，
-        // 而是自动合并重复行（保留信息更完整的那条并保留精确原编号以保证回写 VLOOKUP 联动）并把去重列表告知用户。
+        // 单次读取（避免透明加密 / .xls 走两次 COM 打开），自动合并原表重复编号
+        // （保留信息更完整的那条并保留精确原编号以保证回写 VLOOKUP 联动）并把去重列表告知用户。
         public static LineupImport ReadForWorkflow(string path, out List<string> mergedDuplicateNumbers) {
             mergedDuplicateNumbers = new List<string>();
-            try {
-                return Read(path, false);
-            } catch (InvalidDataException ex) {
-                if (ex.Message == null || ex.Message.IndexOf("编号重复", StringComparison.Ordinal) < 0) throw;
-                var raw = Read(path, true);
-                DeduplicateImportedRecords(raw, mergedDuplicateNumbers);
-                return raw;
-            }
+            var raw = Read(path, true);
+            DeduplicateImportedRecords(raw, mergedDuplicateNumbers);
+            return raw;
         }
 
         internal static void DeduplicateImportedRecords(LineupImport import, List<string> mergedDuplicateNumbers) {
@@ -611,17 +606,48 @@ namespace TianGongCadSuite {
             return result;
         }
 
-        // 将单行单元格映射为 LineupTableData.Headers（0..10）对应的列下标；要求含「编号」且含「型号」或「描述」
+        // 将单行单元格映射为 LineupTableData.Headers（0..10）对应的列下标；要求含「编号」且含「型号」或「描述」。
+        // 按精确度权重优选（例如「SK编号」优先于左侧「No.」序号列，避免手工表带序号列时 SK 编号错读成 1/2/3）。
         internal static int[] TryMapBomHeaders(Dictionary<int, string> rowMap) {
             int[] map = new int[LineupTableData.Headers.Length];
+            int[] scores = new int[LineupTableData.Headers.Length];
             for (int i = 0; i < map.Length; i++) map[i] = -1;
 
             foreach (var cell in rowMap.OrderBy(kv => kv.Key)) {
-                int fieldIdx = LineupTableData.MatchBomHeaderField(cell.Value);
-                if (fieldIdx >= 0 && map[fieldIdx] < 0) map[fieldIdx] = cell.Key;
+                int sc;
+                int fieldIdx = LineupTableData.MatchBomHeaderFieldScored(cell.Value, out sc);
+                if (fieldIdx >= 0 && (map[fieldIdx] < 0 || sc > scores[fieldIdx])) {
+                    map[fieldIdx] = cell.Key;
+                    scores[fieldIdx] = sc;
+                }
             }
             if (map[0] < 0 || (map[4] < 0 && map[3] < 0)) return null;
             return map;
+        }
+
+        // 快速判断某个命中表头的稀疏网格中是否至少包含 1 条有效 BOM 数据行（供 COM 多页签探测跳过空白模板表）
+        internal static bool HasCandidateBomDataRow(SortedDictionary<int, Dictionary<int, string>> grid, int headerRow, int[] colMapping) {
+            if (grid == null || colMapping == null) return false;
+            foreach (var kv in grid) {
+                if (kv.Key <= headerRow) continue;
+                var row = kv.Value;
+                if (row == null || row.Count == 0) continue;
+                string num = "", desc = "", model = "";
+                if (colMapping[0] >= 0) row.TryGetValue(colMapping[0], out num);
+                if (colMapping[3] >= 0) row.TryGetValue(colMapping[3], out desc);
+                if (colMapping[4] >= 0) row.TryGetValue(colMapping[4], out model);
+                num = CleanBomCell(num, true);
+                desc = CleanBomCell(desc, false);
+                model = CleanBomCell(model, false);
+                if (num.Length > 0 && IsSectionTitle(num)) continue;
+                if (num.Length > 0 && IsPlaceholderNumber(num)) num = "";
+                if (num.Length == 0 && desc.Length == 0 && model.Length == 0) continue;
+                var vals = new string[11];
+                vals[0] = num; vals[3] = desc; vals[4] = model;
+                if (IsRepeatedHeaderRow(vals)) continue;
+                return true;
+            }
+            return false;
         }
 
         static void ReadCadMetadata(ZipArchive zip, string entryPath, List<string> sst, LineupImport result) {

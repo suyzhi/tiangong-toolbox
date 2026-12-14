@@ -1144,7 +1144,7 @@ namespace TianGongCadSuite {
             int fieldMiss = audit.Issues.Count(i =>
                 i.RuleCode == "CYL_FIELD" || i.RuleCode == "VALVE_FIELD" || i.RuleCode == "CSEN_FIELD"
                 || i.RuleCode == "GSEN_FIELD" || i.RuleCode == "OTHER_FIELD");
-            int unboundPrimary = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(r) && string.IsNullOrEmpty(r.ReferenceKey));
+            int unboundPrimary = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(project, r) && string.IsNullOrEmpty(r.ReferenceKey));
 
             bool hasImportedWorkbook = !string.IsNullOrWhiteSpace(project.SourceWorkbookPath);
             int cadPageCount = project.CadPages == null ? 0 : project.CadPages.Count;
@@ -1515,8 +1515,28 @@ namespace TianGongCadSuite {
         }
 
         Action ResolveLineupShortcut(Keys keyData) {
-            if (keyData == (Keys.Control | Keys.F)) return () => { if (search.Visible && search.CanFocus) { search.Focus(); search.SelectAll(); } };
-            if (keyData == (Keys.Control | Keys.S)) return () => { Try(SaveDraft); };
+            if (keyData == (Keys.Control | Keys.F)) {
+                return () => {
+                    if (currentStep == 0 && search.Visible && search.CanFocus) { search.Focus(); search.SelectAll(); }
+                    else if (currentStep == 1 && modelMarkPanel != null) modelMarkPanel.FocusSearchBox();
+                    else if (currentStep == 2 && cadStudio != null) cadStudio.FocusSearchBox();
+                };
+            }
+            if (keyData == (Keys.Control | Keys.S)) {
+                return () => Try(() => {
+                    if (currentStep == 2 && cadStudio != null) cadStudio.FlushPendingSave();
+                    if (currentStep == 3 && exportPanel != null) exportPanel.CommitMetadataIfChanged();
+                    SaveDraft(false);
+                });
+            }
+            if (currentStep != 0) {
+                if (ActiveControl is TextBoxBase) return null;
+                if (keyData == (Keys.Control | Keys.Z)) return () => { Try(Undo); };
+                if (currentStep == 1 && keyData == Keys.P && modelMarkPanel != null && modelMarkPanel.Visible) {
+                    return () => { modelMarkPanel.AutoWatchEnabled = !modelMarkPanel.AutoWatchEnabled; };
+                }
+                return null;
+            }
             if (activeViewMode == 0 && pneumaticPanel != null && pneumaticPanel.Visible) {
                 if (pneumaticPanel.IsEditing || ActiveControl is TextBoxBase) return null;
                 if (keyData == (Keys.Alt | Keys.Up)) return () => { Try(() => MoveRows(-1)); };
@@ -1540,6 +1560,8 @@ namespace TianGongCadSuite {
             if (keyData == Keys.Delete && grid.ContainsFocus) return () => { Try(ClearSelectedCells); };
             return null;
         }
+
+        internal Action ResolveLineupShortcutForTest(Keys keyData) { return ResolveLineupShortcut(keyData); }
 
         void Button(FlowLayoutPanel p, string title, Action action) {
             var b = title.StartsWith("加入", StringComparison.Ordinal) || title == "绑定并下一条"
@@ -1835,8 +1857,8 @@ namespace TianGongCadSuite {
             }
             if (btnUndoFooter != null) btnUndoFooter.Enabled = undo.Count > 0;
             if (stepPills[1] != null) {
-                int primTotal = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(r));
-                int primBound = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(r) && !string.IsNullOrEmpty(r.ReferenceKey));
+                int primTotal = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(project, r));
+                int primBound = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(project, r) && !string.IsNullOrEmpty(r.ReferenceKey));
                 string markBadge = primTotal == 0 ? "" : (primBound + "/" + primTotal);
                 stepPills[1].SetState(currentStep == 1, primTotal > 0 && primBound == primTotal, false, markBadge);
                 LayoutTopStepBar();
@@ -2285,6 +2307,8 @@ namespace TianGongCadSuite {
         internal void Undo() {
             if (saver != null) saver.Stop();
             StopContinuous();
+            // 若步骤③画布有 450ms 防抖内的待落盘拖动修改，必须先刷盘压栈再撤销，防止 SyncFromProject 反向覆盖刚撤回的结果
+            if (currentStep == 2 && cadStudio != null) cadStudio.FlushPendingSave();
             if (undo.Count == 0) return;
             if (currentStep == 0) Ensure(); else EnsureFile();
             var previous = undo.Peek();
@@ -2324,13 +2348,18 @@ namespace TianGongCadSuite {
             highlight.Color = 0x00FFFF;
             highlight.AddItem(LineupCad.HighlightTarget(resolved));
             highlight.Draw();
-            double x, y, z, u, v, w;
-            target.Range(out x, out y, out z, out u, out v, out w);
-            double p = Math.Max(Math.Max(u - x, v - y), w - z) * .15 + .001;
-            dynamic view = ((dynamic)app.ActiveWindow).View;
-            view.RangeZoomCamera(x - p, y - p, z - p, u + p, v + p, w + p);
-            view.Update();
-            status.Text = "已在 CAD 中定位：" + target.Name;
+            bool targetVisible = LineupLocation.IsTargetVisible(resolved);
+            try {
+                double x, y, z, u, v, w;
+                target.Range(out x, out y, out z, out u, out v, out w);
+                double p = Math.Max(Math.Max(u - x, v - y), w - z) * .15 + .001;
+                dynamic view = ((dynamic)app.ActiveWindow).View;
+                view.RangeZoomCamera(x - p, y - p, z - p, u + p, v + p, w + p);
+                view.Update();
+            } catch { }
+            status.Text = targetVisible
+                ? ("已在 CAD 中定位：" + target.Name)
+                : ("已在 CAD 中定位：" + target.Name + "（该模型当前处于隐藏状态，可在装配树显示后查看）");
         }
 
         void ClearHighlight() {

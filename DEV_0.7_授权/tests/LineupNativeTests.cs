@@ -102,10 +102,24 @@ static class LineupNativeTests {
         A.AssemblyDocument doc = null;
         LineupTableForm form = null;
         try {
-            // 1. 在天工 CAD 里构建 5 个空间分散的真实三维零件装配
+            // 1. 在天工 CAD 里构建真实嵌套子装配 + 5 个空间分散主零件 + 1 个远端件（验证子装配/内件投影、隐藏过滤、视口裁切）
+            string subAsmFile = Path.Combine(dir, "SubMech.asm");
+            string subPartFile = Path.Combine(dir, "SubBlock.par");
+            var spec = new PanelSpec { Width = .14, Height = .09, Thickness = .04, Origin = new V3(), U = new V3(1, 0, 0), V = new V3(0, 1, 0), N = new V3(0, 0, 1) };
+            A.AssemblyDocument subDoc = (A.AssemblyDocument)app.Documents.Add("SolidEdge.AssemblyDocument");
+            try {
+                subDoc.SaveAs(subAsmFile);
+                var sp1 = CadBuilder.Generate(app, subDoc, spec, subPartFile);
+                var sp2 = subDoc.Occurrences.AddByFilename(subPartFile);
+                Array ms2 = Transform.Frame(new V3(0.22, 0.00, 0.00), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
+                sp2.PutMatrix(ref ms2, true);
+                subDoc.Save();
+            } finally {
+                subDoc.Close(false);
+            }
+
             doc = (A.AssemblyDocument)app.Documents.Add("SolidEdge.AssemblyDocument");
             doc.SaveAs(asmFile);
-            var spec = new PanelSpec { Width = .14, Height = .09, Thickness = .04, Origin = new V3(), U = new V3(1, 0, 0), V = new V3(0, 1, 0), N = new V3(0, 0, 1) };
             var occCyl1 = CadBuilder.Generate(app, doc, spec, partFile);
             Array m1 = Transform.Frame(new V3(-0.32, 0.20, 0.04), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
             occCyl1.PutMatrix(ref m1, true);
@@ -126,10 +140,16 @@ static class LineupNativeTests {
             Array m5 = Transform.Frame(new V3(0.02, 0.28, -0.05), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
             occE1.PutMatrix(ref m5, true);
 
+            // 嵌套子装配（带平移+90°旋转）供专项验证 SubOccurrence 投影与 HasAnyVisibleChild / 父子隐藏过滤
+            var occSubAsm = doc.Occurrences.AddByFilename(subAsmFile);
+            Array mSub = Transform.Frame(new V3(0.05, -0.35, 0.08), new V3(0, 1, 0), new V3(-1, 0, 0), new V3(0, 0, 1)).M;
+            occSubAsm.PutMatrix(ref mSub, true);
+
             doc.Save();
             try { ((dynamic)app.ActiveWindow).View.Fit(); ((dynamic)app.ActiveWindow).View.Update(); } catch { }
             app.DoIdle();
-            Check(doc.Occurrences.Count == 5, "live CAD assembly built with 5 spatially distinct 3D parts");
+            Check(doc.Occurrences.Count == 6 && occSubAsm.Subassembly && occSubAsm.SubOccurrences.Count == 2,
+                "live CAD assembly built with 5 top-level parts + 1 rotated nested subassembly (2 sub-parts)");
 
             // 2. 生成一份贴近真实的非标本地 Lineup Excel（封面在 Sheet0、改名 BOM 在 Sheet1、含重复 E01、含 / 占位符、含 -H 磁开、含 V3.0 占位表头 CAD 页）
             WriteRealisticLocalXlsx(localXlsx);
@@ -195,6 +215,26 @@ static class LineupNativeTests {
                 Application.DoEvents();
             };
             pickAndBind(rCyl1.Id, occCyl1);
+            // 复测：重复点选当前行已绑定的同一模型应无副作用不误跳转，再测试贴边模式冲突条（点选已被 C01 占用的模型绑给 C02）
+            form.ModelMarkView.SyncFromProject(rCyl1.Id);
+            doc.SelectSet.RemoveAll(); doc.SelectSet.Add(occCyl1);
+            form.ModelMarkView.PollCadSelectionForTest();
+            form.ModelMarkView.PollCadSelectionForTest();
+            Application.DoEvents();
+            Check(form.ModelMarkView.SelectedRecordId == rCyl1.Id, "Step 2 re-clicking same already-bound CAD part is a clean no-op");
+
+            form.ModelMarkView.SyncFromProject(rCyl2.Id);
+            doc.SelectSet.RemoveAll(); doc.SelectSet.Add(occCyl1);
+            form.ModelMarkView.PollCadSelectionForTest();
+            form.ModelMarkView.PollCadSelectionForTest();
+            Application.DoEvents();
+            Check(form.ModelMarkView.HasConflictBannerForTest, "Step 2 selecting already-bound part shows inline conflict bar in slim dock");
+            var confDismiss = (Button)typeof(LineupModelMarkPanel).GetField("btnConflictDismiss", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form.ModelMarkView);
+            Check(confDismiss != null && confDismiss.Parent != null && confDismiss.Right <= confDismiss.Parent.ClientSize.Width + 2,
+                "Step 2 slim dock conflict bar fits all 4 buttons without clipping (right=" + confDismiss.Right + ", avail=" + confDismiss.Parent.ClientSize.Width + ")");
+            SaveFormShot(form, Path.Combine(dir, "step2-mark-dock-conflict.png"));
+
+            // 改绑回独立零件 occCyl2
             pickAndBind(rCyl2.Id, occCyl2);
             pickAndBind(rV1.Id, occValve);
             Check(form.ModelMarkView.HasIslandBannerForTest, "Step 2 binding first valve ST110-Y1V01 pops inline valve-island batch-share bar");
@@ -205,6 +245,7 @@ static class LineupNativeTests {
 
             pickAndBind(rSe1.Id, occSe1);
             pickAndBind(rE1.Id, occE1);
+            Check(!form.ModelMarkView.AutoWatchEnabled, "Step 2 auto-pauses AutoWatch once all 7 primary items are bound to prevent accidental overwrite");
 
             // 全量高亮已标模型（实机 HighlightSet）
             form.ModelMarkView.ToggleHighlightAllForTest();
@@ -301,6 +342,74 @@ static class LineupNativeTests {
                 Project = projNow,
                 SkipExistingNumbersInTarget = true
             });
+
+            // 专项实机验证：嵌套子装配（Occurrence 整件 + SubOccurrence 内件）投影、子件全隐藏 HasAnyVisibleChild、父子装隐藏、镜头局部放大视口裁切
+            var subChild1 = occSubAsm.SubOccurrences.Item(1);
+            var subChild2 = occSubAsm.SubOccurrences.Item(2);
+            var subProj = new LineupProject { AssemblyFile = asmFile };
+            var recWholeSub = new LineupRecord { Category = "气缸", Number = "SUB-WHOLE", Description = "嵌套子装配整件" };
+            var recSubPart1 = new LineupRecord { Category = "气缸", Number = "SUB-P1", Description = "子装配内件1" };
+            var recSubPart2 = new LineupRecord { Category = "普通传感器", Number = "SUB-P2", Description = "子装配内件2" };
+            var recTopCyl = new LineupRecord { Category = "气缸", Number = "TOP-C1", Description = "顶层气缸" };
+            LineupCad.CaptureOccurrence(occSubAsm, recWholeSub);
+            LineupCad.CaptureOccurrence(subChild1, recSubPart1);
+            LineupCad.CaptureOccurrence(subChild2, recSubPart2);
+            LineupCad.CaptureOccurrence(occCyl1, recTopCyl);
+            subProj.Records.AddRange(new[] { recWholeSub, recSubPart1, recSubPart2, recTopCyl });
+            var subIds = new[] { recWholeSub.Id, recSubPart1.Id, recSubPart2.Id, recTopCyl.Id };
+
+            // A) 全可见：嵌套子装配整件与两个旋转后的 SubOccurrence 内件均应投影成功
+            ((dynamic)app.ActiveWindow).View.Fit();
+            ((dynamic)app.ActiveWindow).View.Update();
+            app.DoIdle();
+            var visAll = LineupLocation.FindVisibleBoundRecordIds(app, doc, subProj);
+            Check(visAll.Count == 4, "nested subassembly all-visible: FindVisibleBoundRecordIds returns all 4 records (got " + visAll.Count + ")");
+            var subCapAll = LineupLocation.CapturePage(app, doc, subProj, subIds, "子装配全可见", false, false, true, null);
+            Check(subCapAll.Points.All(p => p.State == "ok"), "nested subassembly all-visible: all 4 (incl. rotated SubOccurrence) project to State=ok");
+            Console.WriteLine("SUBASM ALL-VIS: " + string.Join("; ", subCapAll.Points.Select(p => p.Number + "=" + p.Method + "(" + p.X.ToString("0.00") + "," + p.Y.ToString("0.00") + ")")));
+
+            // B) 保持父子装配 Visible=true，把其内部全部子件隐藏：HasAnyVisibleChild 必须拦截掉 SUB-WHOLE 防止幽灵箭头！
+            subChild1.Visible = false;
+            subChild2.Visible = false;
+            ((dynamic)app.ActiveWindow).View.Update();
+            app.DoIdle();
+            var visAllChildrenHidden = LineupLocation.FindVisibleBoundRecordIds(app, doc, subProj);
+            Console.WriteLine("SUBASM CHILDREN-HIDDEN: occSubAsm.Visible=" + occSubAsm.Visible + " visCount=" + visAllChildrenHidden.Count);
+            Check(!visAllChildrenHidden.Contains(recWholeSub.Id) && !visAllChildrenHidden.Contains(recSubPart1.Id) && !visAllChildrenHidden.Contains(recSubPart2.Id) && visAllChildrenHidden.Contains(recTopCyl.Id),
+                "HasAnyVisibleChild excludes subassembly when all child SubOccurrences are hidden");
+
+            // C) 恢复子件 Visible=true，隐藏父子装配 occSubAsm.Visible=false：内部 SubOccurrence 必须全部判隐藏！
+            subChild1.Visible = true;
+            subChild2.Visible = true;
+            occSubAsm.Visible = false;
+            ((dynamic)app.ActiveWindow).View.Update();
+            app.DoIdle();
+            var visParentHidden = LineupLocation.FindVisibleBoundRecordIds(app, doc, subProj);
+            Check(!visParentHidden.Contains(recWholeSub.Id) && !visParentHidden.Contains(recSubPart1.Id) && !visParentHidden.Contains(recSubPart2.Id) && visParentHidden.Contains(recTopCyl.Id),
+                "hiding parent subassembly excludes its inner SubOccurrences from visible projection");
+
+            // D) 全部恢复可见并局部特写放大到 occCyl1，验证视野外的子装配被视口裁切排除而非贴边乱画箭头
+            occSubAsm.Visible = true;
+            subChild1.Visible = true;
+            subChild2.Visible = true;
+            double cx0, cy0, cz0, cx1, cy1, cz1;
+            occCyl1.Range(out cx0, out cy0, out cz0, out cx1, out cy1, out cz1);
+            ((dynamic)app.ActiveWindow).View.RangeZoomCamera(cx0 - 0.01, cy0 - 0.01, cz0 - 0.01, cx1 + 0.01, cy1 + 0.01, cz1 + 0.01);
+            ((dynamic)app.ActiveWindow).View.Update();
+            app.DoIdle();
+            var visZoomed = LineupLocation.FindVisibleBoundRecordIds(app, doc, subProj);
+            var subCapZoomed = LineupLocation.CapturePage(app, doc, subProj, subIds, "局部放大视野裁切", false, false, true, null);
+            Console.WriteLine("SUBASM ZOOMED VIS: " + string.Join(",", subProj.Records.Where(r => visZoomed.Contains(r.Id)).Select(r => r.Number)));
+            Console.WriteLine("SUBASM ZOOMED CAP: " + string.Join("; ", subCapZoomed.Points.Select(p => p.Number + "=" + p.State + "/" + p.Method + "(" + p.X.ToString("0.000") + "," + p.Y.ToString("0.000") + ")")));
+            File.Copy(LineupProject.ResolveCadImagePath(asmFile, subCapZoomed.ImageFile), Path.Combine(dir, "subasm-zoomed.png"), true);
+            Check(visZoomed.Contains(recTopCyl.Id) && !visZoomed.Contains(recWholeSub.Id),
+                "zoomed-in camera excludes off-screen subassembly from FindVisibleBoundRecordIds (count=" + visZoomed.Count + ")");
+            Check(subCapZoomed.Points.Single(p => p.Number == "TOP-C1").State == "ok"
+                && subCapZoomed.Points.Single(p => p.Number == "SUB-WHOLE").State == "unresolved",
+                "zoomed-in CapturePage marks off-screen part unresolved instead of clamping to edge");
+            ((dynamic)app.ActiveWindow).View.Fit();
+            ((dynamic)app.ActiveWindow).View.Update();
+            app.DoIdle();
 
             Console.WriteLine("WF4 LIVE OUTPUT " + dir);
         } finally {

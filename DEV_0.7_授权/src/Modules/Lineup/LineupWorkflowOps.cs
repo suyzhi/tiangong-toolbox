@@ -694,6 +694,14 @@ namespace TianGongCadSuite {
             return IsMarkableRecord(r, false);
         }
 
+        // 项目感知主器件判定：除标准主器件外，若某条气缸传感器在清单中找不到所属气缸（孤立磁开），
+        // 截图时无法从气缸自动继承坐标，故直接纳入主器件提醒用户标记，绝不静默漏标。
+        public static bool IsPrimaryMarkable(LineupProject p, LineupRecord r) {
+            if (!IsMarkableRecord(r, true)) return false;
+            if (LineupTableData.Category(r.Category) != "气缸传感器") return true;
+            return p != null && ResolveParentCylinder(p, r) == null;
+        }
+
         public static List<LineupMechanismStat> ListMechanisms(LineupProject p) {
             var order = new List<string>();
             var byName = new Dictionary<string, LineupMechanismStat>(StringComparer.OrdinalIgnoreCase);
@@ -712,7 +720,7 @@ namespace TianGongCadSuite {
                 bool bound = !string.IsNullOrEmpty(r.ReferenceKey);
                 st.TotalCount++;
                 if (bound) st.BoundCount++;
-                if (IsPrimaryMarkable(r)) {
+                if (IsPrimaryMarkable(p, r)) {
                     st.PrimaryTotalCount++;
                     if (bound) st.PrimaryBoundCount++;
                 }

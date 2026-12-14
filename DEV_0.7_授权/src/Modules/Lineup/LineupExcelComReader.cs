@@ -543,7 +543,7 @@ namespace TianGongCadSuite {
                 object rawVal = GetProp(readRange, "Value2");
                 FillGridFromRangeValue(rawVal, firstRow, firstCol, grid);
 
-                // 先在内存中定位表头行与动态列映射，供合并单元格和删除线探测精确过滤目标列（0 次 COM 调用）
+                // 先在内存中定位表头行与动态列映射，并校验至少存在 1 条有效 BOM 数据行（跳过空白模板表页签）
                 int headerRow = -1;
                 int[] colMapping = null;
                 foreach (var kv in grid) {
@@ -551,6 +551,7 @@ namespace TianGongCadSuite {
                     if (cand != null) { headerRow = kv.Key; colMapping = cand; break; }
                 }
                 if (colMapping == null) return false;
+                if (!LineupXlsxReader.HasCandidateBomDataRow(grid, headerRow, colMapping)) return false;
 
                 // 仅对可能存在纵向合并的列、且仅对“下一行该列为空”的候选格查询 MergeArea，避开全宽分区标题引发的数千次 COM 往返
                 ReadVerticalMerges(ws, firstRow, maxRow, firstCol, maxCol, headerRow, colMapping, grid, merges);

@@ -522,6 +522,17 @@ static class LineupPneumaticPureTests {
         Check(LineupLocation.SelectProjectedTriangleAnchor(weightedTris, out nx, out ny), "area-weighted anchor succeeds");
         Check(nx < 0.45, "area weighting prevents tiny dense triangles from pulling centroid off main body");
 
+        // Sutherland-Hodgman 跨画框大三角裁切：3 个顶点及未裁切质心 (1.5,0.33) 全在画外但整面盖住画框 → 裁切后落在画面中心 (0.5,0.5)；对角擦边未真入画 → 严格拒绝
+        var spanningTri = new List<PointF> { new PointF(-1.0f, -1.0f), new PointF(5.0f, -1.0f), new PointF(0.5f, 3.0f) };
+        Check(LineupLocation.SelectProjectedTriangleAnchor(spanningTri, out nx, out ny) && Math.Abs(nx - 0.5) < 0.05 && Math.Abs(ny - 0.5) < 0.05,
+            "giant spanning triangle with all vertices and unclipped centroid off-screen clips cleanly onto viewport center");
+        var nearMissTri = new List<PointF> { new PointF(0.8f, 1.3f), new PointF(1.3f, 0.8f), new PointF(1.4f, 1.4f) };
+        Check(!LineupLocation.SelectProjectedTriangleAnchor(nearMissTri, out nx, out ny),
+            "diagonal off-screen triangle whose 2D AABB overlaps unit square is cleanly rejected");
+        var farOffTri = new List<PointF> { new PointF(0.2f, 1.15f), new PointF(0.6f, 1.15f), new PointF(0.4f, 1.45f) };
+        Check(!LineupLocation.SelectProjectedTriangleAnchor(farOffTri, out nx, out ny),
+            "completely off-screen mesh triangles are cleanly rejected");
+
         // 画面外包围盒拒识，部分入画裁切保留
         Check(!LineupLocation.SelectProjectedBoxAnchor(new[] { new PointF(1.2f, 0.4f), new PointF(1.5f, 0.6f) }, out nx, out ny), "off-screen box rejected");
         Check(LineupLocation.SelectProjectedBoxAnchor(new[] { new PointF(-0.4f, 0.2f), new PointF(0.3f, 0.8f), new PointF(-0.05f, 0.5f) }, out nx, out ny)
@@ -980,6 +991,61 @@ static class LineupPneumaticPureTests {
             Application.DoEvents();
             var afterUndo = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
             Check(afterUndo.Records.Count(r => r.ReferenceKey == "K_ISLAND_Y2") == 1, "Undo in Step 2 cleanly reverts sibling valve batch bind");
+            Check(!form.ModelMarkView.HasIslandBannerForTest, "Undo in Step 2 leaves no stale island banner");
+
+            // 6. 验证步骤②/③/④快捷键隔离（绝不串写隐藏的步骤①表格）+ 步骤②任意焦点按 P 切换暂停 + 步骤③防抖窗口内撤销不反覆写
+            Check(form.ResolveLineupShortcutForTest(Keys.Control | Keys.V) == null, "Ctrl+V is blocked on Step 2 so hidden Step 1 grid is never mutated");
+            Check(form.ResolveLineupShortcutForTest(Keys.Control | Keys.D) == null, "Ctrl+D is blocked on Step 2");
+            Check(form.ResolveLineupShortcutForTest(Keys.Alt | Keys.Up) == null, "Alt+Up is blocked on Step 2");
+            Check(form.ResolveLineupShortcutForTest(Keys.Control | Keys.Z) != null, "Ctrl+Z remains active on Step 2");
+            bool beforeP = form.ModelMarkView.AutoWatchEnabled;
+            var actP = form.ResolveLineupShortcutForTest(Keys.P);
+            Check(actP != null, "P shortcut resolves on Step 2 regardless of button focus");
+            actP();
+            Check(form.ModelMarkView.AutoWatchEnabled == !beforeP, "P shortcut toggles Step 2 AutoWatchEnabled");
+            actP();
+
+            // 步骤③：在 450ms 防抖未落盘期间执行 Undo，应撤销刚发生的拖动而非被 SyncFromProject 反向覆盖
+            form.GoStep(2);
+            Application.DoEvents();
+            Check(form.ResolveLineupShortcutForTest(Keys.Control | Keys.V) == null, "Ctrl+V is blocked on Step 3");
+            var pStep3 = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
+            pStep3.CadPages.Add(new LineupCadPage {
+                Name = "防抖撤销页", Width = 800, Height = 500,
+                Points = new List<LineupLocationPoint> {
+                    new LineupLocationPoint { Id = v1.Id, Number = v1.Number, State = "ok", X = 0.25, Y = 0.30 }
+                }
+            });
+            pStep3.Save(Path.ChangeExtension(asmValve, ".lineup.xml"));
+            form.Close();
+        }
+
+        // 重开验证步骤③防抖窗口内 Undo 与悬浮截图条模式切换
+        using (var form = new LineupTableForm(asmValve, Path.Combine(tmpDir, "wf4-valve-models.xml"))) {
+            form.Show();
+            form.GoStep(2);
+            Application.DoEvents();
+            Check(form.CadStudioView.HasPages, "Step 3 reloads saved page for debounce undo test");
+            var fProj = typeof(LineupCadStudioPanel).GetField("project", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var mSched = typeof(LineupCadStudioPanel).GetMethod("SchedulePersist", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var studioProj = (LineupProject)fProj.GetValue(form.CadStudioView);
+            studioProj.CadPages[0].Points[0].X = 0.88;
+            mSched.Invoke(form.CadStudioView, new object[] { "模拟拖动未刷盘" });
+            // 立刻撤销（在 450ms 防抖定时器触发前！）
+            form.Undo();
+            Application.DoEvents();
+            var afterDebounceUndo = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
+            Check(Math.Abs(afterDebounceUndo.CadPages[0].Points[0].X - 0.25) < 1e-6,
+                "Undo during Step 3 450ms debounce reverts dragged X back to 0.25 instead of overwriting (got " + afterDebounceUndo.CadPages[0].Points[0].X + ")");
+
+            // 验证悬浮摆视角模式进入与退出恢复窗口尺寸
+            Size beforeFloat = form.Size;
+            form.SetFloatingCaptureMode(true);
+            Application.DoEvents();
+            Check(form.FloatingCaptureMode && form.Height <= Ui.S(180), "SetFloatingCaptureMode(true) shrinks to compact capture bar");
+            form.SetFloatingCaptureMode(false);
+            Application.DoEvents();
+            Check(!form.FloatingCaptureMode && Math.Abs(form.Width - beforeFloat.Width) <= 4, "SetFloatingCaptureMode(false) restores full canvas window");
             form.Close();
         }
     }

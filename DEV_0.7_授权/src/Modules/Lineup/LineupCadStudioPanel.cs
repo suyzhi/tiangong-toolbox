@@ -159,6 +159,12 @@ namespace TianGongCadSuite {
         }
 
         public bool HasPages { get { return project != null && project.CadPages != null && project.CadPages.Count > 0; } }
+        public void FocusSearchBox() {
+            if (pointSearchBox != null && pointSearchBox.Visible && pointSearchBox.CanFocus) {
+                pointSearchBox.Focus();
+                pointSearchBox.SelectAll();
+            }
+        }
         public void TriggerQuickCaptureCurrent() { Try(() => CreateNewPage(false)); }
         public bool TriggerQuickCaptureFromFloating() {
             try { return CreateNewPage(false); }
@@ -1582,9 +1588,9 @@ namespace TianGongCadSuite {
                     nextPts.Add(new LineupLocationPoint { Id = r.Id, Number = r.Number, Model = r.Model, Category = r.Category, Description = r.Description, State = "unresolved", Reason = "请在图上点选箭头落点" });
                 }
             }
-            // 对新勾选的气缸 H/W 磁开，若所属气缸已在本页定位，直接自动继承坐标并微错开，省去手工重标
+            // 对新勾选的气缸 H/W 磁开，若所属气缸已在本页定位，直接自动继承坐标并按端位分别微错开，省去手工重标
             var byIdMap = BuildRecordMapById();
-            var sensorSeq = new Dictionary<string, int>(StringComparer.Ordinal);
+            var sensorPosSeq = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (var pt in nextPts) {
                 if (pt.State == "ok") continue;
                 LineupRecord sr;
@@ -1592,17 +1598,18 @@ namespace TianGongCadSuite {
                 var parentCyl = LineupWorkflowOps.ResolveParentCylinder(project, sr);
                 LineupLocationPoint cylPt;
                 if (parentCyl == null || !cylPtById.TryGetValue(parentCyl.Id, out cylPt)) continue;
-                int seq;
-                sensorSeq.TryGetValue(parentCyl.Id, out seq);
-                sensorSeq[parentCyl.Id] = seq + 1;
-                string pos = sr.Position;
+                string pos = (sr.Position ?? "").Trim().TrimStart('-', '_');
                 if (string.IsNullOrEmpty(pos)) {
                     string sn = (sr.Number ?? "").Trim();
                     string cn = (parentCyl.Number ?? "").Trim();
                     if (cn.Length > 0 && sn.StartsWith(cn, StringComparison.OrdinalIgnoreCase)) pos = sn.Substring(cn.Length).TrimStart('-', '_');
                 }
+                string bucketKey = parentCyl.Id + "|" + (pos.Length > 0 ? pos.Substring(0, 1).ToUpperInvariant() : "O");
+                int seq;
+                sensorPosSeq.TryGetValue(bucketKey, out seq);
+                sensorPosSeq[bucketKey] = seq + 1;
                 double dx, dy;
-                LineupLocation.ComputeSensorInheritOffset(pos, seq / 2, out dx, out dy);
+                LineupLocation.ComputeSensorInheritOffset(pos, seq, out dx, out dy);
                 pt.X = Math.Max(0.006, Math.Min(0.994, cylPt.X + dx));
                 pt.Y = Math.Max(0.006, Math.Min(0.994, cylPt.Y + dy));
                 pt.Side = cylPt.Side;
@@ -1655,16 +1662,19 @@ namespace TianGongCadSuite {
                     if (parent != null && (!string.IsNullOrEmpty(pt.Id) && parent.Id == pt.Id)) return true;
                     return cylNum.Length > 0 && System.Text.RegularExpressions.Regex.IsMatch((s.Number ?? "").Trim(), "^" + System.Text.RegularExpressions.Regex.Escape(cylNum) + "[-_]?[HWM][0-9]*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
                 }).OrderBy(s => s.Number, StringComparer.OrdinalIgnoreCase).ToList();
-                int k = 0;
+                var posSeqMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 foreach (var s in matched) {
                     if (existingIds.Contains(s.Id) || (!string.IsNullOrWhiteSpace(s.Number) && existingNums.Contains(s.Number.Trim()))) continue;
-                    string pos = s.Position;
+                    string pos = (s.Position ?? "").Trim().TrimStart('-', '_');
                     if (string.IsNullOrEmpty(pos) && cylNum.Length > 0 && (s.Number ?? "").Trim().StartsWith(cylNum, StringComparison.OrdinalIgnoreCase)) {
                         pos = (s.Number ?? "").Trim().Substring(cylNum.Length).TrimStart('-', '_');
                     }
+                    string bucket = pos.Length > 0 ? pos.Substring(0, 1).ToUpperInvariant() : "O";
+                    int bSeq = 0;
+                    posSeqMap.TryGetValue(bucket, out bSeq);
+                    posSeqMap[bucket] = bSeq + 1;
                     double dx = 0, dy = 0;
-                    if (pt.State == "ok") LineupLocation.ComputeSensorInheritOffset(pos, k / 2, out dx, out dy);
-                    k++;
+                    if (pt.State == "ok") LineupLocation.ComputeSensorInheritOffset(pos, bSeq, out dx, out dy);
                     nextPts.Add(new LineupLocationPoint {
                         Id = s.Id, Number = s.Number, Model = s.Model, Category = s.Category, Description = s.Description,
                         Side = pt.Side,
@@ -1785,7 +1795,7 @@ namespace TianGongCadSuite {
                     smartHint = "已默认勾选未上图的已标 3D 器件（共 " + checkedIds.Count + " 项）";
                 } else {
                     foreach (var r in items) {
-                        bool primary = LineupWorkflowOps.IsPrimaryMarkable(r);
+                        bool primary = LineupWorkflowOps.IsPrimaryMarkable(project, r);
                         if (project.CadPages.Count == 0 && primary && items.Count <= 50) checkedIds.Add(r.Id);
                         else if (covered.Count > 0 && !covered.Contains(r.Id) && primary && items.Count <= 50) checkedIds.Add(r.Id);
                     }
@@ -1966,7 +1976,7 @@ namespace TianGongCadSuite {
                     string cat = LineupTableData.Category(r.Category);
                     if (mode == 0 && string.IsNullOrEmpty(r.ReferenceKey)) continue;
                     if (mode == 1 && coveredOther.Contains(r.Id)) continue;
-                    if (mode == 2 && !LineupWorkflowOps.IsPrimaryMarkable(r)) continue;
+                    if (mode == 2 && !LineupWorkflowOps.IsPrimaryMarkable(project, r)) continue;
 
                     string rMech = LineupWorkflowOps.RecordMechanism(r);
                     if (rMech.Length == 0) rMech = "未分机构";
@@ -2006,7 +2016,7 @@ namespace TianGongCadSuite {
                 foreach (var r in items) {
                     string rm = LineupWorkflowOps.RecordMechanism(r);
                     if (rm.Length == 0) rm = "未分机构";
-                    if (string.Equals(rm, mf, StringComparison.OrdinalIgnoreCase) && LineupWorkflowOps.IsPrimaryMarkable(r))
+                    if (string.Equals(rm, mf, StringComparison.OrdinalIgnoreCase) && LineupWorkflowOps.IsPrimaryMarkable(project, r))
                         checkedIds.Add(r.Id);
                 }
                 if (seg.SelectedIndex == 0) seg.SelectedIndex = 2;
