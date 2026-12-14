@@ -48,6 +48,8 @@ static class LineupPneumaticPureTests {
         int x = rc.Left + Math.Min(10, Math.Max(2, rc.Width / 2));
         int y = rc.Top + Math.Min(10, Math.Max(2, rc.Height / 2));
         IntPtr lp = new IntPtr(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+        SendMessage(g.Handle, WM_LBUTTONDOWN, (IntPtr)1, lp);
+        SendMessage(g.Handle, WM_LBUTTONUP, IntPtr.Zero, lp);
         SendMessage(g.Handle, WM_LBUTTONDBLCLK, (IntPtr)1, lp);
         SendMessage(g.Handle, WM_LBUTTONUP, IntPtr.Zero, lp);
         Application.DoEvents();
@@ -325,6 +327,9 @@ static class LineupPneumaticPureTests {
 
             // 21. UI/UX 回归测试：PasteCells 跨只读上级列、CurrentId 空行清空、行内改号防重、型号库提示保留与窄屏防重叠
             TestLineupUxAndRegressionFixes(tmpDir);
+
+            // 22. 新版四步工作流（导入→标记模型→截图标箭头→导出）、贴边点选、悬浮截图条、H/W继承与高清 PNG 渲染
+            TestNewFourStepWorkflowAndRenderer(tmpDir);
         } finally {
             try { Directory.Delete(tmpDir, true); } catch { }
         }
@@ -517,10 +522,94 @@ static class LineupPneumaticPureTests {
         Check(LineupLocation.SelectProjectedTriangleAnchor(weightedTris, out nx, out ny), "area-weighted anchor succeeds");
         Check(nx < 0.45, "area weighting prevents tiny dense triangles from pulling centroid off main body");
 
+        // Sutherland-Hodgman 跨画框大三角裁切：3 个顶点及未裁切质心 (1.5,0.33) 全在画外但整面盖住画框 → 裁切后落在画面中心 (0.5,0.5)；对角擦边未真入画 → 严格拒绝
+        var spanningTri = new List<PointF> { new PointF(-1.0f, -1.0f), new PointF(5.0f, -1.0f), new PointF(0.5f, 3.0f) };
+        Check(LineupLocation.SelectProjectedTriangleAnchor(spanningTri, out nx, out ny) && Math.Abs(nx - 0.5) < 0.05 && Math.Abs(ny - 0.5) < 0.05,
+            "giant spanning triangle with all vertices and unclipped centroid off-screen clips cleanly onto viewport center");
+        var nearMissTri = new List<PointF> { new PointF(0.8f, 1.3f), new PointF(1.3f, 0.8f), new PointF(1.4f, 1.4f) };
+        Check(!LineupLocation.SelectProjectedTriangleAnchor(nearMissTri, out nx, out ny),
+            "diagonal off-screen triangle whose 2D AABB overlaps unit square is cleanly rejected");
+        var farOffTri = new List<PointF> { new PointF(0.2f, 1.15f), new PointF(0.6f, 1.15f), new PointF(0.4f, 1.45f) };
+        Check(!LineupLocation.SelectProjectedTriangleAnchor(farOffTri, out nx, out ny),
+            "completely off-screen mesh triangles are cleanly rejected");
+
         // 画面外包围盒拒识，部分入画裁切保留
         Check(!LineupLocation.SelectProjectedBoxAnchor(new[] { new PointF(1.2f, 0.4f), new PointF(1.5f, 0.6f) }, out nx, out ny), "off-screen box rejected");
         Check(LineupLocation.SelectProjectedBoxAnchor(new[] { new PointF(-0.4f, 0.2f), new PointF(0.3f, 0.8f), new PointF(-0.05f, 0.5f) }, out nx, out ny)
             && nx > 0.05 && nx < 0.25 && Math.Abs(ny - 0.5) < 0.05, "partially clipped box anchors inside visible portion");
+
+        // 3D 包围盒 6 面 12 三角精确视口裁切（SelectProjectedBox3DAnchor）：
+        // 1) 斜向擦过视口右下角的 3D 盒（所有角点满足 x+y >= 2.15 严格在画外，但 2D 角点 AABB [0.85..1.45]×[0.85..1.45] 撞进视口）：
+        //    旧 SelectProjectedBoxAnchor 会误判入画，新 SelectProjectedBox3DAnchor 必须严格拒绝！
+        double boxArea;
+        var diagMissCorners = new[] {
+            new PointF(0.85f, 1.30f), new PointF(1.30f, 0.85f), new PointF(0.95f, 1.40f), new PointF(1.40f, 0.95f),
+            new PointF(0.90f, 1.35f), new PointF(1.35f, 0.90f), new PointF(1.00f, 1.45f), new PointF(1.45f, 1.00f)
+        };
+        Check(LineupLocation.SelectProjectedBoxAnchor(diagMissCorners, new PointF(1.15f, 1.15f), out nx, out ny),
+            "legacy 2D corner AABB demonstrates false positive on diagonal near-miss box");
+        Check(!LineupLocation.SelectProjectedBox3DAnchor(diagMissCorners, new PointF(1.15f, 1.15f), out nx, out ny, out boxArea),
+            "3D 6-face Sutherland-Hodgman box anchor strictly rejects diagonal near-miss box");
+
+        // 2) 全部 8 角点都在画外但完全覆盖视口的特写 3D 盒（center=null）：仍应精确裁切落到画面中央
+        var spanBox = new[] {
+            new PointF(-0.4f, -0.4f), new PointF(1.4f, -0.4f), new PointF(-0.4f, 1.4f), new PointF(1.4f, 1.4f),
+            new PointF(-0.3f, -0.3f), new PointF(1.5f, -0.3f), new PointF(-0.3f, 1.5f), new PointF(1.5f, 1.5f)
+        };
+        Check(LineupLocation.SelectProjectedBox3DAnchor(spanBox, null, out nx, out ny, out boxArea)
+            && Math.Abs(nx - 0.5) < 0.08 && Math.Abs(ny - 0.5) < 0.08 && boxArea > 0.5,
+            "3D 6-face box anchor clips giant spanning box cleanly onto viewport center");
+
+        // 2b) 亚像素擦边松散盒（中心在画外且裁切面积 < 1e-5）：必须拒识防幽灵贴边箭头
+        var sliverBox = new[] {
+            new PointF(0.9995f, 0.9995f), new PointF(1.40f, 0.9995f), new PointF(0.9995f, 1.40f), new PointF(1.40f, 1.40f),
+            new PointF(0.9998f, 0.9998f), new PointF(1.42f, 0.9998f), new PointF(0.9998f, 1.42f), new PointF(1.42f, 1.42f)
+        };
+        Check(!LineupLocation.SelectProjectedBox3DAnchor(sliverBox, new PointF(1.20f, 1.20f), out nx, out ny, out boxArea),
+            "3D 6-face box anchor rejects sub-pixel corner-graze sliver (<1e-5) to prevent phantom edge arrows");
+
+        // 2c) 异构面数大型子装配自适应叶件步长：高面数曲面件（2000面×50件）不得拉高全局步长饿死同子装内低面数可见盒件（12面）
+        Check(LineupLocation.ComputeLeafTriangleStride(12, 51, 2400) == 1,
+            "low-poly 12-triangle visible leaf always keeps stride=1 even inside 51-leaf heterogeneous subassembly");
+        Check(LineupLocation.ComputeLeafTriangleStride(24, 192, 2400) == 1,
+            "24-triangle leaf keeps full coverage (stride=1) regardless of sibling polycount");
+        int hiStride = LineupLocation.ComputeLeafTriangleStride(2400, 50, 2400);
+        Check(hiStride >= 20 && hiStride <= 60,
+            "high-poly 2400-triangle leaf in 50-leaf subassembly downsamples smoothly to per-leaf budget (stride=" + hiStride + ")");
+
+        // 3) 大型子装配（>= 64 可见叶件，如 120 件阀岛与 240 件超大型总成）的缓存复用与主壳体优先预算切分
+        var island120 = new List<LineupLocation.ProjectedLeafCandidate>(120);
+        for (int i = 0; i < 120; i++) {
+            island120.Add(new LineupLocation.ProjectedLeafCandidate {
+                Index = i, HasRange = true, CenterInFrame = true,
+                ClippedArea = (i < 12) ? 0.04 : 0.001, BoxVolume = (i < 12) ? 0.002 : 0.00001,
+                FileKey = (i < 12) ? ("ValveSlice_" + (i % 4) + ".par") : ("FittingOrBolt_" + (i % 8) + ".par")
+            });
+        }
+        List<int> meshIdx120, ovfIdx120;
+        LineupLocation.PartitionLeafMeshBudget(island120, null, 192, 48, out meshIdx120, out ovfIdx120);
+        Check(meshIdx120.Count == 120 && ovfIdx120.Count == 0,
+            "120-leaf valve island with 12 repeated unique parts fits completely inside mesh budget without loose-AABB fallback");
+
+        var giant240 = new List<LineupLocation.ProjectedLeafCandidate>(240);
+        for (int i = 0; i < 240; i++) {
+            bool isMainBody = (i >= 200 && i < 220); // 故意把 20 个主阀体放在列表尾部验证排序优先
+            giant240.Add(new LineupLocation.ProjectedLeafCandidate {
+                Index = i, HasRange = true, CenterInFrame = isMainBody,
+                ClippedArea = isMainBody ? 0.05 : 0.0005, BoxVolume = isMainBody ? 0.003 : 0.000005,
+                FileKey = "UniquePart_" + (i % 80) + ".par"
+            });
+        }
+        var preCached = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "UniquePart_0.par", "UniquePart_1.par" };
+        List<int> meshIdx240, ovfIdx240;
+        LineupLocation.PartitionLeafMeshBudget(giant240, preCached, 192, 48, out meshIdx240, out ovfIdx240);
+        Check(meshIdx240.Count >= 20 && ovfIdx240.Count > 0, "giant 240-leaf 80-unique-file subassembly splits cleanly at unique-file budget");
+        for (int k = 0; k < 20; k++) {
+            Check(giant240[meshIdx240[k]].CenterInFrame && giant240[meshIdx240[k]].ClippedArea >= 0.04,
+                "giant subassembly prioritizes centered main bodies before tiny edge fasteners (slot " + k + ")");
+        }
+        Check(meshIdx240.Any(idx => giant240[idx].FileKey == "UniquePart_0.par"),
+            "already-cached leaf files reuse facetCache without burning unique-file budget");
 
         // ROI 差分免疫鼠标悬停预高亮（背景外有一大片假悬停像素，ROI 内只有目标气缸像素）
         using (var bg = new Bitmap(200, 120))
@@ -804,6 +893,233 @@ static class LineupPneumaticPureTests {
             var footerStatus = (Label)typeof(LineupModelLibraryForm).GetField("footerStatus", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(libPick);
             Check(footerStatus.Text.Contains("TEST-X1"), "PersistDraft preserves status message in pick mode");
             libPick.Close();
+        }
+    }
+
+    static void TestNewFourStepWorkflowAndRenderer(string tmpDir) {
+        // 1. 气缸 H/W/M 传感器继承父气缸坐标的防重叠偏移算法
+        double dxH, dyH, dxW, dyW, dxM, dyM, dxH2, dyH2;
+        LineupLocation.ComputeSensorInheritOffset("H", 0, out dxH, out dyH);
+        LineupLocation.ComputeSensorInheritOffset("W", 0, out dxW, out dyW);
+        LineupLocation.ComputeSensorInheritOffset("M", 0, out dxM, out dyM);
+        LineupLocation.ComputeSensorInheritOffset("H2", 1, out dxH2, out dyH2);
+        Check(dyH < 0 && dyW > 0 && Math.Abs(dyH - dyW) >= 0.02, "H and W sensor inherit offsets separate cleanly above and below parent cylinder");
+        Check(dyH2 < dyH && Math.Abs(dyM) < Math.Abs(dyW), "H2 fans further than H1 and M sits near center");
+
+        // 2. 构建多机构 + 占位行 + 已标/未标 + 位置图页的离线测试工程
+        string asm = Path.Combine(tmpDir, "SK26.01-ST110-Workflow4.asm");
+        File.WriteAllText(asm, "fixture");
+        string assetsDir = LineupProject.CadAssetsDir(asm);
+        Directory.CreateDirectory(assetsDir);
+        string bgImg = Path.Combine(assetsDir, "page-test.png");
+        using (var srcBmp = new Bitmap(800, 500)) {
+            using (var g = Graphics.FromImage(srcBmp)) {
+                g.Clear(Color.FromArgb(245, 247, 250));
+                g.FillRectangle(Brushes.SteelBlue, 180, 120, 140, 90);
+                g.FillRectangle(Brushes.DarkSlateGray, 480, 220, 150, 100);
+            }
+            srcBmp.Save(bgImg, System.Drawing.Imaging.ImageFormat.Png);
+        }
+
+        var proj = new LineupProject { AssemblyFile = asm, ProjectCode = "SK26.01", StationCode = "ST110", LineCode = "L1" };
+        var c1 = new LineupRecord { Category = "气缸", Number = "ST110-Y1C01", Description = "夹紧气缸", Model = "CDQ2B32-20Z", Brand = "SMC", Mechanism = "夹爪机构", ReferenceKey = "KEY_C1", InstancePath = new[] { "夹爪", "CDQ2B32:1" } };
+        var c1h = new LineupRecord { Category = "气缸传感器", Number = "ST110-Y1C01H", Description = "原位", Model = "D-M9B", Brand = "SMC", Mechanism = "夹爪机构", CylinderId = c1.Id };
+        var c1w = new LineupRecord { Category = "气缸传感器", Number = "ST110-Y1C01W", Description = "工作位", Model = "D-M9B", Brand = "SMC", Mechanism = "夹爪机构", CylinderId = c1.Id };
+        var c2 = new LineupRecord { Category = "气缸", Number = "ST110-Y1C02", Description = "压装气缸", Model = "MGPM40-50Z", Brand = "SMC", Mechanism = "压装机构" };
+        var se1 = new LineupRecord { Category = "普通传感器", Number = "SE01", Description = "产品到位", Model = "E3Z-T61", Brand = "OMRON", Mechanism = "压装机构", ReferenceKey = "KEY_SE1", InstancePath = new[] { "压装", "E3Z:1" } };
+        var placeholder = new LineupRecord { Category = "阀片", Number = "", Description = "先导阀，默认配置", Mechanism = "夹爪机构" };
+        proj.Records.AddRange(new[] { c1, c1h, c1w, c2, se1, placeholder });
+        proj.CadPages.Add(new LineupCadPage {
+            Name = "夹爪与压装总图", LineCode = "L1", ImageFile = "page-test.png", Width = 800, Height = 500,
+            Points = new List<LineupLocationPoint> {
+                new LineupLocationPoint { Id = c1.Id, Number = c1.Number, Description = c1.Description, State = "ok", X = 0.30, Y = 0.33 },
+                new LineupLocationPoint { Id = c1h.Id, Number = c1h.Number, Description = c1h.Description, State = "ok", X = 0.30, Y = 0.315, Method = "3d-parent-cylinder" },
+                new LineupLocationPoint { Id = se1.Id, Number = se1.Number, Description = se1.Description, State = "ok", X = 0.70, Y = 0.54 }
+            }
+        });
+        proj.Save(Path.ChangeExtension(asm, ".lineup.xml"));
+
+        // 3. 高清位置图 PNG 渲染器验证（有效 PNG 头 + 尺寸 + 实际绘出红色箭头像素）
+        string pngOutDir = Path.Combine(tmpDir, "png-export");
+        var pngFiles = LineupCadRenderer.ExportAllPagesPng(proj, pngOutDir, 1600);
+        Check(pngFiles.Count == 1 && File.Exists(pngFiles[0]), "LineupCadRenderer exports page PNG file");
+        byte[] hdr = new byte[4];
+        using (var fs = File.OpenRead(pngFiles[0])) fs.Read(hdr, 0, 4);
+        Check(hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47, "rendered PNG starts with valid PNG magic header");
+        using (var rendered = new Bitmap(pngFiles[0])) {
+            Check(rendered.Width == 1600 && rendered.Height >= 600, "rendered PNG matches target width and reasonable aspect height");
+            int redPx = 0;
+            for (int y = 0; y < rendered.Height; y += 2) {
+                for (int x = 0; x < rendered.Width; x += 2) {
+                    var px = rendered.GetPixel(x, y);
+                    if (px.R > 190 && px.G < 45 && px.B < 45) redPx++;
+                }
+            }
+            Check(redPx > 40, "rendered PNG contains visible red callout arrows (" + redPx + " sampled red px)");
+        }
+
+        // 4. 真实窗体验证四步导航、步骤②机构/状态/搜索筛选、贴边模式、悬浮截图条、步骤④导出置顶
+        using (var form = new LineupTableForm(asm, Path.Combine(tmpDir, "wf4-models.xml"))) {
+            form.Show();
+            Application.DoEvents();
+            Check(form.CurrentStepIndex == 0, "form opens on Step 0 (导入清单)");
+
+            // 切换到步骤 ②：标记 CAD 模型
+            form.GoStep(1);
+            Application.DoEvents();
+            Check(form.CurrentStepIndex == 1 && form.ModelMarkView != null && form.ModelMarkView.Visible, "GoStep(1) activates dedicated LineupModelMarkPanel");
+            // 默认「主器件」应仅包含 c1, c2, se1（排除 2 条 H/W 和 1 条无编号占位行）
+            Check(form.ModelMarkView.VisibleItemCount == 3, "ModelMarkPanel default Primary filter excludes H/W sensors and unnumbered placeholders");
+            // 状态筛选：未标记 (index 1) 只有 c2；已标记 (index 2) 有 c1, se1；含H/W (index 3) 有 5 条
+            form.ModelMarkView.SelectStatusForTest(1);
+            Check(form.ModelMarkView.VisibleItemCount == 1 && form.ModelMarkView.SelectedRecordId == c2.Id, "ModelMarkPanel Unbound filter isolates unmarked primary item c2");
+            form.ModelMarkView.SelectStatusForTest(2);
+            Check(form.ModelMarkView.VisibleItemCount == 2, "ModelMarkPanel Bound filter shows 2 bound primary items");
+            form.ModelMarkView.SelectStatusForTest(3);
+            Check(form.ModelMarkView.VisibleItemCount == 5, "ModelMarkPanel All+H/W filter shows 5 numbered records (still excludes placeholder)");
+            // 机构筛选：压装机构 -> c2 + se1 (在主器件模式)
+            form.ModelMarkView.SelectStatusForTest(0);
+            form.ModelMarkView.SelectMechanismForTest("压装机构");
+            Check(form.ModelMarkView.VisibleItemCount == 2, "ModelMarkPanel mechanism filter narrows to 压装机构 (2 items)");
+            form.ModelMarkView.SetSearchForTest("MGPM40");
+            Check(form.ModelMarkView.VisibleItemCount == 1 && form.ModelMarkView.SelectedRecordId == c2.Id, "ModelMarkPanel search filter matches model MGPM40");
+            form.ModelMarkView.SetSearchForTest("");
+            form.ModelMarkView.SelectMechanismForTest("");
+
+            // 贴边点选模式：缩小到右侧细长停靠窗并恢复原尺寸；离线无 CAD 时隐藏点选监听开关，且 AutoWatchEnabled 状态可安全暂停/恢复
+            Check(!form.ModelMarkView.WatchToggleVisibleForTest, "CAD watch toggle stays hidden when offline without CAD host");
+            Size fullSize = form.Size;
+            form.SetMarkDockMode(true);
+            Application.DoEvents();
+            Check(form.MarkDockMode && form.ModelMarkView.IsCompactDock && form.Width <= Ui.S(410) && form.Height >= Ui.S(480),
+                "SetMarkDockMode(true) docks slim vertical marking panel on screen edge");
+            form.ModelMarkView.AutoWatchEnabled = false;
+            Check(!form.ModelMarkView.AutoWatchEnabled, "AutoWatchEnabled can be paused to hide covers in CAD");
+            form.ModelMarkView.AutoWatchEnabled = true;
+            Check(form.ModelMarkView.AutoWatchEnabled, "AutoWatchEnabled resumes cleanly");
+            form.SetMarkDockMode(false);
+            Application.DoEvents();
+            Check(!form.MarkDockMode && !form.ModelMarkView.IsCompactDock && Math.Abs(form.Width - fullSize.Width) <= 4,
+                "SetMarkDockMode(false) restores normal full-width window");
+
+            // 切换到步骤 ③：截图标箭头 + 悬浮摆视角截图条
+            form.GoStep(2);
+            Application.DoEvents();
+            Check(form.CurrentStepIndex == 2 && form.CadStudioView != null && form.CadStudioView.Visible && form.CadStudioView.HasPages,
+                "GoStep(2) activates LineupCadStudioPanel with loaded CAD page");
+            form.SetFloatingCaptureMode(true);
+            Application.DoEvents();
+            Check(form.FloatingCaptureMode && form.Height <= Ui.S(160), "SetFloatingCaptureMode(true) collapses to compact CAD capture bar");
+            form.SetFloatingCaptureMode(false);
+            Application.DoEvents();
+            Check(!form.FloatingCaptureMode && Math.Abs(form.Width - fullSize.Width) <= 4, "SetFloatingCaptureMode(false) restores full CAD studio");
+
+            // 切换到步骤 ④：导出面板（验证导出卡片置顶 + SkipExistingInSource 默认勾选）
+            form.GoStep(3);
+            Application.DoEvents();
+            Check(form.CurrentStepIndex == 3 && form.ExportView != null && form.ExportView.Visible, "GoStep(3) activates LineupExportPanel");
+            Check(form.ExportView.SkipExistingInSource, "ExportPanel defaults SkipExistingInSource to true");
+            var exportCardField = typeof(LineupExportPanel).GetField("exportCard", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var auditCardField = typeof(LineupExportPanel).GetField("auditCard", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var expCard = exportCardField.GetValue(form.ExportView) as Control;
+            var audCard = auditCardField.GetValue(form.ExportView) as Control;
+            Check(expCard != null && audCard != null && expCard.Top < audCard.Top, "ExportPanel places exportCard at the top above auditCard");
+
+            // MinimumSize 860px 下验证 4 个步骤胶囊全部完整可见且不与右侧栏重叠
+            form.Size = form.MinimumSize;
+            Application.DoEvents();
+            var topStepBar = (Control)typeof(LineupTableForm).GetField("topStepBar", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            var stepFlow = (Control)typeof(LineupTableForm).GetField("stepFlow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            var topRightFlow = (Control)typeof(LineupTableForm).GetField("topRightFlow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            var pills = (Control[])typeof(LineupTableForm).GetField("stepPills", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            Check(stepFlow.Right <= topRightFlow.Left && topRightFlow.Right <= topStepBar.ClientSize.Width + 1,
+                "4-step topStepBar never overlaps topRightFlow at MinimumSize");
+            Check(pills.Length == 4 && pills[3].Right <= stepFlow.ClientSize.Width + 2,
+                "4th step pill (导出) remains unclipped inside stepFlow at MinimumSize");
+
+            form.Close();
+        }
+
+        // 5. 验证步骤②阀岛共用绑定 + 冲突共用模型 + 撤销联动（纯离线窗体）
+        string asmValve = Path.Combine(tmpDir, "SK26.01-ST110-ValveShare.asm");
+        File.WriteAllText(asmValve, "fixture");
+        var vProj = new LineupProject { AssemblyFile = asmValve, ProjectCode = "SK26.01", StationCode = "ST110", LineCode = "L1" };
+        var v1 = new LineupRecord { Category = "阀片", Number = "ST110-Y2V01", Description = "夹爪阀", Model = "SY5120", Mechanism = "夹爪机构", ReferenceKey = "K_ISLAND_Y2", InstancePath = new[] { "阀岛Y2", "FESTO_VUVG:1" } };
+        var v2 = new LineupRecord { Category = "阀片", Number = "ST110-Y2V02", Description = "压装阀", Model = "SY5120", Mechanism = "压装机构" };
+        var v3 = new LineupRecord { Category = "阀片", Number = "ST110-Y2V03", Description = "定位阀", Model = "SY5120", Mechanism = "定位机构" };
+        vProj.Records.AddRange(new[] { v1, v2, v3 });
+        vProj.Save(Path.ChangeExtension(asmValve, ".lineup.xml"));
+        using (var form = new LineupTableForm(asmValve, Path.Combine(tmpDir, "wf4-valve-models.xml"))) {
+            form.Show();
+            form.GoStep(1);
+            Application.DoEvents();
+            Check(form.ModelMarkView.VisibleItemCount == 3, "ModelMarkPanel Primary view includes all 3 valves on Y2");
+            Check(form.ModelMarkView.SelectedRecordId == v2.Id, "ModelMarkPanel auto-focuses first unbound valve v2");
+            form.ModelMarkView.SyncFromProject(v1.Id);
+            int applied = form.ModelMarkView.ApplyBoundValveToIslandSiblingsForTest();
+            Check(applied == 2, "ApplyBoundValveToIslandSiblings binds remaining 2 unbound sibling valves on Y2");
+            var reloaded = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
+            Check(reloaded.Records.All(r => r.ReferenceKey == "K_ISLAND_Y2"), "all 3 Y2 valves persisted with shared 3D ReferenceKey");
+            form.Undo();
+            Application.DoEvents();
+            var afterUndo = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
+            Check(afterUndo.Records.Count(r => r.ReferenceKey == "K_ISLAND_Y2") == 1, "Undo in Step 2 cleanly reverts sibling valve batch bind");
+            Check(!form.ModelMarkView.HasIslandBannerForTest, "Undo in Step 2 leaves no stale island banner");
+
+            // 6. 验证步骤②/③/④快捷键隔离（绝不串写隐藏的步骤①表格）+ 步骤②任意焦点按 P 切换暂停 + 步骤③防抖窗口内撤销不反覆写
+            Check(form.ResolveLineupShortcutForTest(Keys.Control | Keys.V) == null, "Ctrl+V is blocked on Step 2 so hidden Step 1 grid is never mutated");
+            Check(form.ResolveLineupShortcutForTest(Keys.Control | Keys.D) == null, "Ctrl+D is blocked on Step 2");
+            Check(form.ResolveLineupShortcutForTest(Keys.Alt | Keys.Up) == null, "Alt+Up is blocked on Step 2");
+            Check(form.ResolveLineupShortcutForTest(Keys.Control | Keys.Z) != null, "Ctrl+Z remains active on Step 2");
+            bool beforeP = form.ModelMarkView.AutoWatchEnabled;
+            var actP = form.ResolveLineupShortcutForTest(Keys.P);
+            Check(actP != null, "P shortcut resolves on Step 2 regardless of button focus");
+            actP();
+            Check(form.ModelMarkView.AutoWatchEnabled == !beforeP, "P shortcut toggles Step 2 AutoWatchEnabled");
+            actP();
+
+            // 步骤③：在 450ms 防抖未落盘期间执行 Undo，应撤销刚发生的拖动而非被 SyncFromProject 反向覆盖
+            form.GoStep(2);
+            Application.DoEvents();
+            Check(form.ResolveLineupShortcutForTest(Keys.Control | Keys.V) == null, "Ctrl+V is blocked on Step 3");
+            var pStep3 = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
+            pStep3.CadPages.Add(new LineupCadPage {
+                Name = "防抖撤销页", Width = 800, Height = 500,
+                Points = new List<LineupLocationPoint> {
+                    new LineupLocationPoint { Id = v1.Id, Number = v1.Number, State = "ok", X = 0.25, Y = 0.30 }
+                }
+            });
+            pStep3.Save(Path.ChangeExtension(asmValve, ".lineup.xml"));
+            form.Close();
+        }
+
+        // 重开验证步骤③防抖窗口内 Undo 与悬浮截图条模式切换
+        using (var form = new LineupTableForm(asmValve, Path.Combine(tmpDir, "wf4-valve-models.xml"))) {
+            form.Show();
+            form.GoStep(2);
+            Application.DoEvents();
+            Check(form.CadStudioView.HasPages, "Step 3 reloads saved page for debounce undo test");
+            var fProj = typeof(LineupCadStudioPanel).GetField("project", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var mSched = typeof(LineupCadStudioPanel).GetMethod("SchedulePersist", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var studioProj = (LineupProject)fProj.GetValue(form.CadStudioView);
+            studioProj.CadPages[0].Points[0].X = 0.88;
+            mSched.Invoke(form.CadStudioView, new object[] { "模拟拖动未刷盘" });
+            // 立刻撤销（在 450ms 防抖定时器触发前！）
+            form.Undo();
+            Application.DoEvents();
+            var afterDebounceUndo = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
+            Check(Math.Abs(afterDebounceUndo.CadPages[0].Points[0].X - 0.25) < 1e-6,
+                "Undo during Step 3 450ms debounce reverts dragged X back to 0.25 instead of overwriting (got " + afterDebounceUndo.CadPages[0].Points[0].X + ")");
+
+            // 验证悬浮摆视角模式进入与退出恢复窗口尺寸
+            Size beforeFloat = form.Size;
+            form.SetFloatingCaptureMode(true);
+            Application.DoEvents();
+            Check(form.FloatingCaptureMode && form.Height <= Ui.S(180), "SetFloatingCaptureMode(true) shrinks to compact capture bar");
+            form.SetFloatingCaptureMode(false);
+            Application.DoEvents();
+            Check(!form.FloatingCaptureMode && Math.Abs(form.Width - beforeFloat.Width) <= 4, "SetFloatingCaptureMode(false) restores full canvas window");
+            form.Close();
         }
     }
 }

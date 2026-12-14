@@ -1082,28 +1082,36 @@ namespace TianGongCadSuite {
         static void WriteLeftCalloutCells(StringBuilder sb, int r, LineupCadCallout co, SstBuilder sst) {
             int numStyle = co.HasArrow ? S_CadLeftNum : S_CadLeftNumUnres;
             string tagSuf = FormatTagSuffix(co.Tag);
-            // 用 &"" 防止目标 BOM 单元格为空（如尚未填 IO 点位）时 Excel/WPS 把 VLOOKUP 空值显示成 0
-            string descFormula = "IF(C" + r + "=\"\",\"\",IFERROR(VLOOKUP(C" + r + ",'" + BomSheetName + "'!$A:$D,4,0)&\"\",\"\"))";
-            if (tagSuf.Length > 0) descFormula = "IF(C" + r + "=\"\",\"\",IFERROR(VLOOKUP(C" + r + ",'" + BomSheetName + "'!$A:$D,4,0)&\"\",\"\")&\"" + tagSuf + "\")";
-            string ioFormula = "IF(C" + r + "=\"\",\"\",IFERROR(VLOOKUP(C" + r + ",'" + BomSheetName + "'!$A:$D,2,0)&\"\",\"\"))";
-
-            sb.Append(CellFormulaStr("A" + r, descFormula, (co.Description ?? "") + tagSuf, S_CadLeftDesc));
-            sb.Append(CellFormulaStr("B" + r, ioFormula, co.Address, S_CadIo));
-            if (co.BomRow > 0) sb.Append(CellFormulaStr("C" + r, "'" + BomSheetName + "'!A" + co.BomRow, co.Number, numStyle));
-            else sb.Append(CellStr("C" + r, co.Number, numStyle, sst));
+            if (co.BomRow > 0) {
+                // 用 &"" 防止目标 BOM 单元格为空（如尚未填 IO 点位）时 Excel/WPS 把 VLOOKUP 空值显示成 0
+                string descFormula = "IF(C" + r + "=\"\",\"\",IFERROR(VLOOKUP(C" + r + ",'" + BomSheetName + "'!$A:$D,4,0)&\"\",\"\"))";
+                if (tagSuf.Length > 0) descFormula = "IF(C" + r + "=\"\",\"\",IFERROR(VLOOKUP(C" + r + ",'" + BomSheetName + "'!$A:$D,4,0)&\"\",\"\")&\"" + tagSuf + "\")";
+                string ioFormula = "IF(C" + r + "=\"\",\"\",IFERROR(VLOOKUP(C" + r + ",'" + BomSheetName + "'!$A:$D,2,0)&\"\",\"\"))";
+                sb.Append(CellFormulaStr("A" + r, descFormula, (co.Description ?? "") + tagSuf, S_CadLeftDesc));
+                sb.Append(CellFormulaStr("B" + r, ioFormula, co.Address, S_CadIo));
+                sb.Append(CellFormulaStr("C" + r, "'" + BomSheetName + "'!A" + co.BomRow, co.Number, numStyle));
+            } else {
+                sb.Append(CellStr("A" + r, (co.Description ?? "") + tagSuf, S_CadLeftDesc, sst));
+                sb.Append(CellStr("B" + r, co.Address ?? "", S_CadIo, sst));
+                sb.Append(CellStr("C" + r, co.Number, numStyle, sst));
+            }
         }
 
         static void WriteRightCalloutCells(StringBuilder sb, int r, LineupCadCallout co, SstBuilder sst) {
             int numStyle = co.HasArrow ? S_CadRightNum : S_CadRightNumUnres;
             string tagSuf = FormatTagSuffix(co.Tag);
-            string ioFormula = "IF(J" + r + "=\"\",\"\",IFERROR(VLOOKUP(J" + r + ",'" + BomSheetName + "'!$A:$D,2,0)&\"\",\"\"))";
-            string descFormula = "IF(J" + r + "=\"\",\"\",IFERROR(VLOOKUP(J" + r + ",'" + BomSheetName + "'!$A:$D,4,0)&\"\",\"\"))";
-            if (tagSuf.Length > 0) descFormula = "IF(J" + r + "=\"\",\"\",IFERROR(VLOOKUP(J" + r + ",'" + BomSheetName + "'!$A:$D,4,0)&\"\",\"\")&\"" + tagSuf + "\")";
-
-            if (co.BomRow > 0) sb.Append(CellFormulaStr("J" + r, "'" + BomSheetName + "'!A" + co.BomRow, co.Number, numStyle));
-            else sb.Append(CellStr("J" + r, co.Number, numStyle, sst));
-            sb.Append(CellFormulaStr("K" + r, ioFormula, co.Address, S_CadIo));
-            sb.Append(CellFormulaStr("L" + r, descFormula, (co.Description ?? "") + tagSuf, S_CadRightDesc));
+            if (co.BomRow > 0) {
+                string ioFormula = "IF(J" + r + "=\"\",\"\",IFERROR(VLOOKUP(J" + r + ",'" + BomSheetName + "'!$A:$D,2,0)&\"\",\"\"))";
+                string descFormula = "IF(J" + r + "=\"\",\"\",IFERROR(VLOOKUP(J" + r + ",'" + BomSheetName + "'!$A:$D,4,0)&\"\",\"\"))";
+                if (tagSuf.Length > 0) descFormula = "IF(J" + r + "=\"\",\"\",IFERROR(VLOOKUP(J" + r + ",'" + BomSheetName + "'!$A:$D,4,0)&\"\",\"\")&\"" + tagSuf + "\")";
+                sb.Append(CellFormulaStr("J" + r, "'" + BomSheetName + "'!A" + co.BomRow, co.Number, numStyle));
+                sb.Append(CellFormulaStr("K" + r, ioFormula, co.Address, S_CadIo));
+                sb.Append(CellFormulaStr("L" + r, descFormula, (co.Description ?? "") + tagSuf, S_CadRightDesc));
+            } else {
+                sb.Append(CellStr("J" + r, co.Number, numStyle, sst));
+                sb.Append(CellStr("K" + r, co.Address ?? "", S_CadIo, sst));
+                sb.Append(CellStr("L" + r, (co.Description ?? "") + tagSuf, S_CadRightDesc, sst));
+            }
         }
 
         static string BuildPicAnchorXml(int id, string name, string relId, LineupCellAnchor from, LineupCellAnchor to) {

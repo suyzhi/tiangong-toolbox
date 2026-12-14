@@ -46,24 +46,123 @@ namespace TianGongCadSuite {
             if(cell.Length>0||row.Count>0||closed){row.Add(cell.ToString());rows.Add(row.ToArray());}return rows;
         }
         // 统一识别 BOM 表头单元格对应的 LineupTableData.Headers 下标（0..10），
-        // 同时兼容公司 V3.0 中英双语表头（如「SK编号No.」「型号\nModel number」「传感器接口类型\nDetect interface type」）与旧版纯中文表头。
+        // 同时兼容公司 V3.0 中英双语表头（含中文在上或英文在上）、常见手工表格别名与旧版纯中文表头。
         internal static int MatchBomHeaderField(string raw){
+            int score;
+            return MatchBomHeaderFieldScored(raw,out score);
+        }
+        // 返回字段下标及匹配精确度权重（3=明确中文/专有表头，2=常规别名/英文表头，1=弱兜底如裸 No./ID），
+        // 避免带「No.」序号列 +「SK编号」列的手工表被左边的序号列劫持。
+        internal static int MatchBomHeaderFieldScored(string raw,out int score){
+            score=0;
             if(string.IsNullOrWhiteSpace(raw))return -1;
             string s=raw.Replace("\r\n","\n").Trim();
-            int nl=s.IndexOf('\n');
-            string first=(nl>=0?s.Substring(0,nl):s).Trim();
-            string compact=Regex.Replace(first,@"\s+","");
-            if(compact=="编号"||compact.StartsWith("编号")||compact.Equals("SK编号",StringComparison.OrdinalIgnoreCase)||compact.StartsWith("SK编号",StringComparison.OrdinalIgnoreCase))return 0;
-            if(compact=="地址"||compact.StartsWith("地址")||compact.Equals("IO地址",StringComparison.OrdinalIgnoreCase)||compact.Equals("I/O地址",StringComparison.OrdinalIgnoreCase))return 1;
-            if(compact=="功能参数"||compact=="规格参数"||compact=="参数"||compact.StartsWith("功能参数"))return 2;
-            if(compact=="描述"||compact.StartsWith("描述"))return 3;
-            if(compact=="型号"||compact.StartsWith("型号"))return 4;
-            if(compact=="品牌"||compact.StartsWith("品牌"))return 5;
-            if(compact=="原位"||compact.StartsWith("原位"))return 6;
-            if(compact=="安装方式"||compact.StartsWith("安装方式"))return 7;
-            if(compact=="机构名称"||compact=="机构")return 8;
-            if(compact=="传感器接口类型"||compact=="接口类型"||compact.StartsWith("传感器接口"))return 9;
-            if(compact=="备注"||compact.StartsWith("备注"))return 10;
+            string[] rawLines=s.Split(new[]{'\n'},StringSplitOptions.RemoveEmptyEntries);
+            var lines=new List<string>(rawLines.Length+1);
+            for(int i=0;i<rawLines.Length;i++){
+                string c=Regex.Replace(rawLines[i].Trim(),@"\s+","");
+                if(c.Length>0)lines.Add(c);
+            }
+            string fullCompact=Regex.Replace(s,@"\s+","");
+            if(lines.Count==0)return -1;
+            // 明确排除纯序号/项次与CAD抬头元数据列，避免误把「序号」「项目编号」「图号」认成 SK 编号
+            for(int i=0;i<lines.Count;i++){
+                string c=lines[i];
+                if(c=="序号"||c=="项次"||c=="行号"||c.Contains("项目编号")||c.Contains("图号"))return -1;
+            }
+            if(lines.Count==1){
+                string only=lines[0];
+                if(only.Equals("NO",StringComparison.OrdinalIgnoreCase)||only.Equals("ITEM",StringComparison.OrdinalIgnoreCase)||only.Equals("SEQ",StringComparison.OrdinalIgnoreCase))return -1;
+            }
+
+            int bestField=-1,bestScore=0;
+            Action<int,int> consider=(fi,sc)=>{
+                if(sc>bestScore){bestField=fi;bestScore=sc;}
+            };
+            // 逐行匹配（同时支持「型号\nModel」和「Model\n型号」双语顺序）
+            for(int i=0;i<lines.Count;i++){
+                int sc;
+                int fi=MatchBomHeaderSingleToken(lines[i],out sc);
+                if(fi>=0)consider(fi,sc);
+            }
+            // 整格拼接兜底（适配英文被换行拆成两行的表头，如「Model\nnumber」「Original\nposition」）
+            if(fullCompact.Length>0){
+                int sc;
+                int fi=MatchBomHeaderSingleToken(fullCompact,out sc);
+                if(fi>=0)consider(fi,sc);
+            }
+            score=bestScore;
+            return bestField;
+        }
+        static int MatchBomHeaderSingleToken(string compact,out int score){
+            score=0;
+            if(string.IsNullOrEmpty(compact))return -1;
+
+            // 0: 编号（明确编号类高权重 3，通用代号权重 2，裸 No./ID 仅作为弱兜底权重 1）
+            if(compact=="编号"||compact.StartsWith("编号")
+                ||compact.Equals("SK编号",StringComparison.OrdinalIgnoreCase)||compact.StartsWith("SK编号",StringComparison.OrdinalIgnoreCase)
+                ||compact.Equals("SKNO.",StringComparison.OrdinalIgnoreCase)||compact.Equals("SKNO",StringComparison.OrdinalIgnoreCase)
+                ||compact.StartsWith("元件编号")||compact.StartsWith("电气编号")||compact.StartsWith("电气元件编号")
+                ||compact.StartsWith("器件编号")||compact.StartsWith("气动编号")||compact.StartsWith("气动元件编号")
+                ||compact.StartsWith("气缸编号")||compact.StartsWith("设备编号")||compact.StartsWith("物料编号")
+                ||compact.StartsWith("元件代号")||compact.StartsWith("器件代号")||compact=="位号"||compact=="代号"||compact=="代码"){score=3;return 0;}
+            if(compact.Equals("TAG",StringComparison.OrdinalIgnoreCase)||compact.Equals("PARTTAG",StringComparison.OrdinalIgnoreCase)){score=2;return 0;}
+            if(compact.Equals("NO.",StringComparison.OrdinalIgnoreCase)||compact.Equals("ID",StringComparison.OrdinalIgnoreCase)){score=1;return 0;}
+
+            // 1: 地址 / IO点位
+            if(compact=="地址"||compact.StartsWith("地址")
+                ||compact.Equals("IO地址",StringComparison.OrdinalIgnoreCase)||compact.Equals("I/O地址",StringComparison.OrdinalIgnoreCase)
+                ||compact.Equals("IO点位",StringComparison.OrdinalIgnoreCase)||compact.Equals("I/O点位",StringComparison.OrdinalIgnoreCase)
+                ||compact.StartsWith("PLC地址",StringComparison.OrdinalIgnoreCase)||compact=="点位"
+                ||compact.Equals("IO",StringComparison.OrdinalIgnoreCase)||compact.Equals("I/O",StringComparison.OrdinalIgnoreCase)){score=3;return 1;}
+            if(compact.Equals("ADDRESS",StringComparison.OrdinalIgnoreCase)){score=2;return 1;}
+
+            // 2: 功能参数
+            if(compact=="功能参数"||compact=="规格参数"||compact=="技术参数"||compact=="参数"||compact.StartsWith("功能参数")){score=3;return 2;}
+            if(compact.Equals("FUNCTIONALPARAMETERS",StringComparison.OrdinalIgnoreCase)||compact.Equals("PARAMETERS",StringComparison.OrdinalIgnoreCase)){score=2;return 2;}
+
+            // 8: 机构名称（放在「名称」匹配前，防止「机构名称」「模块名称」「组件名称」被归入描述）
+            if(compact=="机构名称"||compact=="机构"||compact=="所属机构"||compact=="模块名称"||compact=="所属模块"
+                ||compact=="组件名称"||compact=="模块"||compact=="工位模块"||compact=="所属工位"||compact=="机构/模块"||compact=="模块/机构"
+                ||compact.StartsWith("机构名称")||compact.StartsWith("模块名称")){score=3;return 8;}
+            if(compact.Equals("MECHANISM",StringComparison.OrdinalIgnoreCase)){score=2;return 8;}
+
+            // 3: 描述 / 名称
+            if(compact=="描述"||compact.StartsWith("描述")
+                ||compact=="名称/描述"||compact=="描述/名称"||compact=="名称"
+                ||compact.StartsWith("元件名称")||compact.StartsWith("器件名称")||compact.StartsWith("设备名称")
+                ||compact.StartsWith("中文名称")||compact.StartsWith("功能描述")||compact.StartsWith("项目描述")||compact.StartsWith("设备描述")){score=3;return 3;}
+            if(compact.Equals("DESCRIPTION",StringComparison.OrdinalIgnoreCase)||compact.Equals("NAME",StringComparison.OrdinalIgnoreCase)){score=2;return 3;}
+
+            // 4: 型号
+            if(compact=="型号"||compact.StartsWith("型号")
+                ||compact.StartsWith("规格型号")||compact.StartsWith("型号规格")||compact.StartsWith("产品型号")
+                ||compact.StartsWith("物料型号")||compact.StartsWith("订货号")||compact=="规格"){score=3;return 4;}
+            if(compact.Equals("MODEL",StringComparison.OrdinalIgnoreCase)||compact.Equals("MODELNUMBER",StringComparison.OrdinalIgnoreCase)
+                ||compact.Equals("PARTNO",StringComparison.OrdinalIgnoreCase)||compact.Equals("PARTNO.",StringComparison.OrdinalIgnoreCase)){score=2;return 4;}
+
+            // 5: 品牌
+            if(compact=="品牌"||compact.StartsWith("品牌")
+                ||compact=="厂家"||compact=="厂商"||compact=="供应商"||compact=="制造商"||compact.StartsWith("厂家")||compact.StartsWith("供应商")){score=3;return 5;}
+            if(compact.Equals("BRAND",StringComparison.OrdinalIgnoreCase)||compact.Equals("BRANDS",StringComparison.OrdinalIgnoreCase)){score=2;return 5;}
+
+            // 6: 原位
+            if(compact=="原位"||compact.StartsWith("原位")||compact.StartsWith("初始位置")
+                ||compact.StartsWith("常开/常闭")||compact.StartsWith("常开常闭")){score=3;return 6;}
+            if(compact.Equals("ORIGINALPOSITION",StringComparison.OrdinalIgnoreCase)||compact.Equals("QRIGINALPOSITION",StringComparison.OrdinalIgnoreCase)){score=2;return 6;}
+
+            // 7: 安装方式
+            if(compact=="安装方式"||compact.StartsWith("安装方式")||compact=="安装位置"){score=3;return 7;}
+            if(compact.Equals("MOUNTINGMETHOD",StringComparison.OrdinalIgnoreCase)||compact.Equals("MOUNTING",StringComparison.OrdinalIgnoreCase)){score=2;return 7;}
+
+            // 9: 传感器接口类型
+            if(compact=="传感器接口类型"||compact=="接口类型"||compact=="接口"||compact=="接线方式"||compact=="气管规格"
+                ||compact.StartsWith("传感器接口")||compact.StartsWith("接口类型")){score=3;return 9;}
+            if(compact.Equals("DETECTINTERFACETYPE",StringComparison.OrdinalIgnoreCase)){score=2;return 9;}
+
+            // 10: 备注
+            if(compact=="备注"||compact.StartsWith("备注")||compact=="说明"){score=3;return 10;}
+            if(compact.Equals("REMARKS",StringComparison.OrdinalIgnoreCase)||compact.Equals("REMARK",StringComparison.OrdinalIgnoreCase)||compact.Equals("NOTES",StringComparison.OrdinalIgnoreCase)){score=2;return 10;}
             return -1;
         }
         static string[] TrimTrailingEmpty(string[] row){
@@ -190,8 +289,13 @@ namespace TianGongCadSuite {
             foreach(var s in project.Records.Where(r=>Category(r.Category)=="气缸传感器"&&string.IsNullOrEmpty(r.CylinderId))){
                 var m=Regex.Match((s.Number??"").Trim(),@"^(.+?)([HWM][0-9]*)$",RegexOptions.IgnoreCase);
                 if(!m.Success)continue;
+                string rawBase=m.Groups[1].Value.Trim();
                 LineupRecord cyl;
-                if(cylsByNum.TryGetValue(m.Groups[1].Value.Trim(),out cyl)){
+                if(!cylsByNum.TryGetValue(rawBase,out cyl)){
+                    string trimmedBase=rawBase.TrimEnd('-','_').Trim();
+                    if(trimmedBase.Length>0&&trimmedBase!=rawBase)cylsByNum.TryGetValue(trimmedBase,out cyl);
+                }
+                if(cyl!=null){
                     s.CylinderId=cyl.Id;s.Position=m.Groups[2].Value.ToUpperInvariant();
                     if(string.IsNullOrEmpty(s.ValveId))s.ValveId=cyl.ValveId;
                     if(string.IsNullOrEmpty(s.IslandId))s.IslandId=cyl.IslandId;

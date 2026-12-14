@@ -43,6 +43,32 @@ namespace TianGongCadSuite {
         public Dictionary<string, int> RowByNumber = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     }
 
+    public sealed class LineupMechanismStat {
+        public string Name = "";
+        public int TotalCount;
+        public int BoundCount;
+        public int PrimaryTotalCount;
+        public int PrimaryBoundCount;
+    }
+
+    public sealed class LineupScanStub {
+        public string ReferenceKey = "";
+        public string SourceFile = "";
+        public string[] InstancePath = new string[0];
+        public string Category = "";
+        public string Model = "";
+        public string Description = "";
+        public string Mechanism = "";
+        public string DisplayPath = "";
+    }
+
+    public sealed class LineupAutoMatchSuggestion {
+        public LineupRecord Record;
+        public LineupScanStub Candidate;
+        public bool DefaultChecked;
+        public string Reason = "";
+    }
+
     // Lineup 增强工作流纯逻辑层（零 WinForms / COM 依赖，供纯逻辑单测与插件界面共用）：
     //   1. 重导本地/加密 Excel 自动按编号同步（更新名称/型号并保留 3D 绑定与位置图箭头）；
     //   2. 全流程统一「编号 · 描述 · 型号（磁开附所属气缸描述与型号）」展示格式化；
@@ -51,6 +77,59 @@ namespace TianGongCadSuite {
     public static class LineupWorkflowOps {
         static readonly HashSet<string> BomCategories = new HashSet<string>(LineupTableData.Categories);
         static readonly Regex SensorBaseRegex = new Regex(@"^(.+?)([HWM][0-9]*)$", RegexOptions.IgnoreCase);
+        static readonly HashSet<string> CadHeaderTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "SK编号", "SK编号No.", "编号", "名称/描述", "IO点位", "插图区域", "项目编号", "工位号", "线体号", "名称", "地址", "0"
+        };
+
+        // 判断 CAD 位置图 C/J 列中的单元格内容是否为真实已标 SK 编号（排除模板表头、公式、占位符及 V3.0 示例行）
+        public static bool IsExistingCalloutNumber(string raw) {
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string s = raw.Trim();
+            if (s.Length == 0 || CadHeaderTokens.Contains(s)) return false;
+            if (s.StartsWith("=", StringComparison.Ordinal)) return false;
+            if (LineupXlsxReader.IsPlaceholderNumber(s)) return false;
+            // 过滤公司 V3.0 模板中的示例表头（如 "Y1C*/Y1C*H/*W/SE/E\n电气元件编号"），防止空白模板被误判为已有标注页
+            if (s.IndexOf('*') >= 0) return false;
+            if (s.IndexOf("元件编号", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("SK编号", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("插图区域", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("名称/描述", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("IO点位", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            return true;
+        }
+
+        // 将共用同一 3D 模型（如同阀岛多片电磁阀、或组合总成）而投影到几乎重合坐标的多个点自动纵向微错开，
+        // 避免多条红色箭头叠在同一个像素点上看不清。
+        public static void FanOutCoincidentPoints(IList<LineupLocationPoint> points) {
+            if (points == null || points.Count < 2) return;
+            var visited = new bool[points.Count];
+            for (int i = 0; i < points.Count; i++) {
+                if (visited[i]) continue;
+                var pi = points[i];
+                if (pi == null || pi.State != "ok") continue;
+                var group = new List<int> { i };
+                for (int j = i + 1; j < points.Count; j++) {
+                    if (visited[j]) continue;
+                    var pj = points[j];
+                    if (pj == null || pj.State != "ok") continue;
+                    double ddx = pj.X - pi.X, ddy = pj.Y - pi.Y;
+                    if (ddx * ddx + ddy * ddy <= 0.004 * 0.004) {
+                        group.Add(j);
+                        visited[j] = true;
+                    }
+                }
+                if (group.Count < 2) continue;
+                visited[i] = true;
+                double baseY = pi.Y;
+                double step = group.Count <= 6 ? 0.013 : Math.Max(0.007, 0.08 / group.Count);
+                double half = (group.Count - 1) * 0.5;
+                for (int k = 0; k < group.Count; k++) {
+                    var pt = points[group[k]];
+                    double ny = baseY + (k - half) * step;
+                    pt.Y = Math.Max(0.006, Math.Min(0.994, ny));
+                }
+            }
+        }
 
         // ==================== 1. 重导自动同步 ====================
         public static LineupSyncImportResult SyncImport(LineupProject target, LineupImport batch, string sourceWorkbookPath) {
@@ -252,6 +331,12 @@ namespace TianGongCadSuite {
                     var byNum = p.Records.FirstOrDefault(r => r != null && LineupTableData.Category(r.Category) == "气缸"
                         && string.Equals((r.Number ?? "").Trim(), baseCyl, StringComparison.OrdinalIgnoreCase));
                     if (byNum != null) return byNum;
+                    string trimmedCyl = baseCyl.TrimEnd('-', '_').Trim();
+                    if (trimmedCyl.Length > 0 && trimmedCyl != baseCyl) {
+                        var byTrim = p.Records.FirstOrDefault(r => r != null && LineupTableData.Category(r.Category) == "气缸"
+                            && string.Equals((r.Number ?? "").Trim(), trimmedCyl, StringComparison.OrdinalIgnoreCase));
+                        if (byTrim != null) return byTrim;
+                    }
                 }
             }
             return null;
@@ -607,6 +692,233 @@ namespace TianGongCadSuite {
                 string valCol = ColLetters(targetCol1);
                 return "=IF(" + numCellRef + "=\"\",\"\",IFERROR(INDEX(" + sh + "!$" + valCol + ":$" + valCol + ",MATCH(" + numCellRef + "," + sh + "!$" + keyCol + ":$" + keyCol + ",0))&\"\",\"\")" + tagPart + ")";
             }
+        }
+
+        // ==================== 5. 机构分组、可标器件筛选、自动带 H/W、同阀岛共用与智能 3D 型号匹配 ====================
+        public static string RecordMechanism(LineupRecord r) {
+            if (r == null) return "";
+            string m = Regex.Replace((r.Mechanism ?? "").Trim(), @"\s+", " ").Trim();
+            if (m.Length > 0) return m;
+            return Regex.Replace((r.Notes ?? "").Trim(), @"\s+", " ").Trim();
+        }
+
+        // 查找同一阀岛下其余阀片（用于「一键同阀岛全部阀片共用此 3D 阀岛模型」，省去对同一阀岛反复点选）
+        public static List<LineupRecord> FindSiblingIslandValves(LineupProject p, LineupRecord valve, bool unboundOnly) {
+            var res = new List<LineupRecord>();
+            if (p == null || p.Records == null || valve == null) return res;
+            if (LineupTableData.Category(valve.Category) != "阀片") return res;
+            string key = LineupNumbering.IslandKey(valve.Number);
+            if (key.Length == 0) return res;
+            foreach (var r in p.Records) {
+                if (r == null || r.Id == valve.Id) continue;
+                if (LineupTableData.Category(r.Category) != "阀片") continue;
+                if (string.IsNullOrWhiteSpace(r.Number)) continue;
+                if (unboundOnly && !string.IsNullOrEmpty(r.ReferenceKey)) continue;
+                if (string.Equals(LineupNumbering.IslandKey(r.Number), key, StringComparison.OrdinalIgnoreCase)) {
+                    res.Add(r);
+                }
+            }
+            return res;
+        }
+
+        // 返回与指定记录共用同一 3D 模型 ReferenceKey 的其他记录（如同一阀岛上的多片电磁阀、或一体化组合件）
+        public static List<LineupRecord> ListSharedModelPeers(LineupProject p, LineupRecord rec) {
+            var res = new List<LineupRecord>();
+            if (p == null || p.Records == null || rec == null || string.IsNullOrEmpty(rec.ReferenceKey)) return res;
+            foreach (var r in p.Records) {
+                if (r == null || r.Id == rec.Id) continue;
+                if (string.Equals(r.ReferenceKey, rec.ReferenceKey, StringComparison.Ordinal)) res.Add(r);
+            }
+            return res;
+        }
+
+        // 是否适合在「② 标记 CAD 模型」中作为主器件标记（排除未编号的先导阀/空位预留占位行，且默认把气缸磁开归为可随气缸自动派生）
+        public static bool IsMarkableRecord(LineupRecord r, bool includeCylinderSensors) {
+            if (r == null) return false;
+            string num = (r.Number ?? "").Trim();
+            if (num.Length == 0) return false;
+            string cat = LineupTableData.Category(r.Category);
+            if (!BomCategories.Contains(cat)) return false;
+            if (!includeCylinderSensors && cat == "气缸传感器") return false;
+            return true;
+        }
+
+        public static bool IsPrimaryMarkable(LineupRecord r) {
+            return IsMarkableRecord(r, false);
+        }
+
+        // 项目感知主器件判定：除标准主器件外，若某条气缸传感器在清单中找不到所属气缸（孤立磁开），
+        // 截图时无法从气缸自动继承坐标，故直接纳入主器件提醒用户标记，绝不静默漏标。
+        public static bool IsPrimaryMarkable(LineupProject p, LineupRecord r) {
+            if (!IsMarkableRecord(r, true)) return false;
+            if (LineupTableData.Category(r.Category) != "气缸传感器") return true;
+            return p != null && ResolveParentCylinder(p, r) == null;
+        }
+
+        public static List<LineupMechanismStat> ListMechanisms(LineupProject p) {
+            var order = new List<string>();
+            var byName = new Dictionary<string, LineupMechanismStat>(StringComparer.OrdinalIgnoreCase);
+            if (p == null || p.Records == null) return new List<LineupMechanismStat>();
+
+            foreach (var r in p.Records) {
+                if (!IsMarkableRecord(r, true)) continue;
+                string mech = RecordMechanism(r);
+                if (mech.Length == 0) mech = "未分机构";
+                LineupMechanismStat st;
+                if (!byName.TryGetValue(mech, out st)) {
+                    st = new LineupMechanismStat { Name = mech };
+                    byName[mech] = st;
+                    order.Add(mech);
+                }
+                bool bound = !string.IsNullOrEmpty(r.ReferenceKey);
+                st.TotalCount++;
+                if (bound) st.BoundCount++;
+                if (IsPrimaryMarkable(p, r)) {
+                    st.PrimaryTotalCount++;
+                    if (bound) st.PrimaryBoundCount++;
+                }
+            }
+            var res = new List<LineupMechanismStat>(order.Count);
+            foreach (var k in order) res.Add(byName[k]);
+            return res;
+        }
+
+        // 给定已选 BOM 记录 ID 集合，在保持原顺序的基础上，自动把所选气缸名下的 H/W/M 磁开传感器一并带出
+        public static List<string> ExpandWithChildSensors(LineupProject p, IEnumerable<string> selectedIds) {
+            var res = new List<string>();
+            if (p == null || p.Records == null || selectedIds == null) return res;
+            var sel = new HashSet<string>(selectedIds.Where(x => !string.IsNullOrEmpty(x)), StringComparer.Ordinal);
+            if (sel.Count == 0) return res;
+
+            var selectedCylIds = new HashSet<string>(StringComparer.Ordinal);
+            var selectedCylNums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in p.Records) {
+                if (r == null || !sel.Contains(r.Id)) continue;
+                if (LineupTableData.Category(r.Category) == "气缸") {
+                    selectedCylIds.Add(r.Id);
+                    string cn = (r.Number ?? "").Trim();
+                    if (cn.Length > 0) selectedCylNums.Add(cn);
+                }
+            }
+
+            var added = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var r in p.Records) {
+                if (r == null || string.IsNullOrEmpty(r.Id)) continue;
+                bool keep = sel.Contains(r.Id);
+                if (!keep && selectedCylIds.Count > 0 && LineupTableData.Category(r.Category) == "气缸传感器") {
+                    if (!string.IsNullOrEmpty(r.CylinderId) && selectedCylIds.Contains(r.CylinderId)) {
+                        keep = true;
+                    } else {
+                        var parent = ResolveParentCylinder(p, r);
+                        if (parent != null && (selectedCylIds.Contains(parent.Id) || selectedCylNums.Contains((parent.Number ?? "").Trim()))) {
+                            keep = true;
+                        }
+                    }
+                }
+                if (keep && added.Add(r.Id)) res.Add(r.Id);
+            }
+            return res;
+        }
+
+        static string NormalizeModelToken(string raw) {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            var sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++) {
+                char ch = raw[i];
+                if (char.IsLetterOrDigit(ch)) sb.Append(char.ToUpperInvariant(ch));
+            }
+            return sb.ToString();
+        }
+
+        static bool ModelTokenMatches(string recModel, string candModel) {
+            string a = NormalizeModelToken(recModel);
+            string b = NormalizeModelToken(candModel);
+            if (a.Length < 4 || b.Length < 4) return false;
+            if (string.Equals(a, b, StringComparison.Ordinal)) return true;
+            if (a.Length >= 6 && b.Contains(a)) return true;
+            if (b.Length >= 6 && a.Contains(b)) return true;
+            return false;
+        }
+
+        // 将扫描到的未绑 3D 器件候选与清单中未绑定的 BOM 记录进行智能匹配建议：
+        //   · 严格 1-对-1 无歧义匹配（同型号在清单和 3D 中均唯一，或同机构+同型号均唯一）默认勾选；
+        //   · 1-对-多同型号候选默认不勾选并提示原因，绝不静默错绑气缸序号。
+        public static List<LineupAutoMatchSuggestion> MatchScannedCandidatesToRecords(LineupProject p, IList<LineupScanStub> scanned) {
+            var suggestions = new List<LineupAutoMatchSuggestion>();
+            if (p == null || p.Records == null || scanned == null || scanned.Count == 0) return suggestions;
+
+            var usedKeys = new HashSet<string>(
+                p.Records.Where(r => r != null && !string.IsNullOrEmpty(r.ReferenceKey)).Select(r => r.ReferenceKey),
+                StringComparer.Ordinal);
+            var unboundRecs = p.Records.Where(r => IsMarkableRecord(r, true) && string.IsNullOrEmpty(r.ReferenceKey)).ToList();
+            var unboundCands = scanned.Where(c => c != null && !string.IsNullOrEmpty(c.ReferenceKey) && !usedKeys.Contains(c.ReferenceKey)).ToList();
+            if (unboundRecs.Count == 0 || unboundCands.Count == 0) return suggestions;
+
+            var matchedRecIds = new HashSet<string>(StringComparer.Ordinal);
+            var matchedCandKeys = new HashSet<string>(StringComparer.Ordinal);
+
+            // 第 1 轮：机构名 + 型号双重精确唯一匹配
+            foreach (var rec in unboundRecs) {
+                if (matchedRecIds.Contains(rec.Id)) continue;
+                string rMech = RecordMechanism(rec);
+                if (rMech.Length == 0 || string.IsNullOrWhiteSpace(rec.Model)) continue;
+                string rCat = LineupTableData.Category(rec.Category);
+                var sameGroupRecs = unboundRecs.Where(x => !matchedRecIds.Contains(x.Id)
+                    && LineupTableData.Category(x.Category) == rCat
+                    && string.Equals(RecordMechanism(x), rMech, StringComparison.OrdinalIgnoreCase)
+                    && ModelTokenMatches(x.Model, rec.Model)).ToList();
+                var sameGroupCands = unboundCands.Where(c => !matchedCandKeys.Contains(c.ReferenceKey)
+                    && LineupTableData.Category(c.Category) == rCat
+                    && !string.IsNullOrWhiteSpace(c.Mechanism)
+                    && (c.Mechanism.IndexOf(rMech, StringComparison.OrdinalIgnoreCase) >= 0 || rMech.IndexOf(c.Mechanism, StringComparison.OrdinalIgnoreCase) >= 0)
+                    && ModelTokenMatches(rec.Model, c.Model)).ToList();
+                if (sameGroupRecs.Count == 1 && sameGroupCands.Count == 1) {
+                    var c = sameGroupCands[0];
+                    matchedRecIds.Add(rec.Id);
+                    matchedCandKeys.Add(c.ReferenceKey);
+                    suggestions.Add(new LineupAutoMatchSuggestion {
+                        Record = rec, Candidate = c, DefaultChecked = true,
+                        Reason = "唯一匹配（同机构 + 同型号）"
+                    });
+                }
+            }
+
+            // 第 2 轮：全站型号精确唯一匹配（1-对-1 默认勾选；同型号多件给提示但不默认勾选）
+            foreach (var rec in unboundRecs) {
+                if (matchedRecIds.Contains(rec.Id) || string.IsNullOrWhiteSpace(rec.Model)) continue;
+                string rCat = LineupTableData.Category(rec.Category);
+                var sameModelRecs = unboundRecs.Where(x => !matchedRecIds.Contains(x.Id)
+                    && LineupTableData.Category(x.Category) == rCat
+                    && ModelTokenMatches(x.Model, rec.Model)).ToList();
+                var sameModelCands = unboundCands.Where(c => !matchedCandKeys.Contains(c.ReferenceKey)
+                    && (string.IsNullOrEmpty(c.Category) || LineupTableData.Category(c.Category) == rCat)
+                    && ModelTokenMatches(rec.Model, c.Model)).ToList();
+                if (sameModelCands.Count == 0) continue;
+                if (sameModelRecs.Count == 1 && sameModelCands.Count == 1) {
+                    var c = sameModelCands[0];
+                    matchedRecIds.Add(rec.Id);
+                    matchedCandKeys.Add(c.ReferenceKey);
+                    suggestions.Add(new LineupAutoMatchSuggestion {
+                        Record = rec, Candidate = c, DefaultChecked = true,
+                        Reason = "唯一匹配（同型号）"
+                    });
+                } else {
+                    // 仅提供顺序配对预览（默认不勾选，避免同型号多气缸错号）
+                    int pairCnt = Math.Min(sameModelRecs.Count, sameModelCands.Count);
+                    for (int i = 0; i < pairCnt; i++) {
+                        var rr = sameModelRecs[i];
+                        var cc = sameModelCands[i];
+                        if (matchedRecIds.Contains(rr.Id) || matchedCandKeys.Contains(cc.ReferenceKey)) continue;
+                        matchedRecIds.Add(rr.Id);
+                        matchedCandKeys.Add(cc.ReferenceKey);
+                        suggestions.Add(new LineupAutoMatchSuggestion {
+                            Record = rr, Candidate = cc, DefaultChecked = false,
+                            Reason = "同型号多实例（" + sameModelRecs.Count + " 行 / " + sameModelCands.Count + " 件），请核对后勾选"
+                        });
+                    }
+                }
+            }
+            return suggestions;
         }
     }
 }

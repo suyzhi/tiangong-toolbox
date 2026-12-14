@@ -13,10 +13,10 @@ using F = SolidEdgeFramework;
 using A = SolidEdgeAssembly;
 
 namespace TianGongCadSuite {
-    // Lineup 全宽三步工作台（① 整理清单 → ② 标位置图 → ③ 检查导出）：
-    //   · 顶部 50px 轻量三步导航条取代 222px 左侧栏，把窗口近 80% 面积完整还给类 Excel 表格与 CAD 位置图画布；
-    //   · 表格开启双缓冲、单击直接输入（无需双击）、Ctrl+滚轮缩放（70%~160%）与 Shift+滚轮横向滚动；
-    //   · 编辑零卡顿：CellBeginEdit 零拷贝、仅改过的值才落盘、仅改型号/品牌/接口才写型号库、单次复用规范自检结果。
+    // Lineup 全宽四步工作台（① 导入清单 → ② 标记模型 → ③ 截图标箭头 → ④ 导出）：
+    //   · 顶部 50px 轻量四步导航条把窗口近 80% 面积完整还给清单、3D 标记与 CAD 位置图画布；
+    //   · 表格开启双缓冲、支持直接输入、Ctrl+滚轮缩放（70%~160%）与 Shift+滚轮横向滚动；
+    //   · 编辑与 3D 标记零卡顿：CellBeginEdit 零拷贝、步骤②走增量单列更新、仅改过的值才落盘。
     public sealed partial class LineupTableForm : Form {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
@@ -42,19 +42,23 @@ namespace TianGongCadSuite {
         readonly CadKeyShield keyShield;
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 12000, InitialDelay = 250 };
 
-        // 全宽三步主框架
+        // 全宽四步主框架（① 导入清单 → ② 标记模型 → ③ 截图标箭头 → ④ 导出）
         readonly Panel mainShell = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg };
         readonly Panel topStepBar = new Panel();
         readonly Panel pageHost = new Panel();
         readonly ActionBar footer = new ActionBar();
         readonly Toast toast = new Toast();
-        readonly StepPill[] stepPills = new StepPill[3];
-        readonly Label[] stepChevrons = new Label[2];
+        readonly StepPill[] stepPills = new StepPill[4];
+        readonly Label[] stepChevrons = new Label[3];
         FlowLayoutPanel stepFlow;
         FlowLayoutPanel topRightFlow;
         bool topStepCompact;
         int currentStep;
         EventHandler toastHandler;
+        bool markDockMode;
+        bool floatingCaptureMode;
+        Panel floatingCapturePanel;
+        Button btnFloatRecapture;
 
         Panel pageListBody;
         VerticalStack listStack;
@@ -93,6 +97,7 @@ namespace TianGongCadSuite {
         Button btnFooterPri;
         PartPreview preview;
         Splitter previewSplit;
+        LineupModelMarkPanel modelMarkPanel;
         LineupCadStudioPanel cadStudio;
         LineupExportPanel exportPanel;
         int activeViewMode; // 0=气动系统(阀岛树), 1=普通传感器(SE), 2=其他电气件(E), 3=BOM总表(全部)
@@ -220,10 +225,10 @@ namespace TianGongCadSuite {
 
             Ui.Shell(this, Product.Title("Lineup 排位清单"), 1380, 780, 860, 520);
             FormBorderStyle = FormBorderStyle.Sizable;
-            WindowStateStore.Bind(this, "lineup", () => !pickingMode);
+            WindowStateStore.Bind(this, "lineup", () => !pickingMode && !markDockMode && !floatingCaptureMode);
             keyShield = new CadKeyShield(this, null, ResolveLineupShortcut);
             SizeChanged += (s, e) => {
-                if (pickingMode) return;
+                if (pickingMode || markDockMode || floatingCaptureMode) return;
                 AdaptWorkspaceBarToWidth();
                 FitMainGridColumns();
             };
@@ -272,6 +277,7 @@ namespace TianGongCadSuite {
             FormClosing += (s, e) => {
                 saver.Stop();
                 searchDebounce.Stop();
+                if (modelMarkPanel != null) modelMarkPanel.ClearAllBoundHighlight();
                 if (cadStudio != null) cadStudio.FlushPendingSave();
                 if (pneumaticPanel != null) pneumaticPanel.EndEdit();
                 grid.EndEdit();
@@ -339,12 +345,16 @@ namespace TianGongCadSuite {
         }
 
         internal void GoStep(int stepIndex) {
-            if (stepIndex < 0 || stepIndex > 2) return;
+            if (stepIndex < 0 || stepIndex > 3) return;
+            if (markDockMode && stepIndex != 1) SetMarkDockMode(false);
+            if (floatingCaptureMode && stepIndex != 2) SetFloatingCaptureMode(false);
             int prevStep = currentStep;
             if (stepIndex == prevStep && pageListBody != null) { OnStepChanged(); return; }
             // 先完成离开当前步骤前的刷盘与校验（如重复编号），失败时保留原 currentStep 防止导航胶囊与页面内容撕裂
-            if (prevStep == 1 && cadStudio != null) cadStudio.FlushPendingSave();
-            else if (prevStep == 2 && exportPanel != null) exportPanel.CommitMetadataIfChanged();
+            ClearHighlight();
+            if (prevStep == 1 && modelMarkPanel != null) modelMarkPanel.ClearAllBoundHighlight();
+            else if (prevStep == 2 && cadStudio != null) cadStudio.FlushPendingSave();
+            else if (prevStep == 3 && exportPanel != null) exportPanel.CommitMetadataIfChanged();
             else if (prevStep == 0) {
                 if (pneumaticPanel != null) pneumaticPanel.EndEdit();
                 grid.EndEdit();
@@ -441,7 +451,7 @@ namespace TianGongCadSuite {
             int avail = topStepBar.ClientSize.Width - topStepBar.Padding.Horizontal;
             if (avail <= 0) return;
 
-            bool wantCompact = topStepBar.ClientSize.Width < Ui.S(1020);
+            bool wantCompact = topStepBar.ClientSize.Width < Ui.S(1140);
             if (topStepCompact != wantCompact) {
                 topStepCompact = wantCompact;
                 for (int i = 0; i < stepPills.Length; i++) {
@@ -495,13 +505,13 @@ namespace TianGongCadSuite {
             stepFlow = new FlowLayoutPanel {
                 AutoSize = false, WrapContents = false, BackColor = Ui.Rail, Padding = new Padding(0)
             };
-            string[] titles = { "整理清单", "标位置图", "检查导出" };
-            for (int i = 0; i < 3; i++) {
+            string[] titles = { "导入清单", "标记模型", "截图标箭头", "导出" };
+            for (int i = 0; i < 4; i++) {
                 int idx = i;
                 stepPills[i] = new StepPill(i + 1, titles[i]) { Margin = new Padding(0) };
                 stepPills[i].Click += (s, e) => Try(() => GoStep(idx));
                 stepFlow.Controls.Add(stepPills[i]);
-                if (i < 2) {
+                if (i < 3) {
                     var chev = new Label {
                         Text = "›", AutoSize = true, Font = Ui.F10B, ForeColor = Ui.Faint, BackColor = Ui.Rail,
                         Margin = Ui.SPad(6, 6, 6, 0)
@@ -587,18 +597,44 @@ namespace TianGongCadSuite {
             tableTipLabel.SizeChanged += (s, e) => UpdateTableTipForMode();
             listStack.Add(tableTipLabel, false);
 
-            // 步骤 ②：嵌入式 CAD 位置图工作台（轻量提交：仅落盘并更新顶栏徽标，不重建 BOM 表和气动树）
+            // 步骤 ②：专用「标记 CAD 模型」工作台（走极速增量提交，贴边点选零卡顿）
+            modelMarkPanel = new LineupModelMarkPanel(
+                app, assembly,
+                () => Snapshot(),
+                () => catalog,
+                (updated, focusId, msg) => CommitMarkBinding(updated, focusId, msg),
+                rec => Try(() => LocateRecord(rec)),
+                dock => SetMarkDockMode(dock),
+                () => { SetMarkDockMode(false); GoStep(2); },
+                () => Try(ImportXlsxDialog),
+                () => Try(Undo),
+                (msg, tone) => ShowToast(msg, tone),
+                msg => { status.Text = msg; },
+                () => undo.Count > 0);
+            modelMarkPanel.Visible = false;
+
+            // 步骤 ③：嵌入式 CAD 位置图工作台（轻量提交：仅落盘并更新顶栏徽标，不重建 BOM 表和气动树）
             cadStudio = new LineupCadStudioPanel(
                 app, assembly,
                 () => Snapshot(),
                 (updated, msg) => CommitLightFileOnly(updated, msg),
                 rec => Try(() => LocateRecord(rec)),
-                hide => { if (hide) { ClearHighlight(); Hide(); } else { Show(); Activate(); } },
+                hide => {
+                    if (hide) {
+                        ClearHighlight();
+                        if (modelMarkPanel != null) modelMarkPanel.ClearAllBoundHighlight();
+                        Hide();
+                    } else {
+                        Show();
+                        Activate();
+                    }
+                },
                 msg => { status.Text = msg; RefreshHeaderAndGuide(null); },
-                () => Try(ImportXlsxDialog));
+                () => Try(ImportXlsxDialog),
+                () => SetFloatingCaptureMode(true));
             cadStudio.Visible = false;
 
-            // 步骤 ③：嵌入式检查与导出面板（抬头元数据变更走轻量提交，不触发整表重载）
+            // 步骤 ④：嵌入式导出与检查面板（导出与嵌回原表置顶，抬头元数据变更走轻量提交）
             exportPanel = new LineupExportPanel(
                 () => Snapshot(),
                 (updated, msg) => CommitLightFileOnly(updated, msg),
@@ -612,12 +648,17 @@ namespace TianGongCadSuite {
                 }),
                 owner => Try(() => EmbedIntoSourceWorkbook(owner)),
                 owner => Try(() => RollbackLastEmbed(owner)),
-                owner => Try(() => ChangeSourceWorkbookDialog(owner)));
+                owner => Try(() => ChangeSourceWorkbookDialog(owner)),
+                owner => Try(() => ExportCadPagesPngDialog(owner)),
+                owner => Try(() => QuickExportXlsxDirect(owner)));
             exportPanel.Visible = false;
 
             pageHost.Controls.Add(pageListBody);
+            pageHost.Controls.Add(modelMarkPanel);
             pageHost.Controls.Add(cadStudio);
             pageHost.Controls.Add(exportPanel);
+
+            InitializeFloatingCapturePanel();
 
             Ui.EnableDoubleBuffer(mainShell);
             Ui.EnableDoubleBuffer(topStepBar);
@@ -703,15 +744,19 @@ namespace TianGongCadSuite {
         }
 
         void OnStepChanged() {
-            if (currentStep != 1 && cadStudio != null) cadStudio.FlushPendingSave();
+            if (currentStep != 2 && cadStudio != null) cadStudio.FlushPendingSave();
+            if (currentStep != 1 && modelMarkPanel != null) modelMarkPanel.ClearAllBoundHighlight();
             LineupAuditResult cachedAudit = null;
             bool freeze = preview == null || !preview.Visible;
             if (freeze) Ui.BeginRedrawFreeze(pageHost);
             try {
-                if (currentStep == 1 && cadStudio != null) {
+                if (currentStep == 1 && modelMarkPanel != null) {
+                    if (dirty) SaveDraft(false);
+                    modelMarkPanel.SyncFromProject(null);
+                } else if (currentStep == 2 && cadStudio != null) {
                     if (dirty) SaveDraft(false);
                     cadStudio.SyncFromProject(true);
-                } else if (currentStep == 2 && exportPanel != null) {
+                } else if (currentStep == 3 && exportPanel != null) {
                     if (dirty) SaveDraft(false);
                     cachedAudit = exportPanel.RefreshFromProject();
                 } else if (currentStep == 0 && exportPanel != null) {
@@ -725,21 +770,25 @@ namespace TianGongCadSuite {
                 }
 
                 if (pageListBody != null) pageListBody.Visible = currentStep == 0;
-                if (cadStudio != null) cadStudio.Visible = currentStep == 1;
-                if (exportPanel != null) exportPanel.Visible = currentStep == 2;
+                if (modelMarkPanel != null) modelMarkPanel.Visible = currentStep == 1;
+                if (cadStudio != null) cadStudio.Visible = currentStep == 2;
+                if (exportPanel != null) exportPanel.Visible = currentStep == 3;
                 bool hasData = project != null && (project.Records.Count > 0 || (project.Islands != null && project.Islands.Count > 0));
                 if (previewToggleBtn != null) previewToggleBtn.Visible = currentStep == 0 && hasData;
                 if (zoomBar != null) zoomBar.Visible = currentStep == 0 && hasData;
 
                 if (currentStep == 0) {
                     btnFooterSec.Text = "直接导出 .xlsx";
-                    btnFooterPri.Text = "下一步：标位置图 →";
+                    btnFooterPri.Text = "下一步：标记模型 →";
                 } else if (currentStep == 1) {
                     btnFooterSec.Text = "← 返回清单";
-                    btnFooterPri.Text = "下一步：检查导出 →";
+                    btnFooterPri.Text = "下一步：截图标箭头 →";
+                } else if (currentStep == 2) {
+                    btnFooterSec.Text = "← 返回标记模型";
+                    btnFooterPri.Text = "下一步：导出 →";
                 } else {
                     btnFooterSec.Text = "← 返回位置图";
-                    btnFooterPri.Text = "导出标准 Excel (.xlsx)";
+                    btnFooterPri.Text = PreferEmbedPrimaryOnExportStep() ? "嵌入原表格" : "导出标准 Excel (.xlsx)";
                 }
                 Ui.FitButton(btnFooterSec);
                 Ui.FitButton(btnFooterPri);
@@ -754,12 +803,21 @@ namespace TianGongCadSuite {
         void OnFooterSecondaryClick() {
             if (currentStep == 0) QuickExportXlsxDirect(this);
             else if (currentStep == 1) GoStep(0);
-            else GoStep(1);
+            else if (currentStep == 2) GoStep(1);
+            else GoStep(2);
+        }
+
+        bool PreferEmbedPrimaryOnExportStep() {
+            if (project == null || project.CadPages == null || project.CadPages.Count == 0) return false;
+            string src = (project.SourceWorkbookPath ?? "").Trim();
+            return src.Length > 0 && File.Exists(src);
         }
 
         void OnFooterPrimaryClick() {
             if (currentStep == 0) GoStep(1);
             else if (currentStep == 1) GoStep(2);
+            else if (currentStep == 2) GoStep(3);
+            else if (PreferEmbedPrimaryOnExportStep()) EmbedIntoSourceWorkbook(this);
             else QuickExportXlsxDirect(this);
         }
 
@@ -1086,12 +1144,24 @@ namespace TianGongCadSuite {
             int fieldMiss = audit.Issues.Count(i =>
                 i.RuleCode == "CYL_FIELD" || i.RuleCode == "VALVE_FIELD" || i.RuleCode == "CSEN_FIELD"
                 || i.RuleCode == "GSEN_FIELD" || i.RuleCode == "OTHER_FIELD");
-            int unboundPrimary = project.Records.Count(r => {
-                string c = LineupTableData.Category(r.Category);
-                return (c == "气缸" || c == "普通传感器" || c == "其他电气件") && string.IsNullOrEmpty(r.ReferenceKey);
-            });
+            int unboundPrimary = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(project, r) && string.IsNullOrEmpty(r.ReferenceKey));
 
-            if (islands.Count > 0 && project.Records.Count(r => BomCategories.Contains(LineupTableData.Category(r.Category))) == 0) {
+            bool hasImportedWorkbook = !string.IsNullOrWhiteSpace(project.SourceWorkbookPath);
+            int cadPageCount = project.CadPages == null ? 0 : project.CadPages.Count;
+
+            if (hasImportedWorkbook && unboundPrimary > 0 && app != null) {
+                guideBanner.Fill = Ui.AccentSoft;
+                guideText.ForeColor = Ui.Accent;
+                guideText.Text = "已导入 Lineup 清单（" + project.Records.Count + " 条）：还有 " + unboundPrimary + " 个主器件待标记 3D，进入「② 标记模型」贴边点选即可自动标箭头！";
+                guideActionBtn.Text = "去标记 CAD 模型 →";
+                guideAction = () => GoStep(1);
+            } else if (hasImportedWorkbook && cadPageCount == 0) {
+                guideBanner.Fill = Ui.OkSoft;
+                guideText.ForeColor = Ui.Ok;
+                guideText.Text = "3D 模型已就绪！进入「③ 截图标箭头」截取 CAD 画面并自动画好红色箭头。";
+                guideActionBtn.Text = "去截图标箭头 →";
+                guideAction = () => GoStep(2);
+            } else if (islands.Count > 0 && project.Records.Count(r => BomCategories.Contains(LineupTableData.Category(r.Category))) == 0) {
                 guideBanner.Fill = Ui.AccentSoft;
                 guideText.ForeColor = Ui.Accent;
                 guideText.Text = "阀岛 " + islands[0].Key + " 已就绪！点右侧「+ 添加气缸」自动配齐阀片与 H/W，或先批量铺设阀片 / 预留位。";
@@ -1103,24 +1173,24 @@ namespace TianGongCadSuite {
                 guideText.Text = "下一步建议：有 " + missPairCyls.Count + " 个气缸还没配齐阀片或 H/W 传感器，点右侧按钮一键自动补齐。";
                 guideActionBtn.Text = "一键补齐阀片与 H/W";
                 guideAction = AutoCompleteValvesAndSensors;
-            } else if (fieldMiss > 0) {
-                guideBanner.Fill = Ui.WarnSoft;
-                guideText.ForeColor = Ui.Warn;
-                guideText.Text = "下一步建议：还有 " + fieldMiss + " 处必填字段待补充（淡黄格子），选中直接打字输入，双击「型号」从库中挑。";
-                guideActionBtn.Text = "查看缺漏明细 →";
-                guideAction = () => GoStep(2);
             } else if (unboundPrimary > 0 && app != null) {
                 guideBanner.Fill = Ui.AccentSoft;
                 guideText.ForeColor = Ui.Accent;
-                guideText.Text = "小提示：有 " + unboundPrimary + " 个主器件尚未关联三维模型，去 CAD 点选绑定后可自动标位置图。";
-                guideActionBtn.Text = "去 CAD 连续绑定";
-                guideAction = () => StartContinuous("bind");
+                guideText.Text = "下一步建议：有 " + unboundPrimary + " 个主器件尚未标记三维模型，去「② 标记模型」贴边点选后可自动标位置图。";
+                guideActionBtn.Text = "去标记 CAD 模型 →";
+                guideAction = () => GoStep(1);
+            } else if (fieldMiss > 0) {
+                guideBanner.Fill = Ui.WarnSoft;
+                guideText.ForeColor = Ui.Warn;
+                guideText.Text = "提示：还有 " + fieldMiss + " 处必填字段待补充（淡黄格子），也可直接进「③ 截图标箭头」或「④ 导出」。";
+                guideActionBtn.Text = "去截图标箭头 →";
+                guideAction = () => GoStep(2);
             } else {
                 guideBanner.Fill = Ui.OkSoft;
                 guideText.ForeColor = Ui.Ok;
-                guideText.Text = "✓ 清单已整理齐全！选中任意格子可直接打字修改，现在可以进入下一步标位置图或直接导出。";
-                guideActionBtn.Text = "去标位置图 →";
-                guideAction = () => GoStep(1);
+                guideText.Text = "✓ 清单已整理齐全！现在可以进入「③ 截图标箭头」或「④ 导出」。";
+                guideActionBtn.Text = "去截图标箭头 →";
+                guideAction = () => GoStep(2);
             }
             Ui.FitButton(guideActionBtn);
             var host = guideActionBtn.Parent;
@@ -1137,23 +1207,23 @@ namespace TianGongCadSuite {
             var host = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Visible = false, AutoScroll = true };
             var inner = new Panel { BackColor = Color.White };
             var title = new Label {
-                Text = "开始制作本装配的 Lineup 清单",
+                Text = "Lineup 模型标记与位置图出图",
                 Font = Ui.F12B, ForeColor = Ui.Text, BackColor = Color.White,
                 AutoSize = false, TextAlign = ContentAlignment.MiddleCenter,
                 Dock = DockStyle.Top, Height = Ui.S(34)
             };
             var flowChip = new RoundBox {
-                Dock = DockStyle.Top, Height = Ui.S(34), Fill = Ui.Rail, Radius = Ui.S(8), Padding = Ui.SPad(12, 0, 12, 0)
+                Dock = DockStyle.Top, Height = Ui.S(34), Fill = Ui.AccentSoft, Radius = Ui.S(8), Padding = Ui.SPad(12, 0, 12, 0)
             };
             var flowLbl = new Label {
-                Text = "推荐流程：  ① 先建阀岛并加气缸/阀片（自动配 H/W）   →   ② 补充 SE 传感器与 E 电气件   →   ③ 标 CAD 位置图并一键导出",
-                Font = Ui.F8, ForeColor = Ui.Text2, BackColor = Color.Transparent,
+                Text = "四步完成：  ① 导入 Lineup 表格   →   ② 标记 CAD 模型   →   ③ 截图自动画箭头   →   ④ 导出 / 嵌回原表",
+                Font = Ui.F8, ForeColor = Ui.Accent, BackColor = Color.Transparent,
                 Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true
             };
             flowChip.Controls.Add(flowLbl);
 
             var sub = new Label {
-                Text = "先选一种最顺手的方式开始（正向先搭阀岛、或直接从三维扫描/点选均可）：",
+                Text = "推荐直接导入已有 Lineup 表格（支持公司透明加密 .xlsx / .xlsm / .xls），也可从零新建清单：",
                 Font = Ui.F9, ForeColor = Ui.Muted, BackColor = Color.White,
                 AutoSize = false, TextAlign = ContentAlignment.MiddleCenter,
                 Dock = DockStyle.Top, Height = Ui.S(34)
@@ -1175,24 +1245,24 @@ namespace TianGongCadSuite {
                 return c;
             };
 
-            var c1 = makeCard("① 先建阀岛 (Y1)", "手动搭气动框架，加气缸自动配阀片与 H/W", "+ 新建阀岛 (Y1)", true, () => {
+            var c1 = makeCard("① 导入 Lineup 表格（推荐）", "支持明文/公司加密 .xlsx / .xlsm / .xls，导入后直接去标记 3D", "导入 Lineup 表格…", true, ImportXlsxDialog);
+            var c2 = makeCard("② 从剪贴板粘贴清单", "在 WPS/Excel 复制 LineUP第二版_BOM 后直接粘贴导入", "粘贴清单开始", false, () => ImportText(ClipboardUtil.GetText(), '\t'));
+            var c3 = makeCard("③ 自动扫描装配", "自动识别三维里的气缸、阀岛与传感器并建表", "扫描当前装配", false, ScanAssemblyDialog);
+            var c4 = makeCard("④ 从零新建阀岛 (Y1)", "手动搭气动框架，加气缸自动配阀片与 H/W", "+ 新建阀岛 (Y1)", false, () => {
                 activeViewMode = 0;
                 if (pneumaticPanel != null) pneumaticPanel.OpenCreateIslandDialog();
             });
-            var c2 = makeCard("② 自动扫描装配", "一键识别三维里的气缸、阀岛与传感器", "扫描当前装配", false, ScanAssemblyDialog);
-            var c3 = makeCard("③ 在 CAD 点选加入", "在三维里点哪个零件就录入哪个", "开始点选零件", false, () => StartContinuous("add"));
-            var c4 = makeCard("④ 导入本地 / 加密表格", "导入公司加密 Lineup 表，标完图可直接嵌回原表", "导入加密 Excel…", false, ImportXlsxDialog);
             var emptyCards = new[] { c1, c2, c3, c4 };
             cardsRow.Controls.AddRange(emptyCards);
 
             var linkRow = new FlowLayoutPanel { Dock = DockStyle.Top, Height = Ui.S(38), WrapContents = false, BackColor = Color.White };
-            var lOr = new Label { Text = "或者直接新增：", AutoSize = true, ForeColor = Ui.Muted, Font = Ui.F8, Margin = Ui.SPad(0, 7, 2, 0) };
+            var lOr = new Label { Text = "或者手工录入：", AutoSize = true, ForeColor = Ui.Muted, Font = Ui.F8, Margin = Ui.SPad(0, 7, 2, 0) };
             var bAddSe = Ui.Small("+ 普通传感器 (SE01)");
             var bAddE = Ui.Small("+ 其他电气件 (E01)"); ((FlatButton)bAddE).SetFore(Ui.Text2);
-            var bPaste = Ui.Small("从剪贴板粘贴清单"); ((FlatButton)bPaste).SetFore(Ui.Text2);
+            var bPaste = Ui.Small("在 CAD 点选加入"); ((FlatButton)bPaste).SetFore(Ui.Text2);
             bAddSe.Click += (s, e) => Try(() => AddRecordAndOpenMode("普通传感器", 1));
             bAddE.Click += (s, e) => Try(() => AddRecordAndOpenMode("其他电气件", 2));
-            bPaste.Click += (s, e) => Try(() => ImportText(ClipboardUtil.GetText(), '\t'));
+            bPaste.Click += (s, e) => Try(() => StartContinuous("add"));
             linkRow.Controls.AddRange(new Control[] { lOr, bAddSe, bAddE, bPaste });
 
             inner.Controls.Add(linkRow);
@@ -1445,8 +1515,28 @@ namespace TianGongCadSuite {
         }
 
         Action ResolveLineupShortcut(Keys keyData) {
-            if (keyData == (Keys.Control | Keys.F)) return () => { if (search.Visible && search.CanFocus) { search.Focus(); search.SelectAll(); } };
-            if (keyData == (Keys.Control | Keys.S)) return () => { Try(SaveDraft); };
+            if (keyData == (Keys.Control | Keys.F)) {
+                return () => {
+                    if (currentStep == 0 && search.Visible && search.CanFocus) { search.Focus(); search.SelectAll(); }
+                    else if (currentStep == 1 && modelMarkPanel != null) modelMarkPanel.FocusSearchBox();
+                    else if (currentStep == 2 && cadStudio != null) cadStudio.FocusSearchBox();
+                };
+            }
+            if (keyData == (Keys.Control | Keys.S)) {
+                return () => Try(() => {
+                    if (currentStep == 2 && cadStudio != null) cadStudio.FlushPendingSave();
+                    if (currentStep == 3 && exportPanel != null) exportPanel.CommitMetadataIfChanged();
+                    SaveDraft(false);
+                });
+            }
+            if (currentStep != 0) {
+                if (ActiveControl is TextBoxBase) return null;
+                if (keyData == (Keys.Control | Keys.Z)) return () => { Try(Undo); };
+                if (currentStep == 1 && keyData == Keys.P && modelMarkPanel != null && modelMarkPanel.Visible) {
+                    return () => { modelMarkPanel.AutoWatchEnabled = !modelMarkPanel.AutoWatchEnabled; };
+                }
+                return null;
+            }
             if (activeViewMode == 0 && pneumaticPanel != null && pneumaticPanel.Visible) {
                 if (pneumaticPanel.IsEditing || ActiveControl is TextBoxBase) return null;
                 if (keyData == (Keys.Alt | Keys.Up)) return () => { Try(() => MoveRows(-1)); };
@@ -1470,6 +1560,8 @@ namespace TianGongCadSuite {
             if (keyData == Keys.Delete && grid.ContainsFocus) return () => { Try(ClearSelectedCells); };
             return null;
         }
+
+        internal Action ResolveLineupShortcutForTest(Keys keyData) { return ResolveLineupShortcut(keyData); }
 
         void Button(FlowLayoutPanel p, string title, Action action) {
             var b = title.StartsWith("加入", StringComparison.Ordinal) || title == "绑定并下一条"
@@ -1530,6 +1622,13 @@ namespace TianGongCadSuite {
         internal int ActiveViewMode { get { return activeViewMode; } }
         internal Button ModelLibraryButton { get { return modelLibraryBtn; } }
         internal LineupModelCatalog CatalogForTest { get { return catalog; } }
+        internal LineupModelMarkPanel ModelMarkView { get { return modelMarkPanel; } }
+        internal LineupCadStudioPanel CadStudioView { get { return cadStudio; } }
+        internal LineupExportPanel ExportView { get { return exportPanel; } }
+        internal int CurrentStepIndex { get { return currentStep; } }
+        internal bool MarkDockMode { get { return markDockMode; } }
+        internal bool FloatingCaptureMode { get { return floatingCaptureMode; } }
+
         internal void SetCategory(string value) {
             // 兼容既有测试与脚本：程序化切类目时确保切换到 BOM 总表并让底层总表可见可编辑
             if (activeViewMode != 3) activeViewMode = 3;
@@ -1731,6 +1830,44 @@ namespace TianGongCadSuite {
             if (learnModels) LearnAfterSave();
         }
 
+        // 步骤②「标记模型」专用极速通道：仅落盘、压入撤销栈、增量同步「关联模型」列与步骤②徽标，
+        // 避免每点选一次 3D 模型就重建整张 BOM 表/气动树并全量执行 64 条规范自检
+        void CommitMarkBinding(LineupProject next, string focusId, string message) {
+            EnsureFile();
+            var before = project == null ? null : LineupEntry.Clone(project);
+            next.Save(store);
+            if (before != null) undo.Push(before);
+            project = next;
+            dirty = false;
+            pneumaticDirty = true;
+            loading = true;
+            try {
+                if (next.Records != null) {
+                    foreach (var r in next.Records) {
+                        if (r == null || string.IsNullOrEmpty(r.Id)) continue;
+                        DataRow row;
+                        if (!dataRowById.TryGetValue(r.Id, out row)) continue;
+                        string val = string.Join(" / ", r.InstancePath ?? new string[0]);
+                        if (!string.Equals(Convert.ToString(row["关联模型"]), val, StringComparison.Ordinal))
+                            row["关联模型"] = val;
+                    }
+                }
+            } finally {
+                loading = false;
+            }
+            if (btnUndoFooter != null) btnUndoFooter.Enabled = undo.Count > 0;
+            if (stepPills[1] != null) {
+                int primTotal = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(project, r));
+                int primBound = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(project, r) && !string.IsNullOrEmpty(r.ReferenceKey));
+                string markBadge = primTotal == 0 ? "" : (primBound + "/" + primTotal);
+                stepPills[1].SetState(currentStep == 1, primTotal > 0 && primBound == primTotal, false, markBadge);
+                LayoutTopStepBar();
+            }
+            int total = project.Records.Count(r => BomCategories.Contains(LineupTableData.Category(r.Category)));
+            int bound = project.Records.Count(r => !string.IsNullOrEmpty(r.ReferenceKey));
+            status.Text = message + " · BOM 共 " + total + " 项（已绑 3D " + bound + " 项）";
+        }
+
         // 位置图页点选与抬头元数据保存专用轻量通道：只落盘并刷新顶栏徽标，不重建 BOM/气动树，不读写型号库
         void CommitLightFileOnly(LineupProject next, string message) {
             EnsureFile();
@@ -1848,8 +1985,9 @@ namespace TianGongCadSuite {
         }
 
         internal void ImportXlsx(string xlsxPath) {
-            Ensure();
-            var batch = LineupXlsxReader.Read(xlsxPath);
+            EnsureFile();
+            List<string> mergedDups;
+            var batch = LineupXlsxReader.ReadForWorkflow(xlsxPath, out mergedDups);
             var next = Snapshot();
             string prevSrc = (next.SourceWorkbookPath ?? "").Trim();
             string fullXlsx = Path.GetFullPath(xlsxPath);
@@ -1860,25 +1998,33 @@ namespace TianGongCadSuite {
             }
             var sync = LineupWorkflowOps.SyncImport(next, batch, fullXlsx);
 
+            string dupNote = mergedDups != null && mergedDups.Count > 0
+                ? "（原表含 " + mergedDups.Count + " 个重复编号：" + string.Join("、", mergedDups.Take(3).ToArray()) + (mergedDups.Count > 3 ? " 等" : "") + "，已自动合并保留首条，未改动原表）"
+                : "";
             string statusMsg;
             if (sync.WasEmptyProject) {
+                // 导入本地表格后切到 BOM 总表视图，用户切回「① 导入清单」时能直接对照全部 5 类清单
+                activeViewMode = 3;
                 statusMsg = "已从 Excel 导入 " + batch.Records.Count + " 条记录"
                     + (sync.ImportedLogsCount > 0 ? "、" + sync.ImportedLogsCount + " 条更新日志" : "")
-                    + (sync.CapturedBaseline ? "（已关联原表，标完图可直接嵌回）" : "");
+                    + (sync.CapturedBaseline ? "（已关联原表，标完图可直接嵌回）" : "")
+                    + dupNote;
             } else {
                 statusMsg = "已同步原表：更新 " + sync.UpdatedCount + " 条 · 新增 " + sync.AddedCount + " 条"
                     + (sync.RemovedCount > 0 ? " · 移除 " + sync.RemovedCount + " 条" : "")
                     + "（保留 " + sync.Preserved3DCount + " 项 3D 绑定"
-                    + (sync.PreservedCadPointsCount > 0 ? "、" + sync.PreservedCadPointsCount + " 处位置图箭头" : "") + "）";
+                    + (sync.PreservedCadPointsCount > 0 ? "、" + sync.PreservedCadPointsCount + " 处位置图箭头" : "") + "）"
+                    + dupNote;
             }
-            Commit(next, null, statusMsg, true);
+            CommitFileOnly(next, null, statusMsg, true);
             if (entryPrefix != null && !string.IsNullOrWhiteSpace(project.NumberPrefix)) {
                 entryPrefix.Text = project.NumberPrefix;
                 entryIsland.Value = Math.Min(9999, Math.Max(1, project.ActiveIsland));
             }
             category.SelectedIndex = 0;
-            if (currentStep == 1 && cadStudio != null) cadStudio.SyncFromProject(true);
-            else if (currentStep == 2 && exportPanel != null) exportPanel.RefreshFromProject();
+            if (currentStep == 1 && modelMarkPanel != null) modelMarkPanel.SyncFromProject(null);
+            else if (currentStep == 2 && cadStudio != null) cadStudio.SyncFromProject(true);
+            else if (currentStep == 3 && exportPanel != null) exportPanel.RefreshFromProject();
             RefreshEmbedFooterButtons();
             ShowToast(statusMsg, Ui.Ok, "撤销", (s, e) => Try(Undo));
         }
@@ -2161,8 +2307,10 @@ namespace TianGongCadSuite {
         internal void Undo() {
             if (saver != null) saver.Stop();
             StopContinuous();
+            // 若步骤③画布有 450ms 防抖内的待落盘拖动修改，必须先刷盘压栈再撤销，防止 SyncFromProject 反向覆盖刚撤回的结果
+            if (currentStep == 2 && cadStudio != null) cadStudio.FlushPendingSave();
             if (undo.Count == 0) return;
-            Ensure();
+            if (currentStep == 0) Ensure(); else EnsureFile();
             var previous = undo.Peek();
             LineupTableData.RejectDuplicates(previous.Records);
             previous.Save(store);
@@ -2172,8 +2320,14 @@ namespace TianGongCadSuite {
             modelFieldEdited = false;
             Reload(null);
             RefreshEntryParents();
-            if (currentStep == 1 && cadStudio != null) cadStudio.SyncFromProject(true);
-            else if (currentStep == 2 && exportPanel != null) exportPanel.RefreshFromProject();
+            if (currentStep == 1 && modelMarkPanel != null) {
+                modelMarkPanel.SyncFromProject(null);
+                modelMarkPanel.RefreshHighlightAfterExternalChange();
+            } else if (currentStep == 2 && cadStudio != null) {
+                cadStudio.SyncFromProject(true);
+            } else if (currentStep == 3 && exportPanel != null) {
+                exportPanel.RefreshFromProject();
+            }
             UpdateStatus("已撤销上一步操作");
         }
 
@@ -2194,13 +2348,18 @@ namespace TianGongCadSuite {
             highlight.Color = 0x00FFFF;
             highlight.AddItem(LineupCad.HighlightTarget(resolved));
             highlight.Draw();
-            double x, y, z, u, v, w;
-            target.Range(out x, out y, out z, out u, out v, out w);
-            double p = Math.Max(Math.Max(u - x, v - y), w - z) * .15 + .001;
-            dynamic view = ((dynamic)app.ActiveWindow).View;
-            view.RangeZoomCamera(x - p, y - p, z - p, u + p, v + p, w + p);
-            view.Update();
-            status.Text = "已在 CAD 中定位：" + target.Name;
+            bool targetVisible = LineupLocation.IsTargetVisible(resolved);
+            try {
+                double x, y, z, u, v, w;
+                target.Range(out x, out y, out z, out u, out v, out w);
+                double p = Math.Max(Math.Max(u - x, v - y), w - z) * .15 + .001;
+                dynamic view = ((dynamic)app.ActiveWindow).View;
+                view.RangeZoomCamera(x - p, y - p, z - p, u + p, v + p, w + p);
+                view.Update();
+            } catch { }
+            status.Text = targetVisible
+                ? ("已在 CAD 中定位：" + target.Name)
+                : ("已在 CAD 中定位：" + target.Name + "（该模型当前处于隐藏状态，可在装配树显示后查看）");
         }
 
         void ClearHighlight() {

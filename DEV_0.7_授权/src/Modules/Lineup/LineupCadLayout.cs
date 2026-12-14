@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace TianGongCadSuite {
     public struct LineupCellAnchor {
@@ -110,6 +111,87 @@ namespace TianGongCadSuite {
             };
         }
 
+        static readonly Regex SensorSuffixRx = new Regex(@"^(.+?)([HWM][0-9]*)$", RegexOptions.IgnoreCase);
+
+        sealed class PointCluster {
+            public string Key = "";
+            public double AnchorX;
+            public double AnchorY;
+            public bool IsOk;
+            public string ForcedSide = "";
+            public List<LineupLocationPoint> Members = new List<LineupLocationPoint>();
+        }
+
+        static string DetectParentCylinderNumber(LineupLocationPoint pt, IDictionary<string, LineupRecord> byId, IDictionary<string, LineupRecord> byNum) {
+            if (pt == null) return "";
+            var rec = ResolveRecord(pt, byId, byNum);
+            string cat = rec != null ? LineupTableData.Category(rec.Category) : LineupTableData.Category(pt.Category);
+            if (cat != "气缸传感器" && !string.Equals(pt.Method, "3d-parent-cylinder", StringComparison.OrdinalIgnoreCase)) return "";
+            string num = (rec != null && !string.IsNullOrWhiteSpace(rec.Number)) ? rec.Number.Trim() : (pt.Number ?? "").Trim();
+            if (num.Length == 0) return "";
+            var m = SensorSuffixRx.Match(num);
+            return m.Success ? m.Groups[1].Value.Trim().TrimEnd('-', '_').Trim() : "";
+        }
+
+        static List<PointCluster> BuildClusters(
+            IList<LineupLocationPoint> pts,
+            IDictionary<string, LineupRecord> byId,
+            IDictionary<string, LineupRecord> byNum) {
+            var clusters = new List<PointCluster>();
+            if (pts == null || pts.Count == 0) return clusters;
+
+            // 先索引本页所有已识别的气缸点（按编号）
+            var cylClusterByNum = new Dictionary<string, PointCluster>(StringComparer.OrdinalIgnoreCase);
+            var pointToCluster = new Dictionary<LineupLocationPoint, PointCluster>();
+
+            foreach (var pt in pts) {
+                if (pt == null) continue;
+                var rec = ResolveRecord(pt, byId, byNum);
+                string cat = rec != null ? LineupTableData.Category(rec.Category) : LineupTableData.Category(pt.Category);
+                string num = (rec != null && !string.IsNullOrWhiteSpace(rec.Number)) ? rec.Number.Trim() : (pt.Number ?? "").Trim();
+                if (cat == "气缸" && num.Length > 0 && pt.State == "ok" && !cylClusterByNum.ContainsKey(num)) {
+                    var cl = new PointCluster {
+                        Key = "CYL:" + num,
+                        AnchorX = pt.X,
+                        AnchorY = pt.Y,
+                        IsOk = true,
+                        ForcedSide = (pt.Side ?? "").Trim().ToLowerInvariant()
+                    };
+                    cl.Members.Add(pt);
+                    cylClusterByNum[num] = cl;
+                    pointToCluster[pt] = cl;
+                    clusters.Add(cl);
+                }
+            }
+
+            // 将与气缸同页且未手工指定冲突分栏的 H/W/M 传感器归入所属气缸簇，避免相邻两支气缸的磁开互相穿插导致红线交叉
+            foreach (var pt in pts) {
+                if (pt == null || pointToCluster.ContainsKey(pt)) continue;
+                string side = (pt.Side ?? "").Trim().ToLowerInvariant();
+                if (pt.State == "ok") {
+                    string parentNum = DetectParentCylinderNumber(pt, byId, byNum);
+                    PointCluster parentCl;
+                    if (parentNum.Length > 0 && cylClusterByNum.TryGetValue(parentNum, out parentCl)
+                        && (string.IsNullOrEmpty(side) || side == parentCl.ForcedSide)) {
+                        parentCl.Members.Add(pt);
+                        pointToCluster[pt] = parentCl;
+                        continue;
+                    }
+                }
+                var single = new PointCluster {
+                    Key = "PT:" + (pt.Id ?? pt.Number ?? ""),
+                    AnchorX = pt.X,
+                    AnchorY = pt.Y,
+                    IsOk = pt.State == "ok",
+                    ForcedSide = side
+                };
+                single.Members.Add(pt);
+                pointToCluster[pt] = single;
+                clusters.Add(single);
+            }
+            return clusters;
+        }
+
         public static LineupCadPagePlan Solve(
             LineupCadPage page,
             int pageStartRow1Based,
@@ -118,29 +200,54 @@ namespace TianGongCadSuite {
             IDictionary<string, int> bomRowByNum) {
 
             var pts = (page != null && page.Points != null) ? page.Points : new List<LineupLocationPoint>();
-            var left = new List<LineupLocationPoint>();
-            var right = new List<LineupLocationPoint>();
+            var clusters = BuildClusters(pts, recordsById, recordsByNum);
+            var leftClusters = new List<PointCluster>();
+            var rightClusters = new List<PointCluster>();
+            var centerClusters = new List<PointCluster>();
+            var unresolvedClusters = new List<PointCluster>();
 
-            // 1. 按左右侧划分：尊重手工指定 Side，否则 X < 0.5 放左栏，X >= 0.5 放右栏；未识别点均匀分配到较少一侧
-            foreach (var pt in pts) {
-                string side = (pt.Side ?? "").Trim().ToLowerInvariant();
-                if (side == "left") left.Add(pt);
-                else if (side == "right") right.Add(pt);
-                else if (pt.State == "ok") {
-                    if (pt.X < 0.5) left.Add(pt); else right.Add(pt);
+            int leftCount = 0, rightCount = 0;
+
+            // 1. 按簇划分左右栏：尊重手工指定 Side；明确靠左(<0.42)/靠右(>0.58)直接归边；居中区(0.42..0.58)按 X 顺位从两端均衡分配，避免一侧拥挤且零交叉
+            foreach (var cl in clusters) {
+                if (cl.ForcedSide == "left") { leftClusters.Add(cl); leftCount += cl.Members.Count; }
+                else if (cl.ForcedSide == "right") { rightClusters.Add(cl); rightCount += cl.Members.Count; }
+                else if (!cl.IsOk) { unresolvedClusters.Add(cl); }
+                else if (cl.AnchorX < 0.42) { leftClusters.Add(cl); leftCount += cl.Members.Count; }
+                else if (cl.AnchorX > 0.58) { rightClusters.Add(cl); rightCount += cl.Members.Count; }
+                else { centerClusters.Add(cl); }
+            }
+
+            centerClusters.Sort((a, b) => {
+                int c = a.AnchorX.CompareTo(b.AnchorX);
+                return c != 0 ? c : a.AnchorY.CompareTo(b.AnchorY);
+            });
+            int ciL = 0, ciR = centerClusters.Count - 1;
+            while (ciL <= ciR) {
+                if (leftCount < rightCount || (leftCount == rightCount && centerClusters[ciL].AnchorX < 0.5)) {
+                    var cl = centerClusters[ciL++];
+                    leftClusters.Add(cl);
+                    leftCount += cl.Members.Count;
                 } else {
-                    if (left.Count <= right.Count) left.Add(pt); else right.Add(pt);
+                    var cl = centerClusters[ciR--];
+                    rightClusters.Add(cl);
+                    rightCount += cl.Members.Count;
                 }
             }
-
-            // 若单侧严重超出默认行数（38）而另一侧有富余，仅把未手工锁定的居中点适当均衡
-            int maxSide = Math.Max(left.Count, right.Count);
-            if (maxSide > DefaultDataRows && Math.Min(left.Count, right.Count) < DefaultDataRows) {
-                if (left.Count > right.Count) Rebalance(left, right, true);
-                else Rebalance(right, left, false);
+            foreach (var cl in unresolvedClusters) {
+                if (leftCount <= rightCount) { leftClusters.Add(cl); leftCount += cl.Members.Count; }
+                else { rightClusters.Add(cl); rightCount += cl.Members.Count; }
             }
 
-            int dataRows = Math.Max(DefaultDataRows, Math.Max(left.Count, right.Count) + 2);
+            // 若单侧仍严重超出默认行数（38）而另一侧有富余，仅把未手工锁定的最居中簇均衡过去
+            if (Math.Max(leftCount, rightCount) > DefaultDataRows && Math.Min(leftCount, rightCount) < DefaultDataRows) {
+                if (leftCount > rightCount) RebalanceClusters(leftClusters, rightClusters, true);
+                else RebalanceClusters(rightClusters, leftClusters, false);
+            }
+
+            leftCount = leftClusters.Sum(c => c.Members.Count);
+            rightCount = rightClusters.Sum(c => c.Members.Count);
+            int dataRows = Math.Max(DefaultDataRows, Math.Max(leftCount, rightCount) + 2);
             int totalRows = 3 + dataRows;
 
             // 2. 计算图片在 D..I × DataRows 区域内等比居中矩形
@@ -177,19 +284,19 @@ namespace TianGongCadSuite {
                 ImageTo = ToAnchor(imgL + imgW, imgT + imgH, pageStartRow1Based, totalRows)
             };
 
-            // 3. 左右两侧各自按 Y 坐标升序排序，做无交叉单调行分配
-            LayoutSide(plan, left, "left", recordsById, recordsByNum, bomRowByNum);
-            LayoutSide(plan, right, "right", recordsById, recordsByNum, bomRowByNum);
+            // 3. 左右两侧各自按簇 Y 坐标升序排序（簇内按 H/缸/W 顺序紧邻排列），做无交叉单调行分配
+            LayoutSide(plan, leftClusters, "left", recordsById, recordsByNum, bomRowByNum);
+            LayoutSide(plan, rightClusters, "right", recordsById, recordsByNum, bomRowByNum);
             return plan;
         }
 
-        static void Rebalance(List<LineupLocationPoint> heavy, List<LineupLocationPoint> light, bool heavyIsLeft) {
-            while (heavy.Count > DefaultDataRows && light.Count < DefaultDataRows) {
-                LineupLocationPoint candidate = null;
-                foreach (var p in heavy) {
-                    if (!string.IsNullOrEmpty(p.Side)) continue;
-                    if (candidate == null) candidate = p;
-                    else if (heavyIsLeft ? p.X > candidate.X : p.X < candidate.X) candidate = p;
+        static void RebalanceClusters(List<PointCluster> heavy, List<PointCluster> light, bool heavyIsLeft) {
+            while (heavy.Sum(c => c.Members.Count) > DefaultDataRows && light.Sum(c => c.Members.Count) < DefaultDataRows) {
+                PointCluster candidate = null;
+                foreach (var c in heavy) {
+                    if (!string.IsNullOrEmpty(c.ForcedSide)) continue;
+                    if (candidate == null) candidate = c;
+                    else if (heavyIsLeft ? c.AnchorX > candidate.AnchorX : c.AnchorX < candidate.AnchorX) candidate = c;
                 }
                 if (candidate == null) break;
                 heavy.Remove(candidate);
@@ -199,44 +306,44 @@ namespace TianGongCadSuite {
 
         static void LayoutSide(
             LineupCadPagePlan plan,
-            List<LineupLocationPoint> points,
+            List<PointCluster> clusters,
             string side,
             IDictionary<string, LineupRecord> recordsById,
             IDictionary<string, LineupRecord> recordsByNum,
             IDictionary<string, int> bomRowByNum) {
 
-            if (points.Count == 0) return;
+            if (clusters.Count == 0) return;
 
-            // 稳定排序：已识别点按 Y 升序（同 Y 按靠近边缘优先），未识别点排在底部
-            var ordered = points
-                .OrderBy(p => p.State == "ok" ? 0 : 1)
-                .ThenBy(p => p.State == "ok" ? p.Y : 2.0)
-                .ThenBy(p => side == "left" ? p.X : -p.X)
+            // 稳定排序：已识别簇按主锚点 Y 升序（同 Y 按靠近边缘优先），簇内各成员按自身 Y 升序紧邻排列，杜绝不同气缸磁开交叉
+            var orderedClusters = clusters
+                .OrderBy(c => c.IsOk ? 0 : 1)
+                .ThenBy(c => c.IsOk ? c.AnchorY : 2.0)
+                .ThenBy(c => side == "left" ? c.AnchorX : -c.AnchorX)
                 .ToList();
+
+            var ordered = new List<LineupLocationPoint>();
+            var clusterRanges = new List<int[]>(orderedClusters.Count); // [startIdx, count]
+            foreach (var cl in orderedClusters) {
+                int startIdx = ordered.Count;
+                foreach (var m in cl.Members.OrderBy(p => p.State == "ok" ? p.Y : 2.0).ThenBy(p => p.Number ?? "", StringComparer.OrdinalIgnoreCase)) {
+                    ordered.Add(m);
+                }
+                clusterRanges.Add(new[] { startIdx, ordered.Count - startIdx });
+            }
 
             int n = ordered.Count;
             int minRow = plan.DataStartRow;
             int maxRow = plan.DataEndRow;
-            int[] ideal = new int[n];
             long rowH = RowHeightEmu(3);
             long pageDataTop = RowTopEmu(3);
-
-            for (int i = 0; i < n; i++) {
-                var p = ordered[i];
-                if (p.State == "ok") {
-                    long targetY = plan.ImageTopEmu + (long)Math.Round(Clamp01(p.Y) * plan.ImageHeightEmu);
-                    int offset = (int)Math.Round((targetY - pageDataTop - rowH / 2.0) / (double)rowH);
-                    ideal[i] = Math.Max(minRow, Math.Min(maxRow, minRow + offset));
-                } else {
-                    ideal[i] = maxRow;
-                }
-            }
-
-            // 单调无重叠行求解：保证 assigned[0] < assigned[1] < ... < assigned[n-1]，且尽量贴近 ideal[i]
-            int[] assigned = SolveMonotonicRows(ideal, minRow, maxRow);
-
-            // 箭头方向：从三维图上的器件落点指向两侧编号单元格（左栏终点 = C 列右缘即 col 3；右栏终点 = J 列左缘即 col 9）
             long cellEdgeX = side == "left" ? ColLeftEmu(ImageFirstCol) : ColLeftEmu(ImageLastColExcl);
+
+            // 单调无重叠行求解 + 簇级 2-opt/重插几何交叉消除：
+            // 既保持每个气缸+H/W 簇成员紧密相邻，又在数学上消除因 X 深度差异引起的真实 2D 箭头线段交叉（含非相邻交叉）
+            int[] assigned = SolveMonotonicRows(ComputeIdealRows(ordered, plan, minRow, maxRow, pageDataTop, rowH), minRow, maxRow);
+            if (orderedClusters.Count >= 2 && orderedClusters.Count <= 80) {
+                UncrossClusterOrder(orderedClusters, ordered, ref assigned, plan, cellEdgeX, minRow, maxRow, pageDataTop, rowH);
+            }
 
             for (int i = 0; i < n; i++) {
                 var pt = ordered[i];
@@ -282,6 +389,228 @@ namespace TianGongCadSuite {
                 }
                 plan.Callouts.Add(c);
             }
+        }
+
+        static int[] ComputeIdealRows(List<LineupLocationPoint> ordered, LineupCadPagePlan plan, int minRow, int maxRow, long pageDataTop, long rowH) {
+            int n = ordered.Count;
+            int[] ideal = new int[n];
+            for (int i = 0; i < n; i++) {
+                var p = ordered[i];
+                if (p.State == "ok") {
+                    long targetY = plan.ImageTopEmu + (long)Math.Round(Clamp01(p.Y) * plan.ImageHeightEmu);
+                    int offset = (int)Math.Round((targetY - pageDataTop - rowH / 2.0) / (double)rowH);
+                    ideal[i] = Math.Max(minRow, Math.Min(maxRow, minRow + offset));
+                } else {
+                    ideal[i] = maxRow;
+                }
+            }
+            return ideal;
+        }
+
+        static bool SegmentsProperlyIntersect(double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy) {
+            double d1 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
+            double d2 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
+            double d3 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            double d4 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+            return ((d1 > 1e-3 && d2 < -1e-3) || (d1 < -1e-3 && d2 > 1e-3))
+                && ((d3 > 1e-3 && d4 < -1e-3) || (d3 < -1e-3 && d4 > 1e-3));
+        }
+
+        static int CountOrderCrossings(List<LineupLocationPoint> ordered, int[] assigned, LineupCadPagePlan plan, long cellEdgeX) {
+            int n = ordered.Count;
+            var sx = new double[n];
+            var sy = new double[n];
+            var ey = new double[n];
+            var ok = new bool[n];
+            for (int i = 0; i < n; i++) {
+                var pt = ordered[i];
+                if (pt.State != "ok") continue;
+                ok[i] = true;
+                sx[i] = plan.ImageLeftEmu + Clamp01(pt.X) * plan.ImageWidthEmu;
+                sy[i] = plan.ImageTopEmu + Clamp01(pt.Y) * plan.ImageHeightEmu;
+                int rowOff = assigned[i] - plan.StartRow;
+                ey[i] = RowTopEmu(rowOff) + RowHeightEmu(rowOff) * 0.5;
+            }
+            int crossings = 0;
+            for (int i = 0; i < n; i++) {
+                if (!ok[i]) continue;
+                for (int j = i + 1; j < n; j++) {
+                    if (!ok[j]) continue;
+                    if (SegmentsProperlyIntersect(sx[i], sy[i], cellEdgeX, ey[i], sx[j], sy[j], cellEdgeX, ey[j])) {
+                        crossings++;
+                    }
+                }
+            }
+            return crossings;
+        }
+
+        static List<LineupLocationPoint> FlattenClusters(List<PointCluster> orderedClusters) {
+            var res = new List<LineupLocationPoint>();
+            foreach (var cl in orderedClusters) {
+                foreach (var m in cl.Members.OrderBy(p => p.State == "ok" ? p.Y : 2.0).ThenBy(p => p.Number ?? "", StringComparer.OrdinalIgnoreCase)) {
+                    res.Add(m);
+                }
+            }
+            return res;
+        }
+
+        static int ComputeIdealDisplacement(int[] assigned, int[] ideal) {
+            int sum = 0;
+            for (int i = 0; i < assigned.Length; i++) sum += Math.Abs(assigned[i] - ideal[i]);
+            return sum;
+        }
+
+        static List<KeyValuePair<int, int>> FindCrossingClusterPairs(
+            List<PointCluster> orderedClusters,
+            List<LineupLocationPoint> ordered,
+            int[] assigned,
+            LineupCadPagePlan plan,
+            long cellEdgeX,
+            int okClusterCount) {
+            int n = ordered.Count;
+            var ownerCluster = new int[n];
+            int pIdx = 0;
+            for (int ci = 0; ci < orderedClusters.Count; ci++) {
+                int cnt = orderedClusters[ci].Members.Count;
+                for (int k = 0; k < cnt && pIdx < n; k++) ownerCluster[pIdx++] = ci;
+            }
+            var sx = new double[n];
+            var sy = new double[n];
+            var ey = new double[n];
+            var ok = new bool[n];
+            for (int i = 0; i < n; i++) {
+                var pt = ordered[i];
+                if (pt.State != "ok" || ownerCluster[i] >= okClusterCount) continue;
+                ok[i] = true;
+                sx[i] = plan.ImageLeftEmu + Clamp01(pt.X) * plan.ImageWidthEmu;
+                sy[i] = plan.ImageTopEmu + Clamp01(pt.Y) * plan.ImageHeightEmu;
+                int rowOff = assigned[i] - plan.StartRow;
+                ey[i] = RowTopEmu(rowOff) + RowHeightEmu(rowOff) * 0.5;
+            }
+            var seen = new HashSet<long>();
+            var pairs = new List<KeyValuePair<int, int>>();
+            for (int i = 0; i < n; i++) {
+                if (!ok[i]) continue;
+                for (int j = i + 1; j < n; j++) {
+                    if (!ok[j]) continue;
+                    int c1 = ownerCluster[i], c2 = ownerCluster[j];
+                    if (c1 == c2) continue;
+                    if (SegmentsProperlyIntersect(sx[i], sy[i], cellEdgeX, ey[i], sx[j], sy[j], cellEdgeX, ey[j])) {
+                        int lo = Math.Min(c1, c2), hi = Math.Max(c1, c2);
+                        long key = ((long)lo << 32) | (uint)hi;
+                        if (seen.Add(key)) pairs.Add(new KeyValuePair<int, int>(lo, hi));
+                    }
+                }
+            }
+            return pairs;
+        }
+
+        static void UncrossClusterOrder(
+            List<PointCluster> orderedClusters,
+            List<LineupLocationPoint> ordered,
+            ref int[] assigned,
+            LineupCadPagePlan plan,
+            long cellEdgeX,
+            int minRow,
+            int maxRow,
+            long pageDataTop,
+            long rowH) {
+            int curCross = CountOrderCrossings(ordered, assigned, plan, cellEdgeX);
+            if (curCross == 0) return;
+
+            int okClusterCount = orderedClusters.Count(c => c.IsOk);
+            int[] curIdeal = ComputeIdealRows(ordered, plan, minRow, maxRow, pageDataTop, rowH);
+            int curDisp = ComputeIdealDisplacement(assigned, curIdeal);
+
+            for (int iter = 0; iter < 40 && curCross > 0; iter++) {
+                bool improved = false;
+                var crossPairs = FindCrossingClusterPairs(orderedClusters, ordered, assigned, plan, cellEdgeX, okClusterCount);
+                if (crossPairs.Count == 0) break;
+
+                // 优先针对实际发生交叉的簇对 (lo, hi) 尝试：直接交换、把 lo 插到 hi 后、把 hi 插到 lo 前（彻底跳出仅相邻交换的局部极小）
+                int bestCross = curCross;
+                int bestDisp = curDisp;
+                List<PointCluster> bestClusters = null;
+                List<LineupLocationPoint> bestOrdered = null;
+                int[] bestAssigned = null;
+
+                Action<List<PointCluster>> evalCandidate = candClusters => {
+                    var candOrdered = FlattenClusters(candClusters);
+                    var candIdeal = ComputeIdealRows(candOrdered, plan, minRow, maxRow, pageDataTop, rowH);
+                    var candAssigned = SolveMonotonicRows(candIdeal, minRow, maxRow);
+                    int candCross = CountOrderCrossings(candOrdered, candAssigned, plan, cellEdgeX);
+                    if (candCross < bestCross) {
+                        bestCross = candCross;
+                        bestDisp = ComputeIdealDisplacement(candAssigned, candIdeal);
+                        bestClusters = candClusters;
+                        bestOrdered = candOrdered;
+                        bestAssigned = candAssigned;
+                    } else if (candCross == bestCross && candCross < curCross) {
+                        int d = ComputeIdealDisplacement(candAssigned, candIdeal);
+                        if (d < bestDisp) {
+                            bestDisp = d;
+                            bestClusters = candClusters;
+                            bestOrdered = candOrdered;
+                            bestAssigned = candAssigned;
+                        }
+                    }
+                };
+
+                foreach (var pair in crossPairs) {
+                    int lo = pair.Key, hi = pair.Value;
+                    // 1. 直接交换 (lo, hi)
+                    var cSwap = new List<PointCluster>(orderedClusters);
+                    var tmp = cSwap[lo]; cSwap[lo] = cSwap[hi]; cSwap[hi] = tmp;
+                    evalCandidate(cSwap);
+                    if (bestCross == 0) break;
+
+                    if (hi - lo > 1) {
+                        // 2. 把 lo 移到 hi 后面
+                        var cMoveLo = new List<PointCluster>(orderedClusters);
+                        var itemLo = cMoveLo[lo];
+                        cMoveLo.RemoveAt(lo);
+                        cMoveLo.Insert(hi, itemLo);
+                        evalCandidate(cMoveLo);
+                        if (bestCross == 0) break;
+
+                        // 3. 把 hi 移到 lo 前面
+                        var cMoveHi = new List<PointCluster>(orderedClusters);
+                        var itemHi = cMoveHi[hi];
+                        cMoveHi.RemoveAt(hi);
+                        cMoveHi.Insert(lo, itemHi);
+                        evalCandidate(cMoveHi);
+                        if (bestCross == 0) break;
+                    }
+                }
+
+                if (bestClusters != null && bestCross < curCross) {
+                    orderedClusters.Clear();
+                    orderedClusters.AddRange(bestClusters);
+                    ordered.Clear();
+                    ordered.AddRange(bestOrdered);
+                    assigned = bestAssigned;
+                    curCross = bestCross;
+                    curDisp = bestDisp;
+                    improved = true;
+                }
+                if (!improved) break;
+            }
+        }
+
+        internal static int CountSideCrossings(IList<LineupCadCallout> callouts, string side) {
+            if (callouts == null) return 0;
+            var list = callouts.Where(c => c != null && c.HasArrow && c.Side == side).ToList();
+            int cnt = 0;
+            for (int i = 0; i < list.Count; i++) {
+                for (int j = i + 1; j < list.Count; j++) {
+                    if (SegmentsProperlyIntersect(
+                        list[i].StartX, list[i].StartY, list[i].EndX, list[i].EndY,
+                        list[j].StartX, list[j].StartY, list[j].EndX, list[j].EndY)) {
+                        cnt++;
+                    }
+                }
+            }
+            return cnt;
         }
 
         // Pool-Adjacent-Violators (PAV) 最小二乘单调行求解：在满足 r[i] >= r[i-1] + 1 的约束下，最小化 Σ(r[i] - ideal[i])²

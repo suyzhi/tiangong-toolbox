@@ -70,9 +70,21 @@ namespace TianGongCadSuite {
         protected override void OnEnabledChanged(EventArgs e){ Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnTextChanged(EventArgs e){ Invalidate(); base.OnTextChanged(e); }
 
+        static Color ResolveOpaqueParentBack(Control self){
+            for (Control p = self != null ? self.Parent : null; p != null; p = p.Parent) {
+                var rb = p as RoundBox;
+                if (rb != null) {
+                    var fill = rb.Fill;
+                    if (fill.A == 255) return fill;
+                }
+                if (p.BackColor.A == 255) return p.BackColor;
+            }
+            return Ui.Bg;
+        }
+
         protected override void OnPaint(PaintEventArgs pe){
             var g = pe.Graphics;
-            var parentBack = Parent != null ? Parent.BackColor : Ui.Bg;
+            var parentBack = ResolveOpaqueParentBack(this);
             g.Clear(parentBack);
             var r = new Rectangle(0, 0, Width - 1, Height - 1);
             Color b, f;

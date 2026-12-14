@@ -14,6 +14,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $tag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
 $devDir = Join-Path $env:TEMP ('tg-check-dev-' + $tag)
 $relDir = Join-Path $env:TEMP ('tg-check-rel-' + $tag)
+$pureOutDir = Join-Path $env:TEMP ('tg-check-pure-' + $tag)
 
 try {
     Write-Host '[2/5] DevBuild compile (C# 5 / .NET 4.x csc)'
@@ -29,13 +30,43 @@ try {
         }
     }
 
-    Write-Host '[4/5] PanelTests (Core + RepoInvariants + UX + AutoHole UI)'
+    Write-Host '[4/5] PanelTests (Core + RepoInvariants + UX + AutoHole UI) + PureTests.csproj'
     $pt = Join-Path $devDir 'PanelTests.exe'
     & $pt | Select-Object -Last 8
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $pt --ux-only | Select-Object -Last 5
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $pt --autohole-ui | Select-Object -Last 5
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $pureDir = Join-Path $root 'tests\pure'
+    $pureCsproj = Join-Path $pureDir 'PureTests.csproj'
+    [xml]$pureXml = Get-Content -LiteralPath $pureCsproj -Encoding UTF8
+    $pureSources = @()
+    $pureRes = @()
+    foreach ($ig in $pureXml.Project.ItemGroup) {
+        foreach ($c in $ig.Compile) {
+            if ($c.Include) { $pureSources += [IO.Path]::GetFullPath((Join-Path $pureDir $c.Include)) }
+        }
+        foreach ($r in $ig.EmbeddedResource) {
+            if ($r.Include) {
+                $rp = [IO.Path]::GetFullPath((Join-Path $pureDir $r.Include))
+                if (Test-Path -LiteralPath $rp) { $pureRes += ('/resource:' + $rp + ',' + $r.LogicalName) }
+            }
+        }
+    }
+    New-Item -ItemType Directory -Path $pureOutDir -Force | Out-Null
+    $pureExe = Join-Path $pureOutDir 'PureTests.exe'
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    $cscArgs = @(
+        '/nologo', '/noconfig', '/langversion:5', '/target:exe', '/platform:x64',
+        ('/out:' + $pureExe),
+        '/reference:mscorlib.dll', '/reference:System.dll', '/reference:System.Core.dll',
+        '/reference:System.Xml.dll', '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll'
+    ) + $pureRes + $pureSources
+    & $csc @cscArgs
+    if ($LASTEXITCODE -ne 0) { throw 'PureTests.csproj strict C# 5 compile failed' }
+    & $pureExe | Select-Object -Last 5
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if (-not $SkipServerTests) {
@@ -52,4 +83,5 @@ try {
 } finally {
     Remove-Item -LiteralPath $devDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $relDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $pureOutDir -Recurse -Force -ErrorAction SilentlyContinue
 }

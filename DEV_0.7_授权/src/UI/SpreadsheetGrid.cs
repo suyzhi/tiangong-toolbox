@@ -106,6 +106,20 @@ namespace TianGongCadSuite {
             }
         }
 
+        void TryEnterDoubleClickEdit(int rowIndex, int colIndex) {
+            if (IsCurrentCellInEditMode || ReadOnly || rowIndex < 0 || rowIndex >= Rows.Count || colIndex < 0 || colIndex >= Columns.Count) return;
+            var cell = Rows[rowIndex].Cells[colIndex];
+            if (cell.ReadOnly || cell is DataGridViewCheckBoxCell || cell is DataGridViewButtonCell || cell is DataGridViewLinkCell) return;
+            if (CurrentCell != cell) CurrentCell = cell;
+            if (BeginEdit(false)) {
+                var tb = EditingControl as TextBox;
+                if (tb != null) {
+                    tb.SelectionStart = tb.TextLength;
+                    tb.SelectionLength = 0;
+                }
+            }
+        }
+
         protected override void OnCellMouseDown(DataGridViewCellMouseEventArgs e) {
             if (e.Button == MouseButtons.Left && e.RowIndex >= 0 && e.ColumnIndex >= 0) {
                 bool suppressSingle = e.Clicks == 1;
@@ -120,6 +134,9 @@ namespace TianGongCadSuite {
                     }
                     return;
                 }
+                base.OnCellMouseDown(e);
+                if (e.Clicks >= 2) TryEnterDoubleClickEdit(e.RowIndex, e.ColumnIndex);
+                return;
             } else {
                 lastLeftDownWasSingle = false;
             }
@@ -165,19 +182,7 @@ namespace TianGongCadSuite {
                     return;
                 }
                 base.OnCellMouseDoubleClick(e);
-                if (!IsCurrentCellInEditMode && !ReadOnly && e.RowIndex < Rows.Count && e.ColumnIndex < Columns.Count) {
-                    var cell = Rows[e.RowIndex].Cells[e.ColumnIndex];
-                    if (!cell.ReadOnly && !(cell is DataGridViewCheckBoxCell) && !(cell is DataGridViewButtonCell) && !(cell is DataGridViewLinkCell)) {
-                        if (CurrentCell != cell) CurrentCell = cell;
-                        if (BeginEdit(false)) {
-                            var tb = EditingControl as TextBox;
-                            if (tb != null) {
-                                tb.SelectionStart = tb.TextLength;
-                                tb.SelectionLength = 0;
-                            }
-                        }
-                    }
-                }
+                TryEnterDoubleClickEdit(e.RowIndex, e.ColumnIndex);
                 return;
             }
             base.OnCellMouseDoubleClick(e);

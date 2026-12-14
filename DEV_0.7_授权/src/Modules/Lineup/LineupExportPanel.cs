@@ -7,9 +7,9 @@ using System.Linq;
 using System.Windows.Forms;
 
 namespace TianGongCadSuite {
-    // 嵌入式「检查与导出」面板（步骤③主界面）：
-    // 收纳「签字页规范自检」「版本与更新日志（含自动升版与 BOM 差异草拟）」「抬头设置与导出选项」三张卡片，
-    // 进入本页即自动检查、自动展示相对上一版的增/改/删差异，支持直接新增版本并按公司规范标红导出 .xlsx。
+    // 嵌入式「检查与导出」面板（步骤④主界面）：
+    // 收纳「导出与嵌入原表格」「版本与更新日志（含自动升版与 BOM 差异草拟）」「签字页规范自检」三张卡片，
+    // 导出卡置顶，不阻挡用户直接将位置图嵌回本地/加密原表或导出独立 Excel/PNG。
     public sealed class LineupExportPanel : Panel {
         readonly Func<LineupProject> getProject;
         readonly Action<LineupProject, string> commitMeta;
@@ -21,6 +21,8 @@ namespace TianGongCadSuite {
         readonly Action<IWin32Window> embedIntoSource;
         readonly Action<IWin32Window> rollbackEmbed;
         readonly Action<IWin32Window> changeSourceWorkbook;
+        readonly Action<IWin32Window> exportPng;
+        readonly Action<IWin32Window> exportXlsx;
 
         // 卡片 1：签字页规范自检
         readonly Card auditCard;
@@ -46,6 +48,9 @@ namespace TianGongCadSuite {
         readonly Button btnChangeSource;
         readonly Button btnEmbedSource;
         readonly Button btnRollbackSource;
+        readonly Button btnExportXlsxCard;
+        readonly Button btnExportPngCard;
+        readonly CheckBox chkSkipExisting = new CheckBox { Text = "跳过原表旧图已标编号（防重复）", AutoSize = true, Checked = true, BackColor = Color.Transparent };
         readonly TextBox tbProject = new TextBox { BorderStyle = BorderStyle.FixedSingle };
         readonly TextBox tbStation = new TextBox { BorderStyle = BorderStyle.FixedSingle };
         readonly TextBox tbLine = new TextBox { BorderStyle = BorderStyle.FixedSingle };
@@ -57,6 +62,11 @@ namespace TianGongCadSuite {
         readonly CheckBox chkHighlight = new CheckBox { Text = "在导出的 BOM 中用淡黄色标出待完善行", AutoSize = true, BackColor = Color.Transparent };
         readonly CheckBox chkMarkChanges = new CheckBox { Text = "按规范标红新增项，并对取消项红底加删除线保留", AutoSize = true, Checked = true, BackColor = Color.Transparent };
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 10000, InitialDelay = 250 };
+
+        public bool SkipExistingInSource {
+            get { return chkSkipExisting.Checked; }
+            set { chkSkipExisting.Checked = value; }
+        }
 
         bool loading, synced;
 
@@ -82,7 +92,9 @@ namespace TianGongCadSuite {
             Action exportCsvFn,
             Action<IWin32Window> embedIntoSourceFn = null,
             Action<IWin32Window> rollbackEmbedFn = null,
-            Action<IWin32Window> changeSourceWorkbookFn = null) {
+            Action<IWin32Window> changeSourceWorkbookFn = null,
+            Action<IWin32Window> exportPngFn = null,
+            Action<IWin32Window> exportXlsxFn = null) {
 
             getProject = getProjectFn;
             commitMeta = commitMetaFn;
@@ -94,6 +106,8 @@ namespace TianGongCadSuite {
             embedIntoSource = embedIntoSourceFn;
             rollbackEmbed = rollbackEmbedFn;
             changeSourceWorkbook = changeSourceWorkbookFn;
+            exportPng = exportPngFn;
+            exportXlsx = exportXlsxFn;
 
             Dock = DockStyle.Fill;
             BackColor = Ui.Bg;
@@ -195,8 +209,8 @@ namespace TianGongCadSuite {
             verBody.Controls.Add(logEmptyLabel);
             versionCard.Controls.Add(verBody);
 
-            // ---- 卡片 3：抬头信息与导出选项 ----
-            exportCard = Ui.Card("导出与嵌入原表格 (.xlsx / .xlsm)", embedIntoSource != null ? 256 : 214, "抬头信息自动保存到本项目");
+            // ---- 卡片 1（置顶主操作）：导出与嵌入原表格 ----
+            exportCard = Ui.Card("导出与嵌入原表格 (.xlsx / .xlsm / PNG)", embedIntoSource != null ? 294 : 246, "可直接嵌回本地/加密原表，或导出标准 5 页签 Excel 与高清位置图 PNG");
             var exBody = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
 
             sourceBar.Dock = DockStyle.Top;
@@ -290,30 +304,53 @@ namespace TianGongCadSuite {
             optGrid.Controls.Add(chkMarkChanges, 1, 1);
 
             var altRow = new FlowLayoutPanel {
-                Dock = DockStyle.Bottom, Height = Ui.S(30), WrapContents = false, BackColor = Color.White
+                Dock = DockStyle.Bottom, Height = Ui.S(36), WrapContents = false, BackColor = Color.White, Padding = Ui.SPad(0, 4, 0, 0)
             };
-            altRow.Controls.Add(new Label { Text = "其他格式：", AutoSize = true, ForeColor = Ui.Muted, Font = Ui.F8, Margin = Ui.SPad(0, 5, 4, 0) });
+            btnExportXlsxCard = Ui.Primary("导出标准 Excel (.xlsx)", 152, 30);
+            btnExportXlsxCard.Font = Ui.F8;
+            btnExportXlsxCard.Margin = Ui.SPad(0, 0, 8, 0);
+            btnExportXlsxCard.Visible = exportXlsx != null;
+            btnExportXlsxCard.Click += (s, e) => TryUi(() => { if (exportXlsx != null) exportXlsx(FindForm()); }, "导出 Excel");
+
+            btnExportPngCard = Ui.Secondary("导出位置图 PNG…", 124, 30);
+            btnExportPngCard.Font = Ui.F8;
+            btnExportPngCard.Margin = Ui.SPad(0, 0, 10, 0);
+            btnExportPngCard.Visible = exportPng != null;
+            btnExportPngCard.Click += (s, e) => TryUi(() => { if (exportPng != null) exportPng(FindForm()); }, "导出位置图 PNG");
+
+            altRow.Controls.Add(btnExportXlsxCard);
+            altRow.Controls.Add(btnExportPngCard);
+            altRow.Controls.Add(new Label { Text = "其他：", AutoSize = true, ForeColor = Ui.Muted, Font = Ui.F8, Margin = Ui.SPad(0, 6, 4, 0) });
             Action<string, Action> addAlt = (t, act) => {
                 var b = Ui.Small(t);
                 ((FlatButton)b).SetFore(Ui.Text2);
-                b.Margin = Ui.SPad(0, 0, 6, 0);
+                b.Margin = Ui.SPad(0, 2, 6, 0);
                 b.Click += (s, e) => { if (act != null) act(); };
                 altRow.Controls.Add(b);
             };
-            addAlt("复制到 WPS / Excel (11列)", copyTsv11);
-            addAlt("复制参考 BOM (10列)", copyTsv10);
+            addAlt("复制 11 列", copyTsv11);
+            addAlt("复制 10 列", copyTsv10);
             addAlt("导出 CSV", exportCsv);
+
+            var skipRow = new Panel { Dock = DockStyle.Top, Height = Ui.S(24), BackColor = Color.White, Visible = embedIntoSource != null };
+            chkSkipExisting.Dock = DockStyle.Left;
+            chkSkipExisting.Font = Ui.F8;
+            chkSkipExisting.ForeColor = Ui.Muted;
+            tips.SetToolTip(chkSkipExisting, "勾选后自动跳过原表 LineUP第三版_CAD 中已出现过的编号；取消勾选则会把所选图页完整追加到原表下方");
+            skipRow.Controls.Add(chkSkipExisting);
 
             exBody.Controls.Add(altRow);
             exBody.Controls.Add(optGrid);
             exBody.Controls.Add(metaGrid);
+            exBody.Controls.Add(skipRow);
             exBody.Controls.Add(sourceSpacer);
             exBody.Controls.Add(sourceBar);
             exportCard.Controls.Add(exBody);
 
-            stack.Add(auditCard, true);
-            stack.Add(versionCard, false);
+            // 导出卡置顶，其次版本日志，最下方放签字页规范自检（不阻挡导出）
             stack.Add(exportCard, false);
+            stack.Add(versionCard, false);
+            stack.Add(auditCard, true);
             Controls.Add(stack);
         }
 
@@ -414,7 +451,20 @@ namespace TianGongCadSuite {
                     tips.SetToolTip(btnRollbackSource, "精确清除上次嵌入「" + Path.GetFileName(p.LastEmbedBatch.WorkbookPath) + "」第 " + p.LastEmbedBatch.StartRow + "～" + p.LastEmbedBatch.EndRow + " 行的图页与箭头");
                 }
                 btnEmbedSource.Enabled = pages > 0;
+                // 当已关联原表且有图页时，将「嵌入原表格」作为主视觉按钮，「另存独立 Excel」降为次按钮，避免同屏多个蓝色主按钮造成困惑
+                var fbExport = btnExportXlsxCard as FlatButton;
+                if (fbExport != null) {
+                    if (srcExists && pages > 0) {
+                        fbExport.Text = "另存独立 Excel (.xlsx)";
+                        fbExport.SetPalette(Ui.Subtle, Ui.Text, Ui.Line);
+                    } else {
+                        fbExport.Text = "导出标准 Excel (.xlsx)";
+                        fbExport.SetPalette(Ui.Accent, Color.White, Ui.Accent);
+                    }
+                    Ui.FitButton(fbExport);
+                }
             }
+            if (btnExportPngCard != null) btnExportPngCard.Enabled = pages > 0;
 
             loading = false;
             synced = true;
@@ -449,7 +499,7 @@ namespace TianGongCadSuite {
             if (p.Records.Count == 0) {
                 auditBanner.Fill = Ui.Rail;
                 auditSummary.ForeColor = Ui.Muted;
-                auditSummary.Text = "清单里还没有器件记录，请先回到「① 整理清单」添加器件。";
+                auditSummary.Text = "清单里还没有器件记录，请先回到「① 导入清单」导入表格或添加器件。";
                 auditGrid.Visible = false;
             } else if (currentIssues.Count == 0) {
                 auditBanner.Fill = Ui.OkSoft;

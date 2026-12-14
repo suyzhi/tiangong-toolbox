@@ -33,7 +33,7 @@ namespace TianGongCadSuite {
             return prefix+(max+1).ToString("D2");
         }
         public static string IslandKey(string number){
-            var m=Regex.Match((number??"").Trim(),@"^(.+-Y[0-9]+)[CV][0-9]+(?:-[0-9]+)?[a-z]?(?:[HWM][0-9]*)?$",RegexOptions.IgnoreCase);
+            var m=Regex.Match((number??"").Trim(),@"^(.+-Y[0-9]+)[CV][0-9]+(?:-[0-9]+)?[a-z]?(?:[-_]?[HWM][0-9]*)?$",RegexOptions.IgnoreCase);
             return m.Success?m.Groups[1].Value:"";
         }
         public static LineupIsland IslandEntry(LineupProject p,string key){
