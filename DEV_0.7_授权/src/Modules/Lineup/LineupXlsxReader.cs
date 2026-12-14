@@ -20,6 +20,41 @@ namespace TianGongCadSuite {
     public static class LineupXlsxReader {
         const string NsMain = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
         const string NsRel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        internal const int MaxBomCols = 30;
+
+        static readonly HashSet<string> PlaceholderNumbers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "/", "\\", "-", "--", "---", "—", "——", "无", "空", "略", "N/A", "NA", "NONE",
+            "待定", "待填", "待编号", "预留", "空位", "空位预留", "备用", "同上", "0"
+        };
+
+        internal static bool IsPlaceholderNumber(string raw) {
+            if (string.IsNullOrWhiteSpace(raw)) return true;
+            string s = raw.Trim();
+            if (PlaceholderNumbers.Contains(s)) return true;
+            if (s.All(c => c == '-' || c == '/' || c == '_' || c == '—' || c == '\\')) return true;
+            return false;
+        }
+
+        static string CleanBomCell(string raw, bool collapseSingleLine) {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Replace("\r\n", "\n").Trim();
+            if (collapseSingleLine) {
+                s = Regex.Replace(s, @"\s+", " ").Trim();
+            }
+            return s;
+        }
+
+        static bool IsRepeatedHeaderRow(string[] vals) {
+            if (vals == null || vals.Length < 11) return false;
+            int headerHits = 0;
+            int nonEmpty = 0;
+            for (int i = 0; i < vals.Length; i++) {
+                if (string.IsNullOrWhiteSpace(vals[i])) continue;
+                nonEmpty++;
+                if (LineupTableData.MatchBomHeaderField(vals[i]) >= 0) headerHits++;
+            }
+            return nonEmpty >= 2 && headerHits >= 2 && headerHits == nonEmpty;
+        }
 
         static readonly string[] SectionPrefixes = {
             "CYLINDER LIST",
@@ -46,7 +81,7 @@ namespace TianGongCadSuite {
         };
 
         static readonly Regex SkNumberLooksLikeCode = new Regex(@"^[A-Z0-9]{1,8}[-_][A-Z0-9]|^(SE|E)\d+", RegexOptions.IgnoreCase);
-        static readonly Regex CylSensorNumRx = new Regex(@"Y\d+C\d+(?:-\d+)?[HWM]\d*$", RegexOptions.IgnoreCase);
+        static readonly Regex CylSensorNumRx = new Regex(@"Y\d+C\d+(?:-\d+)?[-_]?[HWM]\d*$", RegexOptions.IgnoreCase);
         static readonly Regex CylNumRx = new Regex(@"Y\d+C\d+", RegexOptions.IgnoreCase);
         static readonly Regex ValveNumRx = new Regex(@"Y\d+V\d+", RegexOptions.IgnoreCase);
         static readonly Regex GeneralSensorNumRx = new Regex(@"(?:^|-)SE\d+", RegexOptions.IgnoreCase);
@@ -177,6 +212,59 @@ namespace TianGongCadSuite {
             return LineupExcelComReader.Read(path, allowDuplicates, isTsd);
         }
 
+        // 面向实际用户导入本地 Lineup 表格的容错入口：
+        // 若用户原表里存在重复编号（例如伺服本体与驱动器共用同一编号、或手工填表偶发重号），不强行拒导、不要求改原表，
+        // 而是自动合并重复行（保留信息更完整的那条并保留精确原编号以保证回写 VLOOKUP 联动）并把去重列表告知用户。
+        public static LineupImport ReadForWorkflow(string path, out List<string> mergedDuplicateNumbers) {
+            mergedDuplicateNumbers = new List<string>();
+            try {
+                return Read(path, false);
+            } catch (InvalidDataException ex) {
+                if (ex.Message == null || ex.Message.IndexOf("编号重复", StringComparison.Ordinal) < 0) throw;
+                var raw = Read(path, true);
+                DeduplicateImportedRecords(raw, mergedDuplicateNumbers);
+                return raw;
+            }
+        }
+
+        internal static void DeduplicateImportedRecords(LineupImport import, List<string> mergedDuplicateNumbers) {
+            if (import == null || import.Records == null) return;
+            var byNum = new Dictionary<string, LineupRecord>(StringComparer.OrdinalIgnoreCase);
+            var kept = new List<LineupRecord>(import.Records.Count);
+            var dupSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var r in import.Records) {
+                if (r == null) continue;
+                string num = (r.Number ?? "").Trim();
+                if (num.Length == 0) {
+                    kept.Add(r);
+                    continue;
+                }
+                LineupRecord prev;
+                if (!byNum.TryGetValue(num, out prev)) {
+                    byNum[num] = r;
+                    kept.Add(r);
+                } else {
+                    if (dupSet.Add(num) && mergedDuplicateNumbers != null) mergedDuplicateNumbers.Add(num);
+                    // 合并补充缺失字段，保留原始顺序与原 SK 编号（确保嵌回原表时 VLOOKUP 精确命中）
+                    if (string.IsNullOrWhiteSpace(prev.Description) && !string.IsNullOrWhiteSpace(r.Description)) prev.Description = r.Description;
+                    if (string.IsNullOrWhiteSpace(prev.Model) && !string.IsNullOrWhiteSpace(r.Model)) prev.Model = r.Model;
+                    if (string.IsNullOrWhiteSpace(prev.Brand) && !string.IsNullOrWhiteSpace(r.Brand)) prev.Brand = r.Brand;
+                    if (string.IsNullOrWhiteSpace(prev.Address) && !string.IsNullOrWhiteSpace(r.Address)) prev.Address = r.Address;
+                    if (string.IsNullOrWhiteSpace(prev.Parameters) && !string.IsNullOrWhiteSpace(r.Parameters)) prev.Parameters = r.Parameters;
+                    if (string.IsNullOrWhiteSpace(prev.Home) && !string.IsNullOrWhiteSpace(r.Home)) prev.Home = r.Home;
+                    if (string.IsNullOrWhiteSpace(prev.Mounting) && !string.IsNullOrWhiteSpace(r.Mounting)) prev.Mounting = r.Mounting;
+                    if (string.IsNullOrWhiteSpace(prev.Mechanism) && !string.IsNullOrWhiteSpace(r.Mechanism)) prev.Mechanism = r.Mechanism;
+                    if (string.IsNullOrWhiteSpace(prev.Connector) && !string.IsNullOrWhiteSpace(r.Connector)) prev.Connector = r.Connector;
+                    if (string.IsNullOrWhiteSpace(prev.Notes) && !string.IsNullOrWhiteSpace(r.Notes)) prev.Notes = r.Notes;
+                }
+            }
+            import.Records = kept;
+            var temp = new LineupProject { Records = import.Records, Islands = import.Islands };
+            LineupTableData.InferHierarchy(temp);
+            import.Islands = temp.Islands;
+        }
+
         static LineupImport ReadOpenXml(string path, bool allowDuplicates) {
             byte[] bytes;
             using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
@@ -201,8 +289,23 @@ namespace TianGongCadSuite {
                 if (sheets.Count == 0) throw new BomValidationException("工作簿中没有找到任何工作表。");
 
                 var names = sheets.Select(s => s.Key).ToList();
-                int bomIdx = PickBomSheetIndex(names);
-                var result = ParseBomSheet(zip, sheets[bomIdx].Value, sst, struckSst, strikeStyles, allowDuplicates);
+                var order = CandidateBomSheetOrder(names);
+                LineupImport result = null;
+                BomValidationException firstMissingEx = null;
+                foreach (int idx in order) {
+                    try {
+                        result = ParseBomSheet(zip, sheets[idx].Value, sst, struckSst, strikeStyles, allowDuplicates);
+                        break;
+                    } catch (BomValidationException ex) {
+                        // 编号重复说明已定位到真实 BOM 表，直接抛出不再误扫其他页
+                        if (ex.Message != null && ex.Message.IndexOf("编号重复", StringComparison.Ordinal) >= 0) throw;
+                        if (firstMissingEx == null) firstMissingEx = ex;
+                    }
+                }
+                if (result == null) {
+                    if (firstMissingEx != null) throw firstMissingEx;
+                    throw new BomValidationException("未在工作簿中找到可导入的 Lineup 清单数据行（请确认表格含「编号/SK编号」与「描述/型号」表头）。");
+                }
 
                 int cadIdx = PickCadSheetIndex(names);
                 if (cadIdx >= 0) ReadCadMetadata(zip, sheets[cadIdx].Value, sst, result);
@@ -228,12 +331,82 @@ namespace TianGongCadSuite {
             return 0;
         }
 
-        // 找「LineUP第三版_CAD」（跳过副本页签）
+        // 多页签 BOM 智能探测顺序：首选 PickBomSheetIndex，若该页不含 BOM 表头再依次尝试可能为清单的其他工作表
+        internal static List<int> CandidateBomSheetOrder(IList<string> sheetNames) {
+            var order = new List<int>();
+            if (sheetNames == null || sheetNames.Count == 0) return order;
+            var added = new HashSet<int>();
+            Action<int> push = i => { if (i >= 0 && i < sheetNames.Count && added.Add(i)) order.Add(i); };
+
+            int primary = PickBomSheetIndex(sheetNames);
+            string primaryName = primary >= 0 ? (sheetNames[primary] ?? "").Trim() : "";
+            bool primaryExplicit = primaryName.IndexOf("第二版", StringComparison.OrdinalIgnoreCase) >= 0
+                || primaryName.IndexOf("BOM", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (primaryExplicit) push(primary);
+
+            // 其次按常见清单命名优先级排序（排除明显的说明/日志/签字/CAD/配置/时序/工序/互锁页）
+            for (int i = 0; i < sheetNames.Count; i++) {
+                string s = (sheetNames[i] ?? "").Trim();
+                if (IsLikelyNonBomSheet(s)) continue;
+                if (s.IndexOf("清单", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("明细", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("器件", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("元件", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("总表", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("lineup", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    push(i);
+                }
+            }
+            push(primary);
+            for (int i = 0; i < sheetNames.Count; i++) {
+                string s = (sheetNames[i] ?? "").Trim();
+                if (!IsLikelyNonBomSheet(s)) push(i);
+            }
+            for (int i = 0; i < sheetNames.Count; i++) push(i);
+            return order;
+        }
+
+        static bool IsLikelyNonBomSheet(string s) {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            return s.IndexOf("说明", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("日志", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("签字", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("CAD", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("位置图", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("配置", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("时序", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("工序", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("互锁", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("封面", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        // 找「LineUP第三版_CAD」（跳过副本页签），并兼容「第三版-CAD / CAD位置图 / 位置图」等常见变体
         internal static int PickCadSheetIndex(IList<string> sheetNames) {
             if (sheetNames == null || sheetNames.Count == 0) return -1;
             for (int i = 0; i < sheetNames.Count; i++) {
                 string s = sheetNames[i] ?? "";
                 if (s.IndexOf("第三版_CAD", StringComparison.OrdinalIgnoreCase) >= 0 && !s.Contains("(2)")) return i;
+            }
+            for (int i = 0; i < sheetNames.Count; i++) {
+                string s = sheetNames[i] ?? "";
+                if (s.Contains("(2)") || s.IndexOf("备份", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (s.IndexOf("第三版", StringComparison.OrdinalIgnoreCase) >= 0
+                    && (s.IndexOf("CAD", StringComparison.OrdinalIgnoreCase) >= 0
+                        || s.IndexOf("插图", StringComparison.OrdinalIgnoreCase) >= 0
+                        || s.IndexOf("位置图", StringComparison.OrdinalIgnoreCase) >= 0)) return i;
+            }
+            for (int i = 0; i < sheetNames.Count; i++) {
+                string s = sheetNames[i] ?? "";
+                if (s.Contains("(2)") || s.IndexOf("备份", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("说明", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("BOM", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("日志", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("签字", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("配置", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("工序", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (s.IndexOf("CAD", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("位置图", StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.IndexOf("插图", StringComparison.OrdinalIgnoreCase) >= 0) return i;
             }
             return -1;
         }
@@ -291,7 +464,7 @@ namespace TianGongCadSuite {
                 foreach (XmlElement cEl in rowEl.SelectNodes("m:c", nsm)) {
                     string cref = cEl.GetAttribute("r");
                     int col = ParseColIndex(cref);
-                    if (col < 0 || col >= 15) continue;
+                    if (col < 0 || col >= MaxBomCols) continue;
                     bool cellRunStruck;
                     string val = ReadCellValue(cEl, sst, struckSst, nsm, out cellRunStruck);
                     if (!string.IsNullOrEmpty(val)) {
@@ -317,7 +490,7 @@ namespace TianGongCadSuite {
                 string rref = mc.GetAttribute("ref");
                 int r1, c1, r2, c2;
                 if (!ParseRange(rref, out r1, out c1, out r2, out c2)) continue;
-                if (c1 == c2 && r2 > r1 && c1 < 15) {
+                if (c1 == c2 && r2 > r1 && c1 < MaxBomCols) {
                     merges.Add(new LineupCellMerge { R1 = r1, C1 = c1, R2 = r2, C2 = c2 });
                 }
             }
@@ -339,10 +512,10 @@ namespace TianGongCadSuite {
             Dictionary<int, HashSet<int>> struckColsByRow = null) {
             if (grid == null) grid = new SortedDictionary<int, Dictionary<int, string>>();
 
-            // 1. 展开纵向合并单元格（安装方式列阀岛/汇流排、备注列模块名等）
+            // 1. 展开纵向合并单元格（安装方式列阀岛/汇流排、机构名称、备注列模块名等）
             if (merges != null) {
                 foreach (var m in merges) {
-                    if (m == null || m.C1 != m.C2 || m.R2 <= m.R1 || m.C1 < 0 || m.C1 >= 15) continue;
+                    if (m == null || m.C1 != m.C2 || m.R2 <= m.R1 || m.C1 < 0 || m.C1 >= MaxBomCols) continue;
                     Dictionary<int, string> headRow;
                     string topVal;
                     if (!grid.TryGetValue(m.R1, out headRow) || !headRow.TryGetValue(m.C1, out topVal) || string.IsNullOrWhiteSpace(topVal)) continue;
@@ -410,9 +583,16 @@ namespace TianGongCadSuite {
                 }
 
                 var vals = new string[11];
-                for (int i = 0; i < 11; i++) vals[i] = getCol(mapping[i]);
+                for (int i = 0; i < 11; i++) {
+                    bool singleLine = (i == 0 || i == 1 || i == 5 || i == 6 || i == 8);
+                    vals[i] = CleanBomCell(getCol(mapping[i]), singleLine);
+                }
+                // 把 "/"、"-"、"无"、"预留"、"备用" 等非编号占位符视为空编号，避免原表占位行触发误报重复
+                if (vals[0].Length > 0 && IsPlaceholderNumber(vals[0])) vals[0] = "";
                 // 跳过完全空白或只有纵向合并传下来的安装方式/备注、却没有编号/描述/型号的纯空行
                 if (string.IsNullOrWhiteSpace(vals[0]) && string.IsNullOrWhiteSpace(vals[3]) && string.IsNullOrWhiteSpace(vals[4])) continue;
+                // 跳过双语副表头行或表格中途重复出现的打印表头行
+                if (IsRepeatedHeaderRow(vals)) continue;
 
                 // 若表格省略了五大分区标题栏，按编号规则与描述自动归入五类，确保精简表也能顺利导入
                 string rowCategory = string.IsNullOrEmpty(category) ? InferCategoryFromRow(vals[0], vals[3]) : category;

@@ -7,9 +7,9 @@ using System.Linq;
 using System.Windows.Forms;
 
 namespace TianGongCadSuite {
-    // 嵌入式「检查与导出」面板（步骤③主界面）：
-    // 收纳「签字页规范自检」「版本与更新日志（含自动升版与 BOM 差异草拟）」「抬头设置与导出选项」三张卡片，
-    // 进入本页即自动检查、自动展示相对上一版的增/改/删差异，支持直接新增版本并按公司规范标红导出 .xlsx。
+    // 嵌入式「检查与导出」面板（步骤④主界面）：
+    // 收纳「导出与嵌入原表格」「版本与更新日志（含自动升版与 BOM 差异草拟）」「签字页规范自检」三张卡片，
+    // 导出卡置顶，不阻挡用户直接将位置图嵌回本地/加密原表或导出独立 Excel/PNG。
     public sealed class LineupExportPanel : Panel {
         readonly Func<LineupProject> getProject;
         readonly Action<LineupProject, string> commitMeta;
@@ -63,7 +63,10 @@ namespace TianGongCadSuite {
         readonly CheckBox chkMarkChanges = new CheckBox { Text = "按规范标红新增项，并对取消项红底加删除线保留", AutoSize = true, Checked = true, BackColor = Color.Transparent };
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 10000, InitialDelay = 250 };
 
-        public bool SkipExistingInSource { get { return chkSkipExisting.Checked; } }
+        public bool SkipExistingInSource {
+            get { return chkSkipExisting.Checked; }
+            set { chkSkipExisting.Checked = value; }
+        }
 
         bool loading, synced;
 
@@ -448,6 +451,18 @@ namespace TianGongCadSuite {
                     tips.SetToolTip(btnRollbackSource, "精确清除上次嵌入「" + Path.GetFileName(p.LastEmbedBatch.WorkbookPath) + "」第 " + p.LastEmbedBatch.StartRow + "～" + p.LastEmbedBatch.EndRow + " 行的图页与箭头");
                 }
                 btnEmbedSource.Enabled = pages > 0;
+                // 当已关联原表且有图页时，将「嵌入原表格」作为主视觉按钮，「另存独立 Excel」降为次按钮，避免同屏多个蓝色主按钮造成困惑
+                var fbExport = btnExportXlsxCard as FlatButton;
+                if (fbExport != null) {
+                    if (srcExists && pages > 0) {
+                        fbExport.Text = "另存独立 Excel (.xlsx)";
+                        fbExport.SetPalette(Ui.Subtle, Ui.Text, Ui.Line);
+                    } else {
+                        fbExport.Text = "导出标准 Excel (.xlsx)";
+                        fbExport.SetPalette(Ui.Accent, Color.White, Ui.Accent);
+                    }
+                    Ui.FitButton(fbExport);
+                }
             }
             if (btnExportPngCard != null) btnExportPngCard.Enabled = pages > 0;
 
@@ -484,7 +499,7 @@ namespace TianGongCadSuite {
             if (p.Records.Count == 0) {
                 auditBanner.Fill = Ui.Rail;
                 auditSummary.ForeColor = Ui.Muted;
-                auditSummary.Text = "清单里还没有器件记录，请先回到「① 整理清单」添加器件。";
+                auditSummary.Text = "清单里还没有器件记录，请先回到「① 导入清单」导入表格或添加器件。";
                 auditGrid.Visible = false;
             } else if (currentIssues.Count == 0) {
                 auditBanner.Fill = Ui.OkSoft;

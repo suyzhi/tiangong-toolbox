@@ -1195,6 +1195,13 @@ namespace TianGongCadSuite {
                         + project.LastEmbedBatch.StartRow + "～" + project.LastEmbedBatch.EndRow + " 行的图页、图片与箭头");
                 }
             }
+            if (currentStep == 3 && btnFooterPri != null) {
+                string wantPri = PreferEmbedPrimaryOnExportStep() ? "嵌入原表格" : "导出标准 Excel (.xlsx)";
+                if (btnFooterPri.Text != wantPri) {
+                    btnFooterPri.Text = wantPri;
+                    Ui.FitButton(btnFooterPri);
+                }
+            }
             if (footer != null) footer.PerformLayout();
         }
 
@@ -1235,13 +1242,13 @@ namespace TianGongCadSuite {
             return true;
         }
 
-        List<int> ShowSelectEmbedPagesDialog(IWin32Window owner, ref string targetPath) {
+        List<int> ShowSelectEmbedPagesDialog(IWin32Window owner, ref string targetPath, ref bool skipExisting) {
             var pages = project.CadPages ?? new List<LineupCadPage>();
-            if (pages.Count <= 1) return pages.Count == 1 ? new List<int> { 0 } : new List<int>();
+            if (pages.Count == 0) return new List<int>();
 
             using (var d = new Form())
             using (var dlgTips = new ToolTip()) {
-                Ui.Shell(d, "选择要嵌入原表格的 CAD 位置图页", 560, 420, 460, 340);
+                Ui.Shell(d, "确认嵌入原表格的 CAD 位置图页", 580, 440, 480, 350);
                 d.FormBorderStyle = FormBorderStyle.Sizable;
 
                 string chosenPath = targetPath ?? "";
@@ -1284,7 +1291,15 @@ namespace TianGongCadSuite {
                     string name = string.IsNullOrWhiteSpace(pg.Name) ? ("图页" + (i + 1)) : pg.Name.Trim();
                     clb.Items.Add("第" + (i + 1) + "页 · " + name + "   （已定位 " + ok + "/" + total + " 项）", true);
                 }
+                var optRow = new Panel { Dock = DockStyle.Bottom, Height = Ui.S(30), Padding = Ui.SPad(0, 6, 0, 0), BackColor = Ui.Bg };
+                var chkSkip = new CheckBox {
+                    Text = "跳过原表旧图已标编号（若原表已有相同编号则不重复画箭头）",
+                    Checked = skipExisting, AutoSize = true, Font = Ui.F8, ForeColor = Ui.Text2, Dock = DockStyle.Left
+                };
+                dlgTips.SetToolTip(chkSkip, "勾选后自动跳过原表 LineUP第三版_CAD 中已出现过的编号；取消勾选则会把所选图页完整追加到原表下方");
+                optRow.Controls.Add(chkSkip);
                 body.Controls.Add(clb);
+                body.Controls.Add(optRow);
 
                 var footerBar = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(58), Padding = Ui.SPad(16, 0, 16, 0) };
                 var btnAll = Ui.Small("全选"); ((FlatButton)btnAll).SetFore(Ui.Text2);
@@ -1306,6 +1321,7 @@ namespace TianGongCadSuite {
 
                 if (d.ShowDialog(owner) != DialogResult.OK) return null;
                 targetPath = chosenPath;
+                skipExisting = chkSkip.Checked;
                 var selected = new List<int>();
                 for (int i = 0; i < clb.Items.Count; i++) if (clb.GetItemChecked(i)) selected.Add(i);
                 return selected;
@@ -1358,15 +1374,18 @@ namespace TianGongCadSuite {
             SaveDraft(false);
 
             if (project.CadPages == null || project.CadPages.Count == 0) {
-                throw new InvalidOperationException("当前还没有已建好的 CAD 位置图页，请先在「② 标位置图」截取至少一页图。");
+                throw new InvalidOperationException("当前还没有已建好的 CAD 位置图页，请先在「③ 截图标箭头」截取至少一页图。");
             }
 
             string targetPath = (project.SourceWorkbookPath ?? "").Trim();
+            bool skipExisting = exportPanel == null || exportPanel.SkipExistingInSource;
             List<int> selectedPages;
-            if (project.CadPages.Count > 1) {
-                selectedPages = ShowSelectEmbedPagesDialog(owner, ref targetPath);
+            // 多页时或在步骤③（原表路径与防重开关不在界面上）时，弹出清晰确认窗展示目标原表、所选图页与防重开关
+            if (project.CadPages.Count > 1 || currentStep == 2) {
+                selectedPages = ShowSelectEmbedPagesDialog(owner, ref targetPath, ref skipExisting);
                 if (selectedPages == null) return;
                 if (selectedPages.Count == 0) throw new InvalidOperationException("请至少勾选一页要嵌入的 CAD 位置图。");
+                if (exportPanel != null) exportPanel.SkipExistingInSource = skipExisting;
             } else {
                 selectedPages = new List<int> { 0 };
             }
@@ -1397,7 +1416,6 @@ namespace TianGongCadSuite {
                 if (mode == LineupEmbedMode.UpdateLastBatch) prevBatch = project.LastEmbedBatch.Copy();
             }
 
-            bool skipExisting = exportPanel == null || exportPanel.SkipExistingInSource;
             ioBusy = true;
             status.Text = "正在通过本机 Excel / WPS 嵌入「LineUP第三版_CAD」到原表格…";
             status.Refresh();
@@ -1628,12 +1646,15 @@ namespace TianGongCadSuite {
             btnFloatRecapture.Margin = Ui.SPad(0, 1, 6, 0);
             btnBack.Margin = Ui.SPad(0, 1, 0, 0);
             btnCap.Click += (s, e) => Try(() => {
-                SetFloatingCaptureMode(false);
-                if (cadStudio != null) cadStudio.TriggerQuickCaptureCurrent();
+                // 保持悬浮小条状态打开建页弹窗并截图，避免全屏大窗先闪出挡住已摆好的 CAD 视角；确认截取成功后再切回大画布
+                if (cadStudio != null && cadStudio.TriggerQuickCaptureFromFloating()) {
+                    SetFloatingCaptureMode(false);
+                }
             });
             btnFloatRecapture.Click += (s, e) => Try(() => {
-                SetFloatingCaptureMode(false);
-                if (cadStudio != null) cadStudio.TriggerRecaptureCurrent();
+                if (cadStudio != null && cadStudio.TriggerRecaptureFromFloating()) {
+                    SetFloatingCaptureMode(false);
+                }
             });
             btnBack.Click += (s, e) => SetFloatingCaptureMode(false);
             row.Controls.AddRange(new Control[] { btnCap, btnFloatRecapture, btnBack });

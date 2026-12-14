@@ -321,10 +321,28 @@ namespace TianGongCadSuite {
 
         sealed class TargetLeaf { public string File; public object Doc; public double[] Matrix; }
 
+        static bool HasAnyVisibleChild(A.SubOccurrences subs,int depth){
+            if(subs==null||depth>6)return true;
+            int n=0;try{n=subs.Count;}catch{return true;}
+            if(n<=0)return true;
+            for(int i=1;i<=n;i++){
+                A.SubOccurrence s=null;try{s=subs.Item(i);}catch{}
+                if(s==null)continue;
+                bool vis=true;try{vis=s.Visible;}catch{}
+                if(!vis)continue;
+                bool isSub=false;try{isSub=s.Subassembly;}catch{}
+                if(!isSub)return true;
+                try{if(HasAnyVisibleChild(s.SubOccurrences,depth+1))return true;}catch{return true;}
+            }
+            return false;
+        }
+
         static bool IsTargetVisible(object target){
             var occ=target as A.Occurrence;
             if(occ!=null){
-                try{return occ.Visible;}catch{return true;}
+                try{if(!occ.Visible)return false;}catch{return true;}
+                try{if(occ.Subassembly&&!HasAnyVisibleChild(occ.SubOccurrences,1))return false;}catch{}
+                return true;
             }
             var sub=target as A.SubOccurrence;
             if(sub!=null){
@@ -339,6 +357,7 @@ namespace TianGongCadSuite {
                         if(ps!=null){try{if(!ps.Visible)return false;}catch{}}
                     }
                 }catch{}
+                try{if(sub.Subassembly&&!HasAnyVisibleChild(sub.SubOccurrences,1))return false;}catch{}
                 return true;
             }
             return true;
@@ -619,6 +638,39 @@ namespace TianGongCadSuite {
             else dy=0.014*(siblingIndex+1);
         }
 
+        // 将共用同一 3D 模型（如同阀岛多片电磁阀、或组合总成）而投影到几乎重合坐标的多个点自动纵向微错开，
+        // 避免多条红色箭头叠在同一个像素点上看不清。
+        internal static void FanOutCoincidentPoints(IList<LineupLocationPoint> points){
+            if(points==null||points.Count<2)return;
+            var visited=new bool[points.Count];
+            for(int i=0;i<points.Count;i++){
+                if(visited[i])continue;
+                var pi=points[i];
+                if(pi==null||pi.State!="ok")continue;
+                var group=new List<int>{i};
+                for(int j=i+1;j<points.Count;j++){
+                    if(visited[j])continue;
+                    var pj=points[j];
+                    if(pj==null||pj.State!="ok")continue;
+                    double ddx=pj.X-pi.X,ddy=pj.Y-pi.Y;
+                    if(ddx*ddx+ddy*ddy<=0.004*0.004){
+                        group.Add(j);
+                        visited[j]=true;
+                    }
+                }
+                if(group.Count<2)continue;
+                visited[i]=true;
+                double baseY=pi.Y;
+                double step=group.Count<=6?0.013:Math.Max(0.007,0.08/group.Count);
+                double half=(group.Count-1)*0.5;
+                for(int k=0;k<group.Count;k++){
+                    var pt=points[group[k]];
+                    double ny=baseY+(k-half)*step;
+                    pt.Y=Math.Max(0.006,Math.Min(0.994,ny));
+                }
+            }
+        }
+
         // 新版多页 CAD 位置图抓图：支持「等轴测」或「保持当前 CAD 视角」，自动清理临时差分图，结果直接存入 .lineup.cad
         public static LineupCadPage CapturePage(F.Application app,A.AssemblyDocument doc,LineupProject project,IEnumerable<string> ids,string pageName,bool useIsometric,bool zoomToTargets,bool autoDetect,Action<string> progress){
             EnsureActiveAssemblyWindow(app,doc);
@@ -751,6 +803,8 @@ namespace TianGongCadSuite {
                         pt.Method="3d-parent-cylinder";
                         pt.Reason="";
                     }
+                    // 对共用同一 3D 模型（如同阀岛多阀片）而投影重合的点做自动纵向微错开，避免箭头叠成一团
+                    FanOutCoincidentPoints(package.Points);
                 }
 
                 // 仅作废像素差分兜底产出的点位，绝不误清前面已通过基准相机快照精确投影的 3D 点

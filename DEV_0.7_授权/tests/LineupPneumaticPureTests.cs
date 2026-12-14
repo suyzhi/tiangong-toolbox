@@ -902,12 +902,17 @@ static class LineupPneumaticPureTests {
             form.ModelMarkView.SetSearchForTest("");
             form.ModelMarkView.SelectMechanismForTest("");
 
-            // 贴边点选模式：缩小到右侧细长停靠窗并恢复原尺寸
+            // 贴边点选模式：缩小到右侧细长停靠窗并恢复原尺寸；离线无 CAD 时隐藏点选监听开关，且 AutoWatchEnabled 状态可安全暂停/恢复
+            Check(!form.ModelMarkView.WatchToggleVisibleForTest, "CAD watch toggle stays hidden when offline without CAD host");
             Size fullSize = form.Size;
             form.SetMarkDockMode(true);
             Application.DoEvents();
             Check(form.MarkDockMode && form.ModelMarkView.IsCompactDock && form.Width <= Ui.S(410) && form.Height >= Ui.S(480),
                 "SetMarkDockMode(true) docks slim vertical marking panel on screen edge");
+            form.ModelMarkView.AutoWatchEnabled = false;
+            Check(!form.ModelMarkView.AutoWatchEnabled, "AutoWatchEnabled can be paused to hide covers in CAD");
+            form.ModelMarkView.AutoWatchEnabled = true;
+            Check(form.ModelMarkView.AutoWatchEnabled, "AutoWatchEnabled resumes cleanly");
             form.SetMarkDockMode(false);
             Application.DoEvents();
             Check(!form.MarkDockMode && !form.ModelMarkView.IsCompactDock && Math.Abs(form.Width - fullSize.Width) <= 4,
@@ -948,6 +953,33 @@ static class LineupPneumaticPureTests {
             Check(pills.Length == 4 && pills[3].Right <= stepFlow.ClientSize.Width + 2,
                 "4th step pill (导出) remains unclipped inside stepFlow at MinimumSize");
 
+            form.Close();
+        }
+
+        // 5. 验证步骤②阀岛共用绑定 + 冲突共用模型 + 撤销联动（纯离线窗体）
+        string asmValve = Path.Combine(tmpDir, "SK26.01-ST110-ValveShare.asm");
+        File.WriteAllText(asmValve, "fixture");
+        var vProj = new LineupProject { AssemblyFile = asmValve, ProjectCode = "SK26.01", StationCode = "ST110", LineCode = "L1" };
+        var v1 = new LineupRecord { Category = "阀片", Number = "ST110-Y2V01", Description = "夹爪阀", Model = "SY5120", Mechanism = "夹爪机构", ReferenceKey = "K_ISLAND_Y2", InstancePath = new[] { "阀岛Y2", "FESTO_VUVG:1" } };
+        var v2 = new LineupRecord { Category = "阀片", Number = "ST110-Y2V02", Description = "压装阀", Model = "SY5120", Mechanism = "压装机构" };
+        var v3 = new LineupRecord { Category = "阀片", Number = "ST110-Y2V03", Description = "定位阀", Model = "SY5120", Mechanism = "定位机构" };
+        vProj.Records.AddRange(new[] { v1, v2, v3 });
+        vProj.Save(Path.ChangeExtension(asmValve, ".lineup.xml"));
+        using (var form = new LineupTableForm(asmValve, Path.Combine(tmpDir, "wf4-valve-models.xml"))) {
+            form.Show();
+            form.GoStep(1);
+            Application.DoEvents();
+            Check(form.ModelMarkView.VisibleItemCount == 3, "ModelMarkPanel Primary view includes all 3 valves on Y2");
+            Check(form.ModelMarkView.SelectedRecordId == v2.Id, "ModelMarkPanel auto-focuses first unbound valve v2");
+            form.ModelMarkView.SyncFromProject(v1.Id);
+            int applied = form.ModelMarkView.ApplyBoundValveToIslandSiblingsForTest();
+            Check(applied == 2, "ApplyBoundValveToIslandSiblings binds remaining 2 unbound sibling valves on Y2");
+            var reloaded = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
+            Check(reloaded.Records.All(r => r.ReferenceKey == "K_ISLAND_Y2"), "all 3 Y2 valves persisted with shared 3D ReferenceKey");
+            form.Undo();
+            Application.DoEvents();
+            var afterUndo = LineupProject.Load(Path.ChangeExtension(asmValve, ".lineup.xml"), asmValve);
+            Check(afterUndo.Records.Count(r => r.ReferenceKey == "K_ISLAND_Y2") == 1, "Undo in Step 2 cleanly reverts sibling valve batch bind");
             form.Close();
         }
     }

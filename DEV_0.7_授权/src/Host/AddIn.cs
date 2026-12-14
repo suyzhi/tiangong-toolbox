@@ -22,7 +22,7 @@ namespace TianGongCadSuite {
             Guard.Install();
             try{addin=instance;context=new ToolContext((F.Application)application);registry=ModuleCatalog.Create(context);
                 // GuiVersion 变了 CAD 才会按新的组名重建功能区按钮（firstTime=true）；改组名/增删按钮时要跟着加一。
-                addin.Description=Product.Name+" "+Product.Version;addin.GuiVersion=51;   /* 51：0.15.0 Lineup 四步极简流（导入 → 标记模型 → 截图标箭头 → 导出） */addin.Visible=true;
+                addin.Description=Product.Name+" "+Product.Version;addin.GuiVersion=52;   /* 52：0.15.1 Lineup 本地表格零适配容错、阀岛共用标记、三栏防截断渲染与二维无交叉布局 */addin.Visible=true;
                 events=new Connection(addin.AddInEvents,typeof(F.ISEAddInEvents),this);
                 // 按命令 ID 取（不要用下标：命令 1/4 已从功能区下线，下标会错位）
 diagnostics=new Diagnostics(context.Application,()=>Run(registry.Find(1)),()=>Run(registry.Find(2)),()=>Run(registry.Find(3)));addin.Object=diagnostics;
@@ -103,6 +103,7 @@ diagnostics=new Diagnostics(context.Application,()=>Run(registry.Find(1)),()=>Ru
         public void StartEntryReopenTests(string output){Result="";dispatcher.BeginInvoke((Action)(()=>{Result=RunTestsMode(output,"--entry-reopen");}));}
         public void StartTableTests(string output){Result="";dispatcher.BeginInvoke((Action)(()=>{Result=RunTestsMode(output,"--table-cad");}));}
         public void StartLineupTests(string output){Result="";dispatcher.BeginInvoke((Action)(()=>{Result=RunTestsMode(output,"--lineup");}));}
+        public void StartLineupWorkflowTests(string output){Result="";dispatcher.BeginInvoke((Action)(()=>{Result=RunTestsMode(output,"--lineup-workflow");}));}
         public void StartLineupReopenTests(string fixture){Result="";dispatcher.BeginInvoke((Action)(()=>{Result=RunTestsMode(fixture,"--lineup-reopen");}));}
         public void StartSpeedTests(string output){Result="";dispatcher.BeginInvoke((Action)(()=>{Result=RunTestsMode(output,"--autohole-speed");}));}   // 0.7.10 打孔计时（进程内）
         // 0.8.0 属性卡填写的真机探针（在 CAD 进程里跑：加密文件、装配里加载着的零件只有这里才测得到）

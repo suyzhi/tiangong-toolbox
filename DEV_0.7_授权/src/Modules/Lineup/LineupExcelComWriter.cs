@@ -58,7 +58,7 @@ namespace TianGongCadSuite {
     //   · 自动识别原表真实 BOM 页签名与列号，写入严格对齐公司模板的 ='BOM'!A行号 + VLOOKUP 公式，并自动静默剔除原表旧图已标编号。
     internal static class LineupExcelComWriter {
         const int MaxBomRows = 5000;
-        const int MaxBomCols = 15;
+        const int MaxBomCols = 30;
         const int ComWriteTimeoutMs = 45000;
         const int RpcECallRejected = unchecked((int)0x80010001);
         const int RpcEServerCallRetryLater = unchecked((int)0x8001010A);
@@ -405,15 +405,21 @@ namespace TianGongCadSuite {
 
                     var sheetNames = ReadSheetNames(sheets, sheetCount);
 
-                    // 1. 定位原表真实 BOM 页签并扫描「SK编号 -> 行号」与列映射
-                    int bomIdx = LineupXlsxReader.PickBomSheetIndex(sheetNames);
+                    // 1. 定位原表真实 BOM 页签并扫描「SK编号 -> 行号」与列映射（兼容改名页签，自动顺序探测）
+                    var bomCandidates = LineupXlsxReader.CandidateBomSheetOrder(sheetNames);
+                    int bomIdx = bomCandidates.Count > 0 ? bomCandidates[0] : -1;
                     LineupBomSheetRef bomRef = null;
-                    if (bomIdx >= 0 && bomIdx < sheetCount) {
+                    foreach (int candIdx in bomCandidates) {
+                        if (candIdx < 0 || candIdx >= sheetCount) continue;
                         try {
-                            bomWs = GetIndexed(sheets, "Item", bomIdx + 1);
-                            bomRef = ScanBomSheetRef(bomWs, sheetNames[bomIdx]);
+                            bomWs = GetIndexed(sheets, "Item", candIdx + 1);
+                            var candidateRef = ScanBomSheetRef(bomWs, sheetNames[candIdx]);
+                            if (candidateRef != null && candidateRef.RowByNumber != null && candidateRef.RowByNumber.Count > 0) {
+                                bomRef = candidateRef;
+                                bomIdx = candIdx;
+                                break;
+                            }
                         } catch {
-                            bomRef = null;
                         } finally {
                             Release(bomWs, false);
                             bomWs = null;
@@ -745,18 +751,22 @@ namespace TianGongCadSuite {
 
         static int ResolveBatchStartRow(object cadWs, LineupEmbedBatch batch, int minShapeRow) {
             // 优先验证原记录的 StartRow 是否正是插件生成的插图标题行（D列=“插图区域”且 A列=“名称/描述”）
-            if (IsPluginPageHeaderAt(cadWs, batch.StartRow, batch.EmbeddedPageNames)) return batch.StartRow;
+            if (IsPluginPageHeaderAt(cadWs, batch.StartRow, batch.EmbeddedPageNames, true)) return batch.StartRow;
 
-            // 若用户在上方插入/删除了行，根据刚找到的批次形状最小行向上回溯 3..6 行寻找标题行
+            // 若用户在上方插入/删除了行，或手改了 H3 页名，根据刚找到的批次形状最小行向上回溯寻找标题行
             if (minShapeRow < int.MaxValue && minShapeRow >= 4) {
                 for (int r = Math.Max(1, minShapeRow - 8); r <= minShapeRow; r++) {
-                    if (IsPluginPageHeaderAt(cadWs, r, batch.EmbeddedPageNames)) return r;
+                    if (IsPluginPageHeaderAt(cadWs, r, batch.EmbeddedPageNames, true)) return r;
+                }
+                for (int r = Math.Max(1, minShapeRow - 8); r <= minShapeRow; r++) {
+                    if (IsPluginPageHeaderAt(cadWs, r, null, false)) return r;
                 }
             }
+            if (IsPluginPageHeaderAt(cadWs, batch.StartRow, null, false)) return batch.StartRow;
             return -1;
         }
 
-        static bool IsPluginPageHeaderAt(object cadWs, int row, List<string> pageNames) {
+        static bool IsPluginPageHeaderAt(object cadWs, int row, List<string> pageNames, bool checkPageName) {
             if (row < 1) return false;
             object rng = null;
             try {
@@ -770,7 +780,7 @@ namespace TianGongCadSuite {
                 r0.TryGetValue(3, out d0);
                 if (!string.Equals((a0 ?? "").Trim(), "名称/描述", StringComparison.Ordinal)) return false;
                 if (!string.Equals((d0 ?? "").Trim(), "插图区域", StringComparison.Ordinal)) return false;
-                if (pageNames != null && pageNames.Count > 0 && !string.IsNullOrWhiteSpace(pageNames[0])) {
+                if (checkPageName && pageNames != null && pageNames.Count > 0 && !string.IsNullOrWhiteSpace(pageNames[0])) {
                     Dictionary<int, string> r2;
                     string h2 = "";
                     if (grid.TryGetValue(row + 2, out r2)) r2.TryGetValue(7, out h2);
@@ -944,11 +954,19 @@ namespace TianGongCadSuite {
             appendStartRow = Math.Max(1, contentBottom + 1);
         }
 
-        static bool IsExistingCalloutNumber(string raw) {
+        internal static bool IsExistingCalloutNumber(string raw) {
             if (string.IsNullOrWhiteSpace(raw)) return false;
             string s = raw.Trim();
             if (s.Length == 0 || CadHeaderTokens.Contains(s)) return false;
             if (s.StartsWith("=", StringComparison.Ordinal)) return false;
+            if (LineupXlsxReader.IsPlaceholderNumber(s)) return false;
+            // 过滤公司 V3.0 模板中的示例表头（如 "Y1C*/Y1C*H/*W/SE/E\n电气元件编号"），防止空白模板被误判为已有标注页
+            if (s.IndexOf('*') >= 0) return false;
+            if (s.IndexOf("元件编号", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("SK编号", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("插图区域", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("名称/描述", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("IO点位", StringComparison.OrdinalIgnoreCase) >= 0) return false;
             return true;
         }
 

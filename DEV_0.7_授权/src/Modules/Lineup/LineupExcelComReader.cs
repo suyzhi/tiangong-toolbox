@@ -16,7 +16,7 @@ namespace TianGongCadSuite {
     // · 严格隔离用户已打开的 Excel / WPS 窗口：只关闭本次新打开的工作簿，仅在由插件新拉起的空实例上调用 Quit()。
     internal static class LineupExcelComReader {
         const int MaxBomRows = 5000;
-        const int MaxBomCols = 15; // A..O，覆盖 10/11 列及少量冗余列
+        const int MaxBomCols = 30; // A..AD，覆盖标准 10/11 列及用户自定义拓展列
         const int ComEngineTimeoutMs = 20000; // 单个表格引擎最多等待 20 秒，防止隐藏密码/激活弹窗拖死 CAD
         const int RpcECallRejected = unchecked((int)0x80010001);
         const int RpcEServerCallRetryLater = unchecked((int)0x8001010A);
@@ -339,7 +339,7 @@ namespace TianGongCadSuite {
                     }
                 }
 
-                int bomIdx = LineupXlsxReader.PickBomSheetIndex(sheetNames);
+                var bomCandidates = LineupXlsxReader.CandidateBomSheetOrder(sheetNames);
                 int cadIdx = LineupXlsxReader.PickCadSheetIndex(sheetNames);
                 int logIdx = LineupXlsxReader.PickChangelogSheetIndex(sheetNames);
 
@@ -352,12 +352,30 @@ namespace TianGongCadSuite {
                     LogGrid = new SortedDictionary<int, Dictionary<int, string>>()
                 };
 
-                object bomWs = null;
-                try {
-                    bomWs = GetIndexed(sheets, "Item", bomIdx + 1);
-                    ReadBomWorksheet(bomWs, snap.BomGrid, snap.BomMerges, snap.BomStruckRows);
-                } finally {
-                    Release(bomWs);
+                // 按优先级尝试读取真实 BOM 页签：首选命中「第二版/BOM」者，若其不含 BOM 表头则自动向后探测其他工作表
+                foreach (int candIdx in bomCandidates) {
+                    var tryGrid = new SortedDictionary<int, Dictionary<int, string>>();
+                    var tryMerges = new List<LineupCellMerge>();
+                    var tryStruck = new HashSet<int>();
+                    object bomWs = null;
+                    bool hasBomHeader = false;
+                    try {
+                        bomWs = GetIndexed(sheets, "Item", candIdx + 1);
+                        hasBomHeader = ReadBomWorksheet(bomWs, tryGrid, tryMerges, tryStruck);
+                    } finally {
+                        Release(bomWs);
+                    }
+                    if (snap.BomGrid.Count == 0 && tryGrid.Count > 0) {
+                        snap.BomGrid = tryGrid;
+                        snap.BomMerges = tryMerges;
+                        snap.BomStruckRows = tryStruck;
+                    }
+                    if (hasBomHeader) {
+                        snap.BomGrid = tryGrid;
+                        snap.BomMerges = tryMerges;
+                        snap.BomStruckRows = tryStruck;
+                        break;
+                    }
                 }
 
                 if (cadIdx >= 0) {
@@ -494,7 +512,7 @@ namespace TianGongCadSuite {
             throw new InvalidOperationException("表格组件持续繁忙，无法打开工作簿。");
         }
 
-        static void ReadBomWorksheet(
+        static bool ReadBomWorksheet(
             object ws,
             SortedDictionary<int, Dictionary<int, string>> grid,
             List<LineupCellMerge> merges,
@@ -505,18 +523,18 @@ namespace TianGongCadSuite {
             object readRange = null;
             try {
                 usedRange = GetProp(ws, "UsedRange");
-                if (usedRange == null) return;
+                if (usedRange == null) return false;
                 int firstRow = Convert.ToInt32(GetProp(usedRange, "Row"));
                 int firstCol = Convert.ToInt32(GetProp(usedRange, "Column"));
                 usedRows = GetProp(usedRange, "Rows");
                 usedCols = GetProp(usedRange, "Columns");
                 int rowCount = Convert.ToInt32(GetProp(usedRows, "Count"));
                 int colCount = Convert.ToInt32(GetProp(usedCols, "Count"));
-                if (rowCount <= 0 || colCount <= 0 || firstCol > MaxBomCols) return;
+                if (rowCount <= 0 || colCount <= 0 || firstCol > MaxBomCols) return false;
 
                 int maxRow = Math.Min(firstRow + rowCount - 1, MaxBomRows);
                 int maxCol = Math.Min(firstCol + colCount - 1, MaxBomCols);
-                if (maxRow < firstRow || maxCol < firstCol) return;
+                if (maxRow < firstRow || maxCol < firstCol) return false;
 
                 string addr = ColLetters(firstCol) + firstRow + ":" + ColLetters(maxCol) + maxRow;
                 readRange = GetIndexed(ws, "Range", addr);
@@ -532,12 +550,14 @@ namespace TianGongCadSuite {
                     var cand = LineupXlsxReader.TryMapBomHeaders(kv.Value);
                     if (cand != null) { headerRow = kv.Key; colMapping = cand; break; }
                 }
+                if (colMapping == null) return false;
 
                 // 仅对可能存在纵向合并的列、且仅对“下一行该列为空”的候选格查询 MergeArea，避开全宽分区标题引发的数千次 COM 往返
                 ReadVerticalMerges(ws, firstRow, maxRow, firstCol, maxCol, headerRow, colMapping, grid, merges);
 
                 // 对真实映射出的编号/描述列使用递归二分区间探测删除线（O(K log N) COM 调用，避免中大型表超时）
                 ReadStrikethroughRows(ws, firstRow, maxRow, headerRow, colMapping, grid, struckRows);
+                return true;
             } finally {
                 Release(readRange);
                 Release(usedCols);
@@ -630,10 +650,10 @@ namespace TianGongCadSuite {
             List<LineupCellMerge> merges) {
             var seen = new HashSet<string>(StringComparer.Ordinal);
 
-            // 仅探测可能纵向合并的列（安装方式/机构名称/传感器接口类型/备注），绕开被全宽分区横条污染的 A..G 列
+            // 探测可能存在纵向合并的业务列（描述/型号/品牌/原位/安装方式/机构名称/传感器接口类型/备注），绕开被全宽分区横条污染的编号列
             var candidateCols0 = new List<int>();
             if (colMapping != null) {
-                foreach (int fi in new[] { 7, 8, 9, 10 }) {
+                foreach (int fi in new[] { 3, 4, 5, 6, 7, 8, 9, 10 }) {
                     int c0 = colMapping[fi];
                     if (c0 >= firstCol - 1 && c0 <= maxCol - 1 && !candidateCols0.Contains(c0)) candidateCols0.Add(c0);
                 }

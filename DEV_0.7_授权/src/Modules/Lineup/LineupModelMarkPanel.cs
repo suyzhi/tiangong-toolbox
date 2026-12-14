@@ -27,6 +27,7 @@ namespace TianGongCadSuite {
         readonly Action onGoNextStep;
         readonly Action onImportExcel;
         readonly Action onUndo;
+        readonly Func<bool> canUndo;
         readonly Action<string, Color> showToast;
         readonly Action<string> reportStatus;
 
@@ -34,6 +35,7 @@ namespace TianGongCadSuite {
         bool compactDock;
         bool syncingFilters;
         bool highlightAllActive;
+        bool autoWatchOn = true;
         dynamic allHighlightSet;
 
         // 实时 CAD 选择监听
@@ -43,6 +45,7 @@ namespace TianGongCadSuite {
         string watchHandled = "";
         string conflictRecordId = "";
         LineupRecord pendingConflictCad;
+        string islandSuggestSourceId = "";
 
         // 顶部摘要与主动作区
         readonly Panel headerBar = new Panel();
@@ -67,21 +70,28 @@ namespace TianGongCadSuite {
         readonly RoundBox targetCard = new RoundBox();
         readonly Label targetPrimaryLbl = new Label();
         readonly Label targetSubLbl = new Label();
-        readonly CheckBox chkAutoWatch = new CheckBox { Text = "CAD 点选自动绑定", AutoSize = true, Checked = true, BackColor = Color.Transparent };
+        readonly Button btnWatchToggle;
         readonly Button btnBindNow;
         readonly Button btnSkipNext;
         readonly Button btnLocate;
         readonly Button btnUnbind;
 
-        // 冲突内联提示条（不弹打断式弹窗）
+        // 冲突内联提示条（支持「共用此模型 / 改绑到此行 / 跳到原行」，不弹打断式弹窗）
         readonly RoundBox conflictBar = new RoundBox();
         readonly Label conflictLbl = new Label();
+        readonly Button btnConflictShare;
         readonly Button btnConflictReplace;
         readonly Button btnConflictJump;
         readonly Button btnConflictDismiss;
 
-        // 列表与右键菜单
-        readonly ListBox itemList = new ListBox();
+        // 同阀岛快捷共用提示条（绑定单片阀后自动提示一键共用给同阀岛其余未标阀片）
+        readonly RoundBox islandBar = new RoundBox();
+        readonly Label islandLbl = new Label();
+        readonly Button btnIslandApply;
+        readonly Button btnIslandDismiss;
+
+        // 列表与右键菜单（无闪烁双缓冲列表）
+        readonly SmoothListBox itemList = new SmoothListBox();
         readonly Label emptyLabel = new Label();
         readonly ContextMenuStrip rowMenu = Ui.Menu();
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 10000, InitialDelay = 250 };
@@ -100,6 +110,7 @@ namespace TianGongCadSuite {
             public string Category = "";
             public string CadName = "";
             public bool IsBound;
+            public int SharedCount;
             public string FullTooltip = "";
         }
 
@@ -116,10 +127,19 @@ namespace TianGongCadSuite {
         }
         public bool HighlightAllActive { get { return highlightAllActive; } }
         public bool AutoWatchEnabled {
-            get { return chkAutoWatch.Checked; }
-            set { chkAutoWatch.Checked = value; UpdateWatchTimerState(); }
+            get { return autoWatchOn; }
+            set {
+                if (autoWatchOn == value) return;
+                autoWatchOn = value;
+                if (autoWatchOn) SeedCurrentCadSelection();
+                UpdateWatchToggleVisual();
+                UpdateWatchTimerState();
+                UpdateTargetCard();
+            }
         }
         internal bool HasConflictBannerForTest { get { return conflictBar.Visible; } }
+        internal bool HasIslandBannerForTest { get { return islandBar.Visible; } }
+        internal bool WatchToggleVisibleForTest { get { return btnWatchToggle.Visible; } }
         internal void SelectMechanismForTest(string mechanismName) {
             for (int i = 0; i < cmbMechanism.Items.Count; i++) {
                 var ch = cmbMechanism.Items[i] as MechChoice;
@@ -141,6 +161,12 @@ namespace TianGongCadSuite {
         internal void UnbindSelectedForTest() { UnbindSelected(); }
         internal void ToggleHighlightAllForTest() { ToggleHighlightAllBound(); }
         internal void ResolveConflictReplaceForTest() { ResolveConflictByReplacing(); }
+        internal void ResolveConflictShareForTest() { ResolveConflictBySharing(); }
+        internal int ApplyBoundValveToIslandSiblingsForTest() { return ApplyCurrentValveToIslandSiblings(); }
+        internal void RefreshHighlightAfterExternalChange() {
+            UpdateDockUndoState();
+            if (highlightAllActive) RefreshAllBoundHighlight();
+        }
 
         public LineupModelMarkPanel(
             F.Application host,
@@ -154,7 +180,8 @@ namespace TianGongCadSuite {
             Action onImportExcelFn,
             Action onUndoFn,
             Action<string, Color> showToastFn,
-            Action<string> reportStatusFn) {
+            Action<string> reportStatusFn,
+            Func<bool> canUndoFn = null) {
 
             app = host;
             assembly = doc;
@@ -166,6 +193,7 @@ namespace TianGongCadSuite {
             onGoNextStep = onGoNextStepFn;
             onImportExcel = onImportExcelFn;
             onUndo = onUndoFn;
+            canUndo = canUndoFn;
             showToast = showToastFn;
             reportStatus = reportStatusFn;
 
@@ -182,25 +210,35 @@ namespace TianGongCadSuite {
             btnSearchClear = Ui.Small("×");
             ((FlatButton)btnSearchClear).SetFore(Ui.Muted);
 
-            btnBindNow = Ui.Primary("绑当前选中", 92, 28);
+            btnWatchToggle = Ui.Secondary("● 点选即绑", 96, 28);
+            btnWatchToggle.Font = Ui.F8;
+            btnBindNow = Ui.Primary("绑选中", 68, 28);
             btnBindNow.Font = Ui.F8;
-            btnSkipNext = Ui.Secondary("跳过", 54, 28);
+            btnSkipNext = Ui.Secondary("跳过", 50, 28);
             btnSkipNext.Font = Ui.F8;
             ((FlatButton)btnSkipNext).SetFore(Ui.Text2);
-            btnLocate = Ui.Secondary("CAD定位", 72, 28);
+            btnLocate = Ui.Secondary("定位", 50, 28);
             btnLocate.Font = Ui.F8;
             ((FlatButton)btnLocate).SetFore(Ui.Text2);
-            btnUnbind = Ui.Secondary("解绑", 54, 28);
+            btnUnbind = Ui.Secondary("解绑", 50, 28);
             btnUnbind.Font = Ui.F8;
             ((FlatButton)btnUnbind).SetFore(Ui.Bad);
 
-            btnConflictReplace = Ui.Primary("替换绑定到此行", 112, 26);
+            btnConflictShare = Ui.Primary("共用此模型", 88, 26);
+            btnConflictShare.Font = Ui.F8;
+            btnConflictReplace = Ui.Secondary("改绑到此行", 86, 26);
             btnConflictReplace.Font = Ui.F8;
-            btnConflictJump = Ui.Secondary("跳到原绑定行", 92, 26);
+            ((FlatButton)btnConflictReplace).SetFore(Ui.Warn);
+            btnConflictJump = Ui.Secondary("跳原行", 62, 26);
             btnConflictJump.Font = Ui.F8;
             ((FlatButton)btnConflictJump).SetFore(Ui.Text2);
             btnConflictDismiss = Ui.Small("×");
             ((FlatButton)btnConflictDismiss).SetFore(Ui.Muted);
+
+            btnIslandApply = Ui.Primary("同阀岛全部共用", 118, 26);
+            btnIslandApply.Font = Ui.F8;
+            btnIslandDismiss = Ui.Small("×");
+            ((FlatButton)btnIslandDismiss).SetFore(Ui.Muted);
 
             btnDockUndo = Ui.Secondary("撤销", 64, 32);
             btnDockNext = Ui.Primary("完成标记，截图标箭头 →", 180, 34);
@@ -352,35 +390,31 @@ namespace TianGongCadSuite {
             var targetBtns = new FlowLayoutPanel {
                 Dock = DockStyle.Right, AutoSize = true, WrapContents = false, BackColor = Ui.AccentSoft, Padding = Ui.SPad(6, 10, 0, 0)
             };
-            chkAutoWatch.Font = Ui.F8;
-            chkAutoWatch.ForeColor = Ui.Accent;
-            chkAutoWatch.Margin = Ui.SPad(0, 6, 8, 0);
-            chkAutoWatch.CheckedChanged += (s, e) => {
-                if (chkAutoWatch.Checked) SeedCurrentCadSelection();
-                UpdateWatchTimerState();
-                UpdateTargetCard();
-            };
-            btnBindNow.Margin = Ui.SPad(0, 1, 5, 0);
-            btnSkipNext.Margin = Ui.SPad(0, 2, 4, 0);
-            btnLocate.Margin = Ui.SPad(0, 2, 4, 0);
-            btnUnbind.Margin = Ui.SPad(0, 2, 0, 0);
+            btnWatchToggle.Margin = Ui.SPad(0, 1, 5, 0);
+            btnBindNow.Margin = Ui.SPad(0, 1, 4, 0);
+            btnSkipNext.Margin = Ui.SPad(0, 1, 4, 0);
+            btnLocate.Margin = Ui.SPad(0, 1, 4, 0);
+            btnUnbind.Margin = Ui.SPad(0, 1, 0, 0);
 
+            btnWatchToggle.Click += (s, e) => { AutoWatchEnabled = !AutoWatchEnabled; };
+            tips.SetToolTip(btnWatchToggle, "切换「点选即绑 / 暂停」：需要点击隐藏外壳或检查模型时点此暂停（快捷键 P），避免误绑");
             btnBindNow.Click += (s, e) => Try(BindSelectedFromCadManual);
             btnSkipNext.Click += (s, e) => SelectNextUnbound(true);
             btnLocate.Click += (s, e) => Try(LocateSelectedInCad);
             btnUnbind.Click += (s, e) => Try(UnbindSelected);
 
-            targetBtns.Controls.AddRange(new Control[] { chkAutoWatch, btnBindNow, btnSkipNext, btnLocate, btnUnbind });
+            targetBtns.Controls.AddRange(new Control[] { btnWatchToggle, btnBindNow, btnSkipNext, btnLocate, btnUnbind });
             targetCard.Controls.Add(targetTextWrap);
             targetCard.Controls.Add(targetBtns);
             targetCard.Tag = targetBtns;
             targetCard.Resize += (s, e) => LayoutTargetCard();
+            UpdateWatchToggleVisual();
 
             var cardGap = new Panel { Dock = DockStyle.Top, Height = Ui.S(6), BackColor = Ui.Bg };
 
-            // ---- 4. 冲突内联提示条（默认隐藏） ----
+            // ---- 4. 冲突内联提示条（默认隐藏；窄屏自动双行防止文字被按钮挤没） ----
             conflictBar.Dock = DockStyle.Top;
-            conflictBar.Height = Ui.S(38);
+            conflictBar.Height = Ui.S(40);
             conflictBar.Fill = Ui.WarnSoft;
             conflictBar.Radius = Ui.S(7);
             conflictBar.Padding = Ui.SPad(10, 4, 8, 4);
@@ -394,15 +428,47 @@ namespace TianGongCadSuite {
             conflictLbl.AutoEllipsis = true;
 
             var confBtns = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, BackColor = Ui.WarnSoft, Padding = Ui.SPad(4, 2, 0, 0) };
+            btnConflictShare.Margin = Ui.SPad(0, 0, 4, 0);
             btnConflictReplace.Margin = Ui.SPad(0, 0, 4, 0);
-            btnConflictJump.Margin = Ui.SPad(0, 1, 4, 0);
-            btnConflictDismiss.Margin = Ui.SPad(0, 1, 0, 0);
+            btnConflictJump.Margin = Ui.SPad(0, 0, 4, 0);
+            btnConflictDismiss.Margin = Ui.SPad(0, 0, 0, 0);
+            tips.SetToolTip(btnConflictShare, "将同一 3D 模型同时绑定给当前行（不解绑原行；适用于同阀岛多片电磁阀、组合件等，截图时自动错开箭头）");
+            tips.SetToolTip(btnConflictReplace, "解除原行的 3D 绑定，改为绑定到当前行");
+            btnConflictShare.Click += (s, e) => Try(ResolveConflictBySharing);
             btnConflictReplace.Click += (s, e) => Try(ResolveConflictByReplacing);
             btnConflictJump.Click += (s, e) => Try(JumpToConflictRecord);
             btnConflictDismiss.Click += (s, e) => ClearConflictBanner();
-            confBtns.Controls.AddRange(new Control[] { btnConflictReplace, btnConflictJump, btnConflictDismiss });
+            confBtns.Controls.AddRange(new Control[] { btnConflictShare, btnConflictReplace, btnConflictJump, btnConflictDismiss });
             conflictBar.Controls.Add(conflictLbl);
             conflictBar.Controls.Add(confBtns);
+            conflictBar.Tag = confBtns;
+            conflictBar.Resize += (s, e) => LayoutConflictBar();
+
+            // ---- 4b. 同阀岛快捷共用提示条（绑定单片阀后自动出现，一键套用到同阀岛其余未标阀片） ----
+            islandBar.Dock = DockStyle.Top;
+            islandBar.Height = Ui.S(38);
+            islandBar.Fill = Ui.OkSoft;
+            islandBar.Radius = Ui.S(7);
+            islandBar.Padding = Ui.SPad(10, 4, 8, 4);
+            islandBar.Visible = false;
+
+            islandLbl.Dock = DockStyle.Fill;
+            islandLbl.Font = Ui.F8;
+            islandLbl.ForeColor = Ui.Ok;
+            islandLbl.BackColor = Color.Transparent;
+            islandLbl.TextAlign = ContentAlignment.MiddleLeft;
+            islandLbl.AutoEllipsis = true;
+
+            var islBtns = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, BackColor = Ui.OkSoft, Padding = Ui.SPad(4, 2, 0, 0) };
+            btnIslandApply.Margin = Ui.SPad(0, 0, 4, 0);
+            btnIslandDismiss.Margin = Ui.SPad(0, 0, 0, 0);
+            btnIslandApply.Click += (s, e) => Try(() => ApplyCurrentValveToIslandSiblings());
+            btnIslandDismiss.Click += (s, e) => ClearIslandBanner();
+            islBtns.Controls.AddRange(new Control[] { btnIslandApply, btnIslandDismiss });
+            islandBar.Controls.Add(islandLbl);
+            islandBar.Controls.Add(islBtns);
+            islandBar.Tag = islBtns;
+            islandBar.Resize += (s, e) => LayoutIslandBar();
 
             // ---- 5. 列表主区域 ----
             var listHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(1) };
@@ -436,8 +502,9 @@ namespace TianGongCadSuite {
                 else tips.SetToolTip(itemList, "");
             };
             itemList.KeyDown += (s, e) => {
-                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Try(BindSelectedFromCadManual); }
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Try(OnListEnterKey); }
                 else if (e.KeyCode == Keys.Space) { e.SuppressKeyPress = true; SelectNextUnbound(true); }
+                else if (e.KeyCode == Keys.P && !e.Control && !e.Alt) { e.SuppressKeyPress = true; AutoWatchEnabled = !AutoWatchEnabled; }
                 else if (e.KeyCode == Keys.Delete) { e.SuppressKeyPress = true; Try(UnbindSelected); }
             };
 
@@ -467,6 +534,7 @@ namespace TianGongCadSuite {
             dockFooter.Controls.Add(btnDockNext);
 
             Controls.Add(listHost);
+            Controls.Add(islandBar);
             Controls.Add(conflictBar);
             Controls.Add(cardGap);
             Controls.Add(targetCard);
@@ -476,6 +544,8 @@ namespace TianGongCadSuite {
 
             LayoutFilterBar();
             LayoutTargetCard();
+            LayoutConflictBar();
+            LayoutIslandBar();
         }
 
         void BuildContextMenu() {
@@ -486,9 +556,11 @@ namespace TianGongCadSuite {
                 rowMenu.Items.Add(mi);
             };
             add("绑定 CAD 当前选中模型到此行", BindSelectedFromCadManual, "accent");
+            add("套用此阀片 3D 到同阀岛其余未标阀片", () => ApplyCurrentValveToIslandSiblings(), null);
             add("在 CAD 中定位并缩放此模型", LocateSelectedInCad, null);
             add("跳到下一条未标记项", () => SelectNextUnbound(true), null);
             rowMenu.Items.Add(new ToolStripSeparator());
+            add("切换暂停 / 恢复「点选即绑」(P)", () => { AutoWatchEnabled = !AutoWatchEnabled; }, null);
             add("切换高亮所有已标模型", ToggleHighlightAllBound, null);
             add("解除此行 3D 绑定", UnbindSelected, "danger");
             Ui.StyleMenu(rowMenu);
@@ -503,16 +575,71 @@ namespace TianGongCadSuite {
             btnSyncExcel.Visible = !compact;
             dockFooter.Visible = compact;
             if (compact) {
-                chkAutoWatch.Checked = true;
+                autoWatchOn = true;
                 SeedCurrentCadSelection();
+                UpdateWatchToggleVisual();
             }
             UpdateProgressHeader();
             UpdateHighlightButtonVisual();
+            UpdateDockUndoState();
             UpdateWatchTimerState();
             LayoutFilterBar();
             LayoutTargetCard();
+            LayoutConflictBar();
+            LayoutIslandBar();
             UpdateTargetCard();
             itemList.Invalidate();
+        }
+
+        void UpdateWatchToggleVisual() {
+            if (compactDock) btnWatchToggle.Text = autoWatchOn ? "● 即绑" : "⏸ 暂停";
+            else btnWatchToggle.Text = autoWatchOn ? "● 点选即绑" : "⏸ 已暂停";
+            var fb = btnWatchToggle as FlatButton;
+            if (fb != null) {
+                if (autoWatchOn) fb.SetPalette(Color.White, Ui.Accent, Ui.AccentRing);
+                else fb.SetPalette(Ui.WarnSoft, Ui.Warn, Color.FromArgb(0xF5, 0x9E, 0x0B));
+            }
+            Ui.FitButton(btnWatchToggle);
+        }
+
+        void UpdateDockUndoState() {
+            if (btnDockUndo != null && canUndo != null) btnDockUndo.Enabled = canUndo();
+        }
+
+        void LayoutConflictBar() {
+            var btns = conflictBar.Tag as FlowLayoutPanel;
+            if (btns == null) return;
+            if (compactDock || conflictBar.ClientSize.Width < Ui.S(620)) {
+                conflictLbl.Dock = DockStyle.Top;
+                conflictLbl.Height = Ui.S(20);
+                btns.Dock = DockStyle.Bottom;
+                btns.Height = Ui.S(30);
+                btns.Padding = Ui.SPad(0, 2, 0, 0);
+                conflictBar.Height = Ui.S(58);
+            } else {
+                conflictLbl.Dock = DockStyle.Fill;
+                btns.Dock = DockStyle.Right;
+                btns.Padding = Ui.SPad(4, 2, 0, 0);
+                conflictBar.Height = Ui.S(40);
+            }
+        }
+
+        void LayoutIslandBar() {
+            var btns = islandBar.Tag as FlowLayoutPanel;
+            if (btns == null) return;
+            if (compactDock || islandBar.ClientSize.Width < Ui.S(520)) {
+                islandLbl.Dock = DockStyle.Top;
+                islandLbl.Height = Ui.S(20);
+                btns.Dock = DockStyle.Bottom;
+                btns.Height = Ui.S(30);
+                btns.Padding = Ui.SPad(0, 2, 0, 0);
+                islandBar.Height = Ui.S(58);
+            } else {
+                islandLbl.Dock = DockStyle.Fill;
+                btns.Dock = DockStyle.Right;
+                btns.Padding = Ui.SPad(4, 2, 0, 0);
+                islandBar.Height = Ui.S(38);
+            }
         }
 
         void LayoutFilterBar() {
@@ -547,16 +674,27 @@ namespace TianGongCadSuite {
         void LayoutTargetCard() {
             var btns = targetCard.Tag as FlowLayoutPanel;
             if (btns == null) return;
-            if (compactDock || targetCard.ClientSize.Width < Ui.S(640)) {
+            btnWatchToggle.Visible = app != null && assembly != null;
+            UpdateWatchToggleVisual();
+            bool narrow = compactDock || targetCard.ClientSize.Width < Ui.S(680);
+            int gap = Ui.S(narrow ? 3 : 4);
+            btnWatchToggle.Margin = new Padding(0, Ui.S(1), gap, 0);
+            btnBindNow.Margin = new Padding(0, Ui.S(1), gap, 0);
+            btnSkipNext.Margin = new Padding(0, Ui.S(1), gap, 0);
+            btnLocate.Margin = new Padding(0, Ui.S(1), gap, 0);
+            btnUnbind.Margin = new Padding(0, Ui.S(1), 0, 0);
+            btnBindNow.Width = Ui.S(narrow ? 58 : 68);
+            btnSkipNext.Width = Ui.S(narrow ? 44 : 50);
+            btnLocate.Width = Ui.S(narrow ? 44 : 50);
+            btnUnbind.Width = Ui.S(narrow ? 44 : 50);
+            if (narrow) {
                 btns.Dock = DockStyle.Bottom;
                 btns.Height = Ui.S(32);
                 btns.Padding = Ui.SPad(0, 4, 0, 0);
-                chkAutoWatch.Visible = false;
-                targetCard.Height = Ui.S(90);
+                targetCard.Height = Ui.S(92);
             } else {
                 btns.Dock = DockStyle.Right;
                 btns.Padding = Ui.SPad(6, 10, 0, 0);
-                chkAutoWatch.Visible = true;
                 targetCard.Height = Ui.S(64);
             }
         }
@@ -569,6 +707,7 @@ namespace TianGongCadSuite {
             RebuildMechanismDropdown();
             RebuildVisibleList(selectId);
             UpdateProgressHeader();
+            UpdateDockUndoState();
             UpdateWatchTimerState();
         }
 
@@ -615,6 +754,13 @@ namespace TianGongCadSuite {
             string q = (txtSearch.Text ?? "").Trim();
 
             if (project != null && project.Records != null) {
+                var keyCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var recAll in project.Records) {
+                    if (recAll == null || string.IsNullOrEmpty(recAll.ReferenceKey)) continue;
+                    int cnt;
+                    keyCounts.TryGetValue(recAll.ReferenceKey, out cnt);
+                    keyCounts[recAll.ReferenceKey] = cnt + 1;
+                }
                 foreach (var r in project.Records) {
                     bool includeHw = statusMode == 3 || catFilter == "气缸传感器";
                     if (!LineupWorkflowOps.IsMarkableRecord(r, includeHw)) continue;
@@ -636,7 +782,9 @@ namespace TianGongCadSuite {
                     }
 
                     string cadName = "";
+                    int sharedCnt = 0;
                     if (bound) {
+                        keyCounts.TryGetValue(r.ReferenceKey, out sharedCnt);
                         if (r.InstancePath != null && r.InstancePath.Length > 0) cadName = r.InstancePath[r.InstancePath.Length - 1];
                         else if (!string.IsNullOrEmpty(r.SourceFile)) cadName = Path.GetFileNameWithoutExtension(r.SourceFile);
                         else cadName = "已绑定 3D";
@@ -651,9 +799,10 @@ namespace TianGongCadSuite {
                         Category = cat,
                         CadName = cadName,
                         IsBound = bound,
+                        SharedCount = sharedCnt,
                         FullTooltip = LineupWorkflowOps.FormatRecordLabel(project, r, true)
                             + (mech.Length > 0 ? "\n机构：" + mech : "")
-                            + (bound ? ("\n已绑 3D：" + string.Join(" / ", r.InstancePath ?? new string[0])) : "\n尚未标记 3D 模型")
+                            + (bound ? ("\n已绑 3D：" + string.Join(" / ", r.InstancePath ?? new string[0]) + (sharedCnt > 1 ? ("（共 " + sharedCnt + " 项共用此模型）") : "")) : "\n尚未标记 3D 模型")
                     });
                 }
             }
@@ -669,7 +818,7 @@ namespace TianGongCadSuite {
             itemList.Visible = !empty;
             if (empty) {
                 emptyLabel.Text = !hasAnyRecord
-                    ? "当前还没有 Lineup 清单数据，请先在「① 导入 Lineup」导入本地 / 加密表格。"
+                    ? "当前还没有 Lineup 清单数据，请先在「① 导入清单」导入本地 / 加密表格。"
                     : (statusMode == 1 ? "✓ 当前筛选范围内所有器件均已标记完成！可直接点右下角「下一步：截图标箭头 →」。" : "当前筛选条件下没有匹配的器件，试试切换机构或清空搜索词。");
             } else {
                 int selIdx = -1;
@@ -742,17 +891,18 @@ namespace TianGongCadSuite {
                 targetCard.Fill = Ui.OkSoft;
                 targetPrimaryLbl.ForeColor = Ui.Ok;
                 targetPrimaryLbl.Text = "✓ 已标记：" + en.Number + (en.Description.Length > 0 ? " · " + en.Description : "");
-                targetSubLbl.Text = "已关联 3D：" + en.CadName
-                    + (hasCad ? (chkAutoWatch.Checked ? "  |  在 CAD 重选零件可改绑，双击列表项可定位" : "  |  点「CAD定位」核对位置") : "");
+                string sharedTip = en.SharedCount > 1 ? ("（" + en.SharedCount + "项共用）") : "";
+                targetSubLbl.Text = "已关联 3D：" + en.CadName + sharedTip
+                    + (hasCad ? (autoWatchOn ? "  |  重选零件可改绑，双击列表项可定位" : "  |  点选已暂停（可自由隐藏外壳/查看），点「定位」核对") : "");
             } else {
-                targetCard.Fill = Ui.AccentSoft;
-                targetPrimaryLbl.ForeColor = Ui.Accent;
-                targetPrimaryLbl.Text = "▶ 待标记：" + en.Number + (en.Description.Length > 0 ? " · " + en.Description : "");
+                targetCard.Fill = autoWatchOn ? Ui.AccentSoft : Ui.WarnSoft;
+                targetPrimaryLbl.ForeColor = autoWatchOn ? Ui.Accent : Ui.Warn;
+                targetPrimaryLbl.Text = (autoWatchOn ? "▶ 待标记：" : "⏸ 待标记：") + en.Number + (en.Description.Length > 0 ? " · " + en.Description : "");
                 string meta = (en.Model.Length > 0 ? "型号 " + en.Model + " · " : "") + en.Mechanism;
                 targetSubLbl.Text = hasCad
-                    ? (chkAutoWatch.Checked
-                        ? (meta + "  ——  直接去天工三维视图点击对应模型，选中即自动绑定并跳下一条")
-                        : (meta + "  ——  在 CAD 中选中模型后点击右侧「绑当前选中」"))
+                    ? (autoWatchOn
+                        ? (meta + "  ——  在 CAD 直接点击模型即自动绑定并跳下一条（需隐藏外壳请点「● 点选即绑」暂停）")
+                        : (meta + "  ——  已暂停自动绑定：可自由隐藏遮挡外壳，选好模型后点「绑选中」或恢复点选"))
                     : (meta + "（离线模式）");
             }
             var btnsRef = targetCard.Tag as FlowLayoutPanel;
@@ -808,9 +958,11 @@ namespace TianGongCadSuite {
                 Ui.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-            // 右侧显示 3D 绑定状态
+            // 右侧显示 3D 绑定状态（共用模型附带 ×N 标注）
             var rightRect = new Rectangle(card.Right - rightColW - Ui.S(8), card.Y + Ui.S(4), rightColW, card.Height - Ui.S(8));
-            string badge = en.IsBound ? ("✓ " + en.CadName) : "待标记";
+            string badge = en.IsBound
+                ? ("✓ " + en.CadName + (en.SharedCount > 1 ? (" (×" + en.SharedCount + ")") : ""))
+                : "待标记";
             TextRenderer.DrawText(g, badge, Ui.F8, rightRect,
                 en.IsBound ? Ui.Ok : Ui.Faint,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -818,7 +970,7 @@ namespace TianGongCadSuite {
 
         // ==================== CAD 监听与绑定逻辑 ====================
         void UpdateWatchTimerState() {
-            bool shouldRun = Visible && app != null && assembly != null && chkAutoWatch.Checked;
+            bool shouldRun = Visible && app != null && assembly != null && autoWatchOn;
             if (shouldRun && !watchTimer.Enabled) {
                 SeedCurrentCadSelection();
                 watchTimer.Start();
@@ -842,7 +994,7 @@ namespace TianGongCadSuite {
         }
 
         void PollCadSelection() {
-            if (watchBusy || !Visible || app == null || assembly == null || !chkAutoWatch.Checked) return;
+            if (watchBusy || !Visible || app == null || assembly == null || !autoWatchOn) return;
             watchBusy = true;
             try {
                 int count = 0;
@@ -908,6 +1060,9 @@ namespace TianGongCadSuite {
             rec.SourceFile = captured.SourceFile;
             rec.InstancePath = captured.InstancePath;
 
+            // 若刚绑定的是阀片，检查同一阀岛是否还有其他未标阀片，弹出无打断一键共用条（省去对同一阀岛反复点选）
+            var siblingValves = LineupWorkflowOps.FindSiblingIslandValves(next, rec, true);
+
             string nextFocusId = autoAdvance ? FindNextUnboundIdAfter(recordId) : recordId;
             if (string.IsNullOrEmpty(nextFocusId)) nextFocusId = recordId;
 
@@ -917,11 +1072,67 @@ namespace TianGongCadSuite {
             watchHandled = "";
 
             SyncFromProject(nextFocusId);
+            if (siblingValves.Count > 0) ShowIslandSuggestBanner(rec, siblingValves.Count);
+            else ClearIslandBanner();
             if (highlightAllActive) RefreshAllBoundHighlight();
             if (showToast != null) showToast("✓ 已标记 " + rec.Number + (nextFocusId != recordId ? "，已自动跳到下一条" : ""), Ui.Ok);
         }
 
-        string FindNextUnboundIdAfter(string currentId) {
+        void ShowIslandSuggestBanner(LineupRecord boundValve, int siblingCount) {
+            if (boundValve == null || siblingCount <= 0) { ClearIslandBanner(); return; }
+            string key = LineupNumbering.IslandKey(boundValve.Number);
+            islandSuggestSourceId = boundValve.Id;
+            islandLbl.Text = "阀岛 " + key + " 还有 " + siblingCount + " 个未标阀片，可一键共用刚选中的阀岛 3D 模型";
+            btnIslandApply.Text = "一键共用 (" + siblingCount + "个)";
+            Ui.FitButton(btnIslandApply);
+            islandBar.Visible = true;
+            LayoutIslandBar();
+        }
+
+        void ClearIslandBanner() {
+            islandSuggestSourceId = "";
+            if (islandBar.Visible) islandBar.Visible = false;
+        }
+
+        int ApplyCurrentValveToIslandSiblings() {
+            if (project == null || project.Records == null) return 0;
+            LineupRecord src = null;
+            if (!string.IsNullOrEmpty(islandSuggestSourceId)) {
+                src = project.Records.FirstOrDefault(r => r.Id == islandSuggestSourceId && !string.IsNullOrEmpty(r.ReferenceKey));
+            }
+            if (src == null) {
+                var en = CurrentEntry();
+                if (en != null && en.Record != null && !string.IsNullOrEmpty(en.Record.ReferenceKey)) src = en.Record;
+            }
+            if (src == null || LineupTableData.Category(src.Category) != "阀片") {
+                throw new InvalidOperationException("请先选中一条已绑定 3D 模型的阀片记录。");
+            }
+            var next = LineupEntry.Clone(project);
+            var nextSrc = next.Records.FirstOrDefault(r => r.Id == src.Id);
+            var siblings = LineupWorkflowOps.FindSiblingIslandValves(next, nextSrc, true);
+            if (siblings.Count == 0) {
+                ClearIslandBanner();
+                if (showToast != null) showToast("同一阀岛下已没有未标记的阀片。", Ui.Muted);
+                return 0;
+            }
+            foreach (var sib in siblings) {
+                sib.ReferenceKey = nextSrc.ReferenceKey;
+                sib.SourceFile = nextSrc.SourceFile;
+                sib.InstancePath = nextSrc.InstancePath == null ? new string[0] : (string[])nextSrc.InstancePath.Clone();
+            }
+            var boundNow = new HashSet<string>(siblings.Select(s => s.Id), StringComparer.Ordinal);
+            boundNow.Add(nextSrc.Id);
+            string key = LineupNumbering.IslandKey(nextSrc.Number);
+            ClearIslandBanner();
+            string nextFocus = FindNextUnboundIdAfter(nextSrc.Id, boundNow);
+            if (commitProject != null) commitProject(next, nextFocus, "阀岛 " + key + " 其余 " + siblings.Count + " 个阀片已共用此 3D 模型");
+            SyncFromProject(nextFocus);
+            if (highlightAllActive) RefreshAllBoundHighlight();
+            if (showToast != null) showToast("✓ 阀岛 " + key + " 共 " + (siblings.Count + 1) + " 个阀片已全部标记完成！", Ui.Ok);
+            return siblings.Count;
+        }
+
+        string FindNextUnboundIdAfter(string currentId, HashSet<string> treatAsBound = null) {
             int curIdx = -1;
             for (int i = 0; i < visibleEntries.Count; i++) {
                 if (visibleEntries[i].Record.Id == currentId) { curIdx = i; break; }
@@ -929,7 +1140,8 @@ namespace TianGongCadSuite {
             if (curIdx < 0) return "";
             for (int step = 1; step < visibleEntries.Count; step++) {
                 int idx = (curIdx + step) % visibleEntries.Count;
-                if (!visibleEntries[idx].IsBound) return visibleEntries[idx].Record.Id;
+                var en = visibleEntries[idx];
+                if (!en.IsBound && (treatAsBound == null || !treatAsBound.Contains(en.Record.Id))) return en.Record.Id;
             }
             return "";
         }
@@ -954,8 +1166,9 @@ namespace TianGongCadSuite {
         void ShowConflictBanner(LineupRecord conflict, LineupRecord captured) {
             conflictRecordId = conflict.Id;
             pendingConflictCad = captured.Copy();
-            conflictLbl.Text = "所选 3D 模型已标记为「" + conflict.Number + (string.IsNullOrWhiteSpace(conflict.Description) ? "" : " · " + conflict.Description) + "」";
+            conflictLbl.Text = "所选 3D 已标为「" + conflict.Number + (string.IsNullOrWhiteSpace(conflict.Description) ? "" : " · " + conflict.Description) + "」，可共用或改绑：";
             conflictBar.Visible = true;
+            LayoutConflictBar();
             if (reportStatus != null) reportStatus(conflictLbl.Text);
         }
 
@@ -963,6 +1176,31 @@ namespace TianGongCadSuite {
             conflictRecordId = "";
             pendingConflictCad = null;
             if (conflictBar.Visible) conflictBar.Visible = false;
+        }
+
+        void ResolveConflictBySharing() {
+            var en = CurrentEntry();
+            if (en == null || en.Record == null || pendingConflictCad == null) { ClearConflictBanner(); return; }
+            var next = LineupEntry.Clone(project);
+            var target = next.Records.FirstOrDefault(r => r.Id == en.Record.Id);
+            if (target == null) return;
+            target.ReferenceKey = pendingConflictCad.ReferenceKey;
+            target.SourceFile = pendingConflictCad.SourceFile;
+            target.InstancePath = pendingConflictCad.InstancePath == null ? new string[0] : (string[])pendingConflictCad.InstancePath.Clone();
+
+            var siblingValves = LineupWorkflowOps.FindSiblingIslandValves(next, target, true);
+            string nextFocusId = FindNextUnboundIdAfter(target.Id);
+            if (string.IsNullOrEmpty(nextFocusId)) nextFocusId = target.Id;
+
+            ClearConflictBanner();
+            if (commitProject != null) commitProject(next, nextFocusId, "已共用 3D 模型到 " + target.Number);
+            try { if (assembly != null) assembly.SelectSet.RemoveAll(); } catch { }
+            watchFingerprint = "";
+            watchHandled = "";
+            SyncFromProject(nextFocusId);
+            if (siblingValves.Count > 0) ShowIslandSuggestBanner(target, siblingValves.Count);
+            if (highlightAllActive) RefreshAllBoundHighlight();
+            if (showToast != null) showToast("✓ 已将同一 3D 模型共用绑定到 " + target.Number + "（截图时箭头自动错开）", Ui.Ok);
         }
 
         void ResolveConflictByReplacing() {
@@ -1031,6 +1269,16 @@ namespace TianGongCadSuite {
             if (en == null || en.Record == null) return;
             if (!en.IsBound) throw new InvalidOperationException("该器件尚未标记 3D 模型。");
             if (locateRecord != null) locateRecord(en.Record);
+        }
+
+        void OnListEnterKey() {
+            var en = CurrentEntry();
+            if (en == null) return;
+            if (en.IsBound && app != null && assembly != null && (assembly.SelectSet == null || assembly.SelectSet.Count == 0)) {
+                LocateSelectedInCad();
+            } else {
+                BindSelectedFromCadManual();
+            }
         }
 
         void OnListDoubleClick() {

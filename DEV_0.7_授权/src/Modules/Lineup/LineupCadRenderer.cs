@@ -57,14 +57,21 @@ namespace TianGongCadSuite {
                     float drawW = plan.TotalWidthEmu * scale;
                     float drawH = plan.TotalHeightEmu * scale;
                     float hdrH = LineupCadLayout.RowTopEmu(3) * scale;
+                    float col0 = ox;
+                    float col1 = ox + LineupCadLayout.ColLeftEmu(1) * scale;
+                    float col2 = ox + LineupCadLayout.ColLeftEmu(2) * scale;
                     float imgColL = ox + LineupCadLayout.ColLeftEmu(LineupCadLayout.ImageFirstCol) * scale;
                     float imgColR = ox + LineupCadLayout.ColLeftEmu(LineupCadLayout.ImageLastColExcl) * scale;
+                    float col10 = ox + LineupCadLayout.ColLeftEmu(10) * scale;
+                    float col11 = ox + LineupCadLayout.ColLeftEmu(11) * scale;
+                    float col12 = ox + drawW;
 
-                    using (var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+                    using (var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
                     using (var sfLeft = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
                     using (var sfRight = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
                     using (var yellowBrush = new SolidBrush(Color.FromArgb(0xFF, 0xFF, 0x00)))
                     using (var warnBrush = new SolidBrush(Color.FromArgb(0xFF, 0xF2, 0xCC)))
+                    using (var mutedBrush = new SolidBrush(Color.FromArgb(0x52, 0x52, 0x5B)))
                     using (var borderPen = new Pen(Color.FromArgb(0x22, 0x22, 0x22), 2f))
                     using (var gridPen = new Pen(Color.FromArgb(0xB8, 0xBC, 0xC4), 1f))
                     using (var arrowPen = new Pen(Color.FromArgb(0xE0, 0x00, 0x00), 2.4f))
@@ -75,6 +82,10 @@ namespace TianGongCadSuite {
                         g.FillRectangle(Brushes.White, ox, oy, drawW, drawH);
                         g.FillRectangle(yellowBrush, imgColL, oy, imgColR - imgColL, hdrH);
                         g.DrawRectangle(gridPen, ox, oy, drawW, hdrH);
+                        g.DrawLine(gridPen, col1, oy, col1, oy + hdrH);
+                        g.DrawLine(gridPen, col2, oy, col2, oy + hdrH);
+                        g.DrawLine(gridPen, col10, oy, col10, oy + hdrH);
+                        g.DrawLine(gridPen, col11, oy, col11, oy + hdrH);
                         g.DrawRectangle(borderPen, imgColL, oy, imgColR - imgColL, hdrH);
 
                         string projCode = project == null ? "" : (project.ProjectCode ?? "").Trim();
@@ -90,8 +101,12 @@ namespace TianGongCadSuite {
                         float hdrPx = Math.Max(11f, Math.Min(18f, hdrH * 0.34f));
                         using (var hdrFont = new Font("Microsoft YaHei UI", hdrPx, FontStyle.Bold, GraphicsUnit.Pixel)) {
                             g.DrawString(titleInfo, hdrFont, Brushes.Black, new RectangleF(imgColL, oy, imgColR - imgColL, hdrH), sfCenter);
-                            g.DrawString("名称/描述  |  IO点位  |  SK编号", hdrFont, Brushes.Black, new RectangleF(ox, oy, imgColL - ox, hdrH), sfCenter);
-                            g.DrawString("SK编号  |  IO点位  |  名称/描述", hdrFont, Brushes.Black, new RectangleF(imgColR, oy, ox + drawW - imgColR, hdrH), sfCenter);
+                            g.DrawString("名称/描述", hdrFont, Brushes.Black, new RectangleF(col0, oy, col1 - col0, hdrH), sfCenter);
+                            g.DrawString("IO点位", hdrFont, Brushes.Black, new RectangleF(col1, oy, col2 - col1, hdrH), sfCenter);
+                            g.DrawString("SK编号", hdrFont, Brushes.Black, new RectangleF(col2, oy, imgColL - col2, hdrH), sfCenter);
+                            g.DrawString("SK编号", hdrFont, Brushes.Black, new RectangleF(imgColR, oy, col10 - imgColR, hdrH), sfCenter);
+                            g.DrawString("IO点位", hdrFont, Brushes.Black, new RectangleF(col10, oy, col11 - col10, hdrH), sfCenter);
+                            g.DrawString("名称/描述", hdrFont, Brushes.Black, new RectangleF(col11, oy, col12 - col11, hdrH), sfCenter);
                         }
 
                         float ix = ox + plan.ImageLeftEmu * scale;
@@ -114,18 +129,38 @@ namespace TianGongCadSuite {
                                 float ry = oy + LineupCadLayout.RowTopEmu(rowOff) * scale;
                                 float rh = LineupCadLayout.RowHeightEmu(rowOff) * scale;
 
-                                RectangleF box = co.Side == "left"
-                                    ? new RectangleF(ox, ry, imgColL - ox, rh)
-                                    : new RectangleF(imgColR, ry, ox + drawW - imgColR, rh);
-                                g.FillRectangle(co.HasArrow ? Brushes.White : warnBrush, box);
-                                g.DrawRectangle(gridPen, box.X, box.Y, box.Width, box.Height);
-
                                 string tagPart = string.IsNullOrWhiteSpace(co.Tag) ? "" : " [" + co.Tag.Trim() + "]";
-                                string text = co.Side == "left"
-                                    ? (string.IsNullOrEmpty(co.Description) ? co.Number + tagPart : co.Description + tagPart + "  |  " + co.Number)
-                                    : (string.IsNullOrEmpty(co.Description) ? co.Number + tagPart : co.Number + tagPart + "  |  " + co.Description);
-                                g.DrawString(text, co.HasArrow ? numFont : rowFont, Brushes.Black,
-                                    RectangleF.Inflate(box, -6, 0), co.Side == "left" ? sfLeft : sfRight);
+                                string descText = (co.Description ?? "") + tagPart;
+                                string ioText = co.Address ?? "";
+                                string numText = co.Number ?? "";
+
+                                if (co.Side == "left") {
+                                    var rDesc = new RectangleF(col0, ry, col1 - col0, rh);
+                                    var rIo = new RectangleF(col1, ry, col2 - col1, rh);
+                                    var rNum = new RectangleF(col2, ry, imgColL - col2, rh);
+                                    g.FillRectangle(Brushes.White, rDesc);
+                                    g.FillRectangle(Brushes.White, rIo);
+                                    g.FillRectangle(co.HasArrow ? Brushes.White : warnBrush, rNum);
+                                    g.DrawRectangle(gridPen, rDesc.X, rDesc.Y, rDesc.Width, rDesc.Height);
+                                    g.DrawRectangle(gridPen, rIo.X, rIo.Y, rIo.Width, rIo.Height);
+                                    g.DrawRectangle(gridPen, rNum.X, rNum.Y, rNum.Width, rNum.Height);
+                                    if (descText.Length > 0) g.DrawString(descText, rowFont, Brushes.Black, RectangleF.Inflate(rDesc, -5, 0), sfLeft);
+                                    if (ioText.Length > 0) g.DrawString(ioText, rowFont, mutedBrush, RectangleF.Inflate(rIo, -4, 0), sfCenter);
+                                    if (numText.Length > 0) g.DrawString(numText, numFont, Brushes.Black, RectangleF.Inflate(rNum, -5, 0), sfLeft);
+                                } else {
+                                    var rNum = new RectangleF(imgColR, ry, col10 - imgColR, rh);
+                                    var rIo = new RectangleF(col10, ry, col11 - col10, rh);
+                                    var rDesc = new RectangleF(col11, ry, col12 - col11, rh);
+                                    g.FillRectangle(co.HasArrow ? Brushes.White : warnBrush, rNum);
+                                    g.FillRectangle(Brushes.White, rIo);
+                                    g.FillRectangle(Brushes.White, rDesc);
+                                    g.DrawRectangle(gridPen, rNum.X, rNum.Y, rNum.Width, rNum.Height);
+                                    g.DrawRectangle(gridPen, rIo.X, rIo.Y, rIo.Width, rIo.Height);
+                                    g.DrawRectangle(gridPen, rDesc.X, rDesc.Y, rDesc.Width, rDesc.Height);
+                                    if (numText.Length > 0) g.DrawString(numText, numFont, Brushes.Black, RectangleF.Inflate(rNum, -5, 0), sfRight);
+                                    if (ioText.Length > 0) g.DrawString(ioText, rowFont, mutedBrush, RectangleF.Inflate(rIo, -4, 0), sfCenter);
+                                    if (descText.Length > 0) g.DrawString(descText, rowFont, Brushes.Black, RectangleF.Inflate(rDesc, -5, 0), sfRight);
+                                }
 
                                 if (co.HasArrow) {
                                     float sx = ox + co.StartX * scale;

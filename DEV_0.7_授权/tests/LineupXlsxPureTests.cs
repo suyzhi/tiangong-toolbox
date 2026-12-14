@@ -40,6 +40,7 @@ namespace TianGongCadSuite {
             TestDynamicBomFormulasAndExistingFilter();
             TestChineseSectionAndFlatBomImport();
             TestMechanismGroupingChildSensorsAndAutoMatch();
+            TestZeroFrictionLocalWorkbookAndV3Robustness();
             Console.WriteLine("LineupXlsxPureTests PASSED " + passed);
         }
 
@@ -899,6 +900,205 @@ namespace TianGongCadSuite {
             Assert(sgSe1.DefaultChecked && sgSe1.Candidate.ReferenceKey == "K_SE1", "unique station-wide model match is default-checked");
             var multi = sug.Where(s => s.Record.Id == c3.Id || s.Record.Id == c4.Id).ToList();
             Assert(multi.Count == 2 && multi.All(s => !s.DefaultChecked && s.Reason.Contains("多实例")), "multi-instance same-model matches default unchecked with warning reason");
+        }
+
+        static void TestZeroFrictionLocalWorkbookAndV3Robustness() {
+            // 1. 扩展中文/英文表头别名匹配 + 绝不把序号/项目编号/图号误判为元件编号
+            Assert(LineupTableData.MatchBomHeaderField("序号") == -1, "序号 must not map to Number");
+            Assert(LineupTableData.MatchBomHeaderField("项次") == -1, "项次 must not map to Number");
+            Assert(LineupTableData.MatchBomHeaderField("项目编号") == -1, "项目编号 must not map to Number");
+            Assert(LineupTableData.MatchBomHeaderField("图号") == -1, "图号 must not map to Number");
+            Assert(LineupTableData.MatchBomHeaderField("元件编号") == 0, "元件编号 maps to Number");
+            Assert(LineupTableData.MatchBomHeaderField("位号") == 0, "位号 maps to Number");
+            Assert(LineupTableData.MatchBomHeaderField("IO点位") == 1, "IO点位 maps to Address");
+            Assert(LineupTableData.MatchBomHeaderField("PLC地址") == 1, "PLC地址 maps to Address");
+            Assert(LineupTableData.MatchBomHeaderField("名称/描述") == 3, "名称/描述 maps to Description");
+            Assert(LineupTableData.MatchBomHeaderField("元件名称") == 3, "元件名称 maps to Description");
+            Assert(LineupTableData.MatchBomHeaderField("功能描述") == 3, "功能描述 maps to Description");
+            Assert(LineupTableData.MatchBomHeaderField("规格型号") == 4, "规格型号 maps to Model");
+            Assert(LineupTableData.MatchBomHeaderField("厂家") == 5, "厂家 maps to Brand");
+            Assert(LineupTableData.MatchBomHeaderField("原位\nQriginal position") == 6, "V3.0 typo Qriginal position maps to Home");
+            Assert(LineupTableData.MatchBomHeaderField("常开/常闭") == 6, "常开/常闭 maps to Home");
+            Assert(LineupTableData.MatchBomHeaderField("所属机构") == 8, "所属机构 maps to Mechanism");
+            Assert(LineupTableData.MatchBomHeaderField("所属模块") == 8, "所属模块 maps to Mechanism (not Description)");
+            Assert(LineupTableData.MatchBomHeaderField("接线方式") == 9, "接线方式 maps to Connector");
+
+            // 2. 占位编号（/、-、预留、无）不报重复 + 超 15 列（第 18 列）仍能解析 + 机构名首尾空白/换行清理 + 重复表头跳过
+            var messyGrid = new SortedDictionary<int, Dictionary<int, string>> {
+                { 1, new Dictionary<int, string> { { 0, "序号" }, { 1, "元件编号" }, { 2, "名称/描述" }, { 3, "规格型号" }, { 17, "所属机构" } } },
+                { 2, new Dictionary<int, string> { { 1, "ST110-Y1C01" }, { 2, "夹爪气缸  \n" }, { 3, "MHZL2-20D" }, { 17, "隔热垫夹爪 \n" } } },
+                { 3, new Dictionary<int, string> { { 1, "ST110-Y1C01-H" }, { 2, "原位磁开" }, { 3, "D-M9B" }, { 17, "隔热垫夹爪" } } },
+                { 4, new Dictionary<int, string> { { 1, "/" }, { 2, "预留位置1" }, { 3, "" }, { 17, "隔热垫夹爪" } } },
+                { 5, new Dictionary<int, string> { { 1, "/" }, { 2, "预留位置2" }, { 3, "" }, { 17, "隔热垫夹爪" } } },
+                { 6, new Dictionary<int, string> { { 1, "空位预留" }, { 2, "备用阀位" }, { 3, "" }, { 17, "隔热垫夹爪" } } },
+                { 7, new Dictionary<int, string> { { 1, "元件编号" }, { 2, "名称/描述" }, { 3, "规格型号" } } }, // 重复表头行应跳过
+                { 8, new Dictionary<int, string> { { 1, "ST110-Y1V01" }, { 2, "电磁阀1" }, { 3, "SY5120" }, { 17, "隔热垫夹爪" } } }
+            };
+            var messyImp = LineupXlsxReader.ParseBomGrid(messyGrid, new List<LineupCellMerge>(), false);
+            Assert(messyImp.Records.Count == 6, "messy grid skips repeated header and keeps valid rows (" + messyImp.Records.Count + ")");
+            var cyl = messyImp.Records.Single(r => r.Number == "ST110-Y1C01");
+            Assert(cyl.Description == "夹爪气缸" && cyl.Mechanism == "隔热垫夹爪", "CleanBomCell strips trailing spaces/newlines and reads column > 15");
+            var senH = messyImp.Records.Single(r => r.Number == "ST110-Y1C01-H");
+            Assert(senH.Category == "气缸传感器" && senH.CylinderId == cyl.Id, "hyphenated -H sensor links to parent cylinder");
+            var tmpProj = new LineupProject { Records = messyImp.Records };
+            Assert(LineupWorkflowOps.ResolveParentCylinder(tmpProj, senH) == cyl, "ResolveParentCylinder trims trailing hyphen before matching");
+            Assert(messyImp.Records.Count(r => string.IsNullOrEmpty(r.Number)) == 3, "placeholder numbers /, 空位预留 cleared to empty without duplicate error");
+
+            // 3. 多 Sheet 兜底（Sheet0=说明，Sheet1=自定义 BOM 名）+ ReadForWorkflow 自动合并原表重复编号
+            string tmpDir = Path.Combine(Path.GetTempPath(), "tg-lineup-v3-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try {
+                string multiPath = Path.Combine(tmpDir, "multi-sheet-dup.xlsx");
+                WriteCustomTwoSheetXlsx(multiPath);
+
+                bool strictThrew = false;
+                try { LineupXlsxReader.Read(multiPath, false); }
+                catch (InvalidDataException ex) { strictThrew = ex.Message.Contains("编号重复"); }
+                Assert(strictThrew, "strict Read still throws 编号重复 on duplicate SK numbers in fallback BOM sheet");
+
+                List<string> merged;
+                var wfImp = LineupXlsxReader.ReadForWorkflow(multiPath, out merged);
+                Assert(merged.Count == 1 && merged[0] == "110-E01", "ReadForWorkflow merges duplicate 110-E01 and reports it");
+                var mergedE01 = wfImp.Records.Single(r => r.Number == "110-E01");
+                Assert(mergedE01.Description == "伺服电机" && mergedE01.Model == "HG-KR43" && mergedE01.Brand == "三菱",
+                    "ReadForWorkflow preserves exact SK number and merges richer fields from duplicate row");
+                Assert(wfImp.Records.Any(r => r.Number == "110-Y1C01") && wfImp.Records.Any(r => r.Number == "110-Y1V01"),
+                    "multi-sheet fallback finds BOM on non-standard tab ST110电气清单 after 说明 sheet");
+            } finally {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+
+            // 4. CAD 页签匹配 + 模板占位表头识别
+            Assert(LineupXlsxReader.PickCadSheetIndex(new[] { "说明", "LineUP第二版_BOM", "LineUP第三版-CAD", "LineUP第三版_CAD(2)" }) == 2,
+                "PickCadSheetIndex prefers LineUP第三版-CAD over backup (2)");
+            Assert(LineupXlsxReader.PickCadSheetIndex(new[] { "说明", "BOM", "CAD位置图" }) == 2,
+                "PickCadSheetIndex recognizes CAD位置图");
+            Assert(!LineupExcelComWriter.IsExistingCalloutNumber("Y1C*/Y1C*H/*W/SE/E\n电气元件编号"),
+                "IsExistingCalloutNumber rejects company V3.0 template placeholder header");
+            Assert(!LineupExcelComWriter.IsExistingCalloutNumber("元件编号"), "IsExistingCalloutNumber rejects 元件编号 header");
+            Assert(!LineupExcelComWriter.IsExistingCalloutNumber("预留"), "IsExistingCalloutNumber rejects placeholder 预留");
+            Assert(LineupExcelComWriter.IsExistingCalloutNumber("110-Y1C01"), "IsExistingCalloutNumber accepts real SK cylinder number");
+            Assert(LineupExcelComWriter.IsExistingCalloutNumber("110-Y1V01"), "IsExistingCalloutNumber accepts real SK valve number");
+            Assert(LineupExcelComWriter.IsExistingCalloutNumber("SE01"), "IsExistingCalloutNumber accepts SE01");
+
+            // 5. 阀岛同岛阀片筛选 + 共用模型计数 + 重合坐标扇形错开
+            var islandProj = new LineupProject();
+            var v1 = new LineupRecord { Category = "阀片", Number = "110-Y2V01", ReferenceKey = "K_VALVE_ISLAND", Mechanism = "夹爪" };
+            var v2 = new LineupRecord { Category = "阀片", Number = "110-Y2V02", Mechanism = "夹爪" };
+            var v3 = new LineupRecord { Category = "阀片", Number = "110-Y2V03", Mechanism = "压装" };
+            var vOther = new LineupRecord { Category = "阀片", Number = "110-Y1V01", Mechanism = "上料" };
+            islandProj.Records.AddRange(new[] { v1, v2, v3, vOther });
+            var sibs = LineupWorkflowOps.FindSiblingIslandValves(islandProj, v1, true);
+            Assert(sibs.Count == 2 && sibs.Contains(v2) && sibs.Contains(v3) && !sibs.Contains(vOther),
+                "FindSiblingIslandValves finds only unbound sibling valves on Y2");
+            v2.ReferenceKey = "K_VALVE_ISLAND";
+            Assert(LineupWorkflowOps.ListSharedModelPeers(islandProj, v1).Count == 1, "ListSharedModelPeers finds shared valve sibling");
+            Assert(LineupWorkflowOps.IsPrimaryMarkable(v1), "IsPrimaryMarkable includes 阀片 for valve island annotation");
+
+            var coincident = new List<LineupLocationPoint>();
+            for (int i = 0; i < 6; i++) {
+                coincident.Add(new LineupLocationPoint { Id = "v" + i, Number = "110-Y2V0" + (i + 1), State = "ok", X = 0.45, Y = 0.50 });
+            }
+            LineupLocation.FanOutCoincidentPoints(coincident);
+            for (int i = 0; i < coincident.Count; i++) {
+                Assert(coincident[i].X > 0.01 && coincident[i].X < 0.99 && coincident[i].Y > 0.01 && coincident[i].Y < 0.99, "fanned point stays inside image");
+                for (int j = i + 1; j < coincident.Count; j++) {
+                    double d = Math.Sqrt(Math.Pow(coincident[i].X - coincident[j].X, 2) + Math.Pow(coincident[i].Y - coincident[j].Y, 2));
+                    Assert(d >= 0.008, "fanned shared-model points separate pairwise (d=" + d.ToString("0.0000") + ")");
+                }
+            }
+
+            // 6. 二维几何交叉消除：制造 X 深度差异诱发交叉的点集，验证 2-opt 解交叉后左右两侧交叉数均为 0
+            var crossPage = new LineupCadPage {
+                Name = "二维无交叉测试", Width = 1200, Height = 800,
+                Points = new List<LineupLocationPoint> {
+                    // 左侧故意把靠里的点放在略下方、靠边的点放在略上方以诱发纯 Y 排序交叉
+                    new LineupLocationPoint { Id = "l1", Number = "110-Y1C01", Description = "远点A", State = "ok", Side = "left", X = 0.42, Y = 0.25 },
+                    new LineupLocationPoint { Id = "l2", Number = "110-Y1C01H", Description = "远点A原位", State = "ok", Side = "left", X = 0.42, Y = 0.24 },
+                    new LineupLocationPoint { Id = "l3", Number = "SE01", Description = "近点B", State = "ok", Side = "left", X = 0.06, Y = 0.34 },
+                    new LineupLocationPoint { Id = "l4", Number = "SE02", Description = "近点C", State = "ok", Side = "left", X = 0.08, Y = 0.44 },
+                    new LineupLocationPoint { Id = "l5", Number = "E01", Description = "远点D", State = "ok", Side = "left", X = 0.46, Y = 0.62 },
+                    // 右侧同理
+                    new LineupLocationPoint { Id = "r1", Number = "SE03", Description = "右远A", State = "ok", Side = "right", X = 0.56, Y = 0.22 },
+                    new LineupLocationPoint { Id = "r2", Number = "SE04", Description = "右近B", State = "ok", Side = "right", X = 0.94, Y = 0.30 },
+                    new LineupLocationPoint { Id = "r3", Number = "SE05", Description = "右远C", State = "ok", Side = "right", X = 0.58, Y = 0.52 },
+                    new LineupLocationPoint { Id = "r4", Number = "E02", Description = "右近D", State = "ok", Side = "right", X = 0.92, Y = 0.58 }
+                }
+            };
+            var crossPlan = LineupCadLayout.Solve(crossPage, 1, null, null, null);
+            var leftCalls = crossPlan.Callouts.Where(c => c.Side == "left").OrderBy(c => c.ExcelRow).ToList();
+            var rightCalls = crossPlan.Callouts.Where(c => c.Side == "right").OrderBy(c => c.ExcelRow).ToList();
+            Assert(LineupCadLayout.CountSideCrossings(crossPlan.Callouts, "left") == 0, "2D geometric uncrossing achieves 0 crossings on left side");
+            Assert(LineupCadLayout.CountSideCrossings(crossPlan.Callouts, "right") == 0, "2D geometric uncrossing achieves 0 crossings on right side");
+            var c01Call = leftCalls.Single(c => c.Number == "110-Y1C01");
+            var c01hCall = leftCalls.Single(c => c.Number == "110-Y1C01H");
+            Assert(Math.Abs(c01Call.ExcelRow - c01hCall.ExcelRow) == 1, "uncrossing keeps cylinder + H/W cluster contiguous");
+
+            // 7. 若本机存在公司真实 V3.0 模版，执行只读导入验证（防真实表回归）
+            string v3Template = @"d:\Antigravity工作文件夹\天工CAD插件\lineup模板\SKXX-ST110-隔热垫上线-lineup 公司内部模版-V3.0-20260610.xlsm";
+            if (File.Exists(v3Template)) {
+                List<string> v3Dups;
+                var v3Imp = LineupXlsxReader.ReadForWorkflow(v3Template, out v3Dups);
+                Assert(v3Imp.Records.Count >= 250, "real company V3.0 template imports >= 250 records (" + v3Imp.Records.Count + ")");
+                Assert(v3Imp.Records.Any(r => r.Category == "气缸") && v3Imp.Records.Any(r => r.Category == "阀片")
+                    && v3Imp.Records.Any(r => r.Category == "气缸传感器") && v3Imp.Records.Any(r => r.Category == "普通传感器")
+                    && v3Imp.Records.Any(r => r.Category == "其他电气件"),
+                    "real company V3.0 template populates all 5 BOM categories");
+                Assert(!v3Imp.Records.Any(r => (r.Mechanism ?? "").EndsWith(" ") || (r.Mechanism ?? "").Contains("\n")),
+                    "real company V3.0 template mechanism names have no trailing whitespace or newlines");
+            }
+        }
+
+        static void WriteCustomTwoSheetXlsx(string path) {
+            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var zip = new ZipArchive(fs, ZipArchiveMode.Create)) {
+                WriteZipEntry(zip, "[Content_Types].xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                    + "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                    + "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                    + "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+                    + "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                    + "<Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+                    + "</Types>");
+                WriteZipEntry(zip, "_rels/.rels",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                    + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+                    + "</Relationships>");
+                WriteZipEntry(zip, "xl/workbook.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                    + "<sheets>"
+                    + "<sheet name=\"说明\" sheetId=\"1\" r:id=\"rId1\"/>"
+                    + "<sheet name=\"ST110电气清单\" sheetId=\"2\" r:id=\"rId2\"/>"
+                    + "</sheets></workbook>");
+                WriteZipEntry(zip, "xl/_rels/workbook.xml.rels",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                    + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+                    + "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/>"
+                    + "</Relationships>");
+                WriteZipEntry(zip, "xl/worksheets/sheet1.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                    + "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>填表说明：此页为封面说明</t></is></c></row>"
+                    + "</sheetData></worksheet>");
+                WriteZipEntry(zip, "xl/worksheets/sheet2.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    + "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                    + "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>元件编号</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>名称/描述</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>规格型号</t></is></c><c r=\"D1\" t=\"inlineStr\"><is><t>厂家</t></is></c></row>"
+                    + "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>110-Y1C01</t></is></c><c r=\"B2\" t=\"inlineStr\"><is><t>夹爪气缸</t></is></c><c r=\"C2\" t=\"inlineStr\"><is><t>CDQ2B32-20Z</t></is></c><c r=\"D2\" t=\"inlineStr\"><is><t>SMC</t></is></c></row>"
+                    + "<row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>110-Y1V01</t></is></c><c r=\"B3\" t=\"inlineStr\"><is><t>电磁阀</t></is></c><c r=\"C3\" t=\"inlineStr\"><is><t>SY5120</t></is></c><c r=\"D3\" t=\"inlineStr\"><is><t>SMC</t></is></c></row>"
+                    + "<row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>110-E01</t></is></c><c r=\"B4\" t=\"inlineStr\"><is><t>伺服电机</t></is></c><c r=\"C4\" t=\"inlineStr\"><is><t></t></is></c><c r=\"D4\" t=\"inlineStr\"><is><t></t></is></c></row>"
+                    + "<row r=\"5\"><c r=\"A5\" t=\"inlineStr\"><is><t>110-E01</t></is></c><c r=\"B5\" t=\"inlineStr\"><is><t>伺服驱动器</t></is></c><c r=\"C5\" t=\"inlineStr\"><is><t>HG-KR43</t></is></c><c r=\"D5\" t=\"inlineStr\"><is><t>三菱</t></is></c></row>"
+                    + "</sheetData></worksheet>");
+            }
+        }
+
+        static void WriteZipEntry(ZipArchive zip, string entryName, string content) {
+            var entry = zip.CreateEntry(entryName);
+            using (var sw = new StreamWriter(entry.Open(), new UTF8Encoding(false))) sw.Write(content);
         }
 
         static string ReadZipText(ZipArchive zip, string entryName) {

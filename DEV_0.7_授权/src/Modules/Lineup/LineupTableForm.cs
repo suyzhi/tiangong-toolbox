@@ -13,10 +13,10 @@ using F = SolidEdgeFramework;
 using A = SolidEdgeAssembly;
 
 namespace TianGongCadSuite {
-    // Lineup 全宽三步工作台（① 整理清单 → ② 标位置图 → ③ 检查导出）：
-    //   · 顶部 50px 轻量三步导航条取代 222px 左侧栏，把窗口近 80% 面积完整还给类 Excel 表格与 CAD 位置图画布；
-    //   · 表格开启双缓冲、单击直接输入（无需双击）、Ctrl+滚轮缩放（70%~160%）与 Shift+滚轮横向滚动；
-    //   · 编辑零卡顿：CellBeginEdit 零拷贝、仅改过的值才落盘、仅改型号/品牌/接口才写型号库、单次复用规范自检结果。
+    // Lineup 全宽四步工作台（① 导入清单 → ② 标记模型 → ③ 截图标箭头 → ④ 导出）：
+    //   · 顶部 50px 轻量四步导航条把窗口近 80% 面积完整还给清单、3D 标记与 CAD 位置图画布；
+    //   · 表格开启双缓冲、支持直接输入、Ctrl+滚轮缩放（70%~160%）与 Shift+滚轮横向滚动；
+    //   · 编辑与 3D 标记零卡顿：CellBeginEdit 零拷贝、步骤②走增量单列更新、仅改过的值才落盘。
     public sealed partial class LineupTableForm : Form {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
@@ -597,19 +597,20 @@ namespace TianGongCadSuite {
             tableTipLabel.SizeChanged += (s, e) => UpdateTableTipForMode();
             listStack.Add(tableTipLabel, false);
 
-            // 步骤 ②：专用「标记 CAD 模型」工作台（支持按机构筛选、贴边点选自动绑定、一键高亮全部已标模型、按型号自动匹配）
+            // 步骤 ②：专用「标记 CAD 模型」工作台（走极速增量提交，贴边点选零卡顿）
             modelMarkPanel = new LineupModelMarkPanel(
                 app, assembly,
                 () => Snapshot(),
                 () => catalog,
-                (updated, focusId, msg) => Commit(updated, focusId, msg),
+                (updated, focusId, msg) => CommitMarkBinding(updated, focusId, msg),
                 rec => Try(() => LocateRecord(rec)),
                 dock => SetMarkDockMode(dock),
                 () => { SetMarkDockMode(false); GoStep(2); },
                 () => Try(ImportXlsxDialog),
                 () => Try(Undo),
                 (msg, tone) => ShowToast(msg, tone),
-                msg => { status.Text = msg; RefreshHeaderAndGuide(null); });
+                msg => { status.Text = msg; },
+                () => undo.Count > 0);
             modelMarkPanel.Visible = false;
 
             // 步骤 ③：嵌入式 CAD 位置图工作台（轻量提交：仅落盘并更新顶栏徽标，不重建 BOM 表和气动树）
@@ -787,7 +788,7 @@ namespace TianGongCadSuite {
                     btnFooterPri.Text = "下一步：导出 →";
                 } else {
                     btnFooterSec.Text = "← 返回位置图";
-                    btnFooterPri.Text = "导出标准 Excel (.xlsx)";
+                    btnFooterPri.Text = PreferEmbedPrimaryOnExportStep() ? "嵌入原表格" : "导出标准 Excel (.xlsx)";
                 }
                 Ui.FitButton(btnFooterSec);
                 Ui.FitButton(btnFooterPri);
@@ -806,10 +807,17 @@ namespace TianGongCadSuite {
             else GoStep(2);
         }
 
+        bool PreferEmbedPrimaryOnExportStep() {
+            if (project == null || project.CadPages == null || project.CadPages.Count == 0) return false;
+            string src = (project.SourceWorkbookPath ?? "").Trim();
+            return src.Length > 0 && File.Exists(src);
+        }
+
         void OnFooterPrimaryClick() {
             if (currentStep == 0) GoStep(1);
             else if (currentStep == 1) GoStep(2);
             else if (currentStep == 2) GoStep(3);
+            else if (PreferEmbedPrimaryOnExportStep()) EmbedIntoSourceWorkbook(this);
             else QuickExportXlsxDirect(this);
         }
 
@@ -1800,6 +1808,44 @@ namespace TianGongCadSuite {
             if (learnModels) LearnAfterSave();
         }
 
+        // 步骤②「标记模型」专用极速通道：仅落盘、压入撤销栈、增量同步「关联模型」列与步骤②徽标，
+        // 避免每点选一次 3D 模型就重建整张 BOM 表/气动树并全量执行 64 条规范自检
+        void CommitMarkBinding(LineupProject next, string focusId, string message) {
+            EnsureFile();
+            var before = project == null ? null : LineupEntry.Clone(project);
+            next.Save(store);
+            if (before != null) undo.Push(before);
+            project = next;
+            dirty = false;
+            pneumaticDirty = true;
+            loading = true;
+            try {
+                if (next.Records != null) {
+                    foreach (var r in next.Records) {
+                        if (r == null || string.IsNullOrEmpty(r.Id)) continue;
+                        DataRow row;
+                        if (!dataRowById.TryGetValue(r.Id, out row)) continue;
+                        string val = string.Join(" / ", r.InstancePath ?? new string[0]);
+                        if (!string.Equals(Convert.ToString(row["关联模型"]), val, StringComparison.Ordinal))
+                            row["关联模型"] = val;
+                    }
+                }
+            } finally {
+                loading = false;
+            }
+            if (btnUndoFooter != null) btnUndoFooter.Enabled = undo.Count > 0;
+            if (stepPills[1] != null) {
+                int primTotal = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(r));
+                int primBound = project.Records.Count(r => LineupWorkflowOps.IsPrimaryMarkable(r) && !string.IsNullOrEmpty(r.ReferenceKey));
+                string markBadge = primTotal == 0 ? "" : (primBound + "/" + primTotal);
+                stepPills[1].SetState(currentStep == 1, primTotal > 0 && primBound == primTotal, false, markBadge);
+                LayoutTopStepBar();
+            }
+            int total = project.Records.Count(r => BomCategories.Contains(LineupTableData.Category(r.Category)));
+            int bound = project.Records.Count(r => !string.IsNullOrEmpty(r.ReferenceKey));
+            status.Text = message + " · BOM 共 " + total + " 项（已绑 3D " + bound + " 项）";
+        }
+
         // 位置图页点选与抬头元数据保存专用轻量通道：只落盘并刷新顶栏徽标，不重建 BOM/气动树，不读写型号库
         void CommitLightFileOnly(LineupProject next, string message) {
             EnsureFile();
@@ -1917,8 +1963,9 @@ namespace TianGongCadSuite {
         }
 
         internal void ImportXlsx(string xlsxPath) {
-            Ensure();
-            var batch = LineupXlsxReader.Read(xlsxPath);
+            EnsureFile();
+            List<string> mergedDups;
+            var batch = LineupXlsxReader.ReadForWorkflow(xlsxPath, out mergedDups);
             var next = Snapshot();
             string prevSrc = (next.SourceWorkbookPath ?? "").Trim();
             string fullXlsx = Path.GetFullPath(xlsxPath);
@@ -1929,18 +1976,25 @@ namespace TianGongCadSuite {
             }
             var sync = LineupWorkflowOps.SyncImport(next, batch, fullXlsx);
 
+            string dupNote = mergedDups != null && mergedDups.Count > 0
+                ? "（原表含 " + mergedDups.Count + " 个重复编号：" + string.Join("、", mergedDups.Take(3).ToArray()) + (mergedDups.Count > 3 ? " 等" : "") + "，已自动合并保留首条，未改动原表）"
+                : "";
             string statusMsg;
             if (sync.WasEmptyProject) {
+                // 导入本地表格后切到 BOM 总表视图，用户切回「① 导入清单」时能直接对照全部 5 类清单
+                activeViewMode = 3;
                 statusMsg = "已从 Excel 导入 " + batch.Records.Count + " 条记录"
                     + (sync.ImportedLogsCount > 0 ? "、" + sync.ImportedLogsCount + " 条更新日志" : "")
-                    + (sync.CapturedBaseline ? "（已关联原表，标完图可直接嵌回）" : "");
+                    + (sync.CapturedBaseline ? "（已关联原表，标完图可直接嵌回）" : "")
+                    + dupNote;
             } else {
                 statusMsg = "已同步原表：更新 " + sync.UpdatedCount + " 条 · 新增 " + sync.AddedCount + " 条"
                     + (sync.RemovedCount > 0 ? " · 移除 " + sync.RemovedCount + " 条" : "")
                     + "（保留 " + sync.Preserved3DCount + " 项 3D 绑定"
-                    + (sync.PreservedCadPointsCount > 0 ? "、" + sync.PreservedCadPointsCount + " 处位置图箭头" : "") + "）";
+                    + (sync.PreservedCadPointsCount > 0 ? "、" + sync.PreservedCadPointsCount + " 处位置图箭头" : "") + "）"
+                    + dupNote;
             }
-            Commit(next, null, statusMsg, true);
+            CommitFileOnly(next, null, statusMsg, true);
             if (entryPrefix != null && !string.IsNullOrWhiteSpace(project.NumberPrefix)) {
                 entryPrefix.Text = project.NumberPrefix;
                 entryIsland.Value = Math.Min(9999, Math.Max(1, project.ActiveIsland));
@@ -2232,7 +2286,7 @@ namespace TianGongCadSuite {
             if (saver != null) saver.Stop();
             StopContinuous();
             if (undo.Count == 0) return;
-            Ensure();
+            if (currentStep == 0) Ensure(); else EnsureFile();
             var previous = undo.Peek();
             LineupTableData.RejectDuplicates(previous.Records);
             previous.Save(store);
@@ -2242,9 +2296,14 @@ namespace TianGongCadSuite {
             modelFieldEdited = false;
             Reload(null);
             RefreshEntryParents();
-            if (currentStep == 1 && modelMarkPanel != null) modelMarkPanel.SyncFromProject(null);
-            else if (currentStep == 2 && cadStudio != null) cadStudio.SyncFromProject(true);
-            else if (currentStep == 3 && exportPanel != null) exportPanel.RefreshFromProject();
+            if (currentStep == 1 && modelMarkPanel != null) {
+                modelMarkPanel.SyncFromProject(null);
+                modelMarkPanel.RefreshHighlightAfterExternalChange();
+            } else if (currentStep == 2 && cadStudio != null) {
+                cadStudio.SyncFromProject(true);
+            } else if (currentStep == 3 && exportPanel != null) {
+                exportPanel.RefreshFromProject();
+            }
             UpdateStatus("已撤销上一步操作");
         }
 

@@ -79,7 +79,7 @@ namespace TianGongCadSuite {
         readonly TextBox pointSearchBox = new TextBox { BorderStyle = BorderStyle.FixedSingle };
         readonly Button btnPickItems;
         readonly Button btnAppendHw;
-        readonly ListBox pointList = new ListBox();
+        readonly SmoothListBox pointList = new SmoothListBox();
         readonly Segmented sideSeg = new Segmented("左栏", "自动", "右栏");
         readonly Button btnTag;
         readonly Button btnLocate;
@@ -160,7 +160,21 @@ namespace TianGongCadSuite {
 
         public bool HasPages { get { return project != null && project.CadPages != null && project.CadPages.Count > 0; } }
         public void TriggerQuickCaptureCurrent() { Try(() => CreateNewPage(false)); }
-        public void TriggerRecaptureCurrent() { Try(RecaptureCurrentPage); }
+        public bool TriggerQuickCaptureFromFloating() {
+            try { return CreateNewPage(false); }
+            catch (Exception ex) {
+                MessageBox.Show(FindForm(), ex.Message, "CAD 位置图", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+        }
+        public void TriggerRecaptureCurrent() { Try(() => { RecaptureCurrentPage(); }); }
+        public bool TriggerRecaptureFromFloating() {
+            try { return RecaptureCurrentPage(); }
+            catch (Exception ex) {
+                MessageBox.Show(FindForm(), ex.Message, "CAD 位置图", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+        }
 
         protected override void Dispose(bool disposing) {
             if (disposing) {
@@ -218,7 +232,7 @@ namespace TianGongCadSuite {
             newPageMenu.Items.Add(new ToolStripSeparator());
             add(newPageMenu, "从本地图片导入…", ImportImagePage);
 
-            add(managePageMenu, "重拍当前页 CAD 底图", RecaptureCurrentPage);
+            add(managePageMenu, "重拍当前页 CAD 底图", () => { RecaptureCurrentPage(); });
             add(managePageMenu, "一键均衡左右栏（恢复自动无交叉排布）", ResetAllSidesToAuto);
             add(managePageMenu, "重命名本页…", RenameCurrentPage);
             managePageMenu.Items.Add(new ToolStripSeparator());
@@ -374,13 +388,16 @@ namespace TianGongCadSuite {
             canvasScrollHost.BackColor = Color.FromArgb(0xF4, 0xF5, 0xF7);
             canvasScrollHost.AutoScroll = true;
             canvasScrollHost.Resize += (s, e) => UpdateCanvasBoundsForZoom();
+            canvasScrollHost.MouseWheel += CanvasMouseWheel;
 
             canvas.Dock = DockStyle.Fill;
             canvas.Cursor = Cursors.Cross;
+            canvas.TabStop = true;
             canvas.Paint += PaintCanvas;
             canvas.MouseDown += CanvasMouseDown;
             canvas.MouseMove += CanvasMouseMove;
             canvas.MouseUp += CanvasMouseUp;
+            canvas.MouseEnter += (s, e) => { if (Form.ActiveForm == FindForm() && !(FindForm() != null && FindForm().ActiveControl is TextBoxBase)) canvas.Focus(); };
             canvas.MouseLeave += (s, e) => { if (hoveredPoint != null) { hoveredPoint = null; canvas.Invalidate(); } };
             canvas.MouseWheel += CanvasMouseWheel;
             canvasScrollHost.Controls.Add(canvas);
@@ -770,6 +787,7 @@ namespace TianGongCadSuite {
                     if (activePageIndex != idx) {
                         FlushPendingSave();
                         activePageIndex = idx;
+                        SetCanvasZoom(0f);
                         RefreshView();
                     }
                 };
@@ -790,7 +808,10 @@ namespace TianGongCadSuite {
                 tab.Text = label;
                 tab.Width = TextRenderer.MeasureText(label, Ui.F9B).Width + Ui.S(24);
             }
-            rightHeader.Text = "本页器件 (" + ok + "/" + total + ")";
+            rightHeader.Text = ok < total
+                ? ("本页器件 (" + ok + "/" + total + " · 待点 " + (total - ok) + ")")
+                : ("本页器件 (" + ok + "/" + total + " ✓)");
+            rightHeader.ForeColor = ok < total ? Ui.Warn : Ui.Ok;
         }
 
         void LoadActivePageImage() {
@@ -848,7 +869,10 @@ namespace TianGongCadSuite {
             }
             pointList.EndUpdate();
 
-            rightHeader.Text = "本页器件 (" + ok + "/" + total + ")";
+            rightHeader.Text = ok < total
+                ? ("本页器件 (" + ok + "/" + total + " · 待点 " + (total - ok) + ")")
+                : (total > 0 ? "本页器件 (" + ok + "/" + total + " ✓)" : "本页器件 (0)");
+            rightHeader.ForeColor = total == 0 ? Ui.Text : (ok < total ? Ui.Warn : Ui.Ok);
             UpdateAppendHwVisibility();
 
             if (selectId != null) {
@@ -1011,14 +1035,25 @@ namespace TianGongCadSuite {
             g.FillRectangle(Brushes.White, canvasPageRect);
             g.DrawRectangle(Ui.CachedPen(Color.FromArgb(0xD4, 0xD4, 0xD8), 1f), ox, oy, drawW, drawH);
 
-            // 头部标题栏（严格同步公司模板 V3.0：左右白底粗体列头 + 中央 D..I 亮黄底粗黑框插图标题块）
+            // 头部标题栏（严格同步公司模板 V3.0：左右 3 列白底粗体列头 + 中央 D..I 亮黄底粗黑框插图标题块）
             float hdrH = LineupCadLayout.RowTopEmu(3) * canvasScale;
+            float col0 = ox;
+            float col1 = ox + LineupCadLayout.ColLeftEmu(1) * canvasScale;
+            float col2 = ox + LineupCadLayout.ColLeftEmu(2) * canvasScale;
             float imgColL = ox + LineupCadLayout.ColLeftEmu(LineupCadLayout.ImageFirstCol) * canvasScale;
             float imgColR = ox + LineupCadLayout.ColLeftEmu(LineupCadLayout.ImageLastColExcl) * canvasScale;
+            float col10 = ox + LineupCadLayout.ColLeftEmu(10) * canvasScale;
+            float col11 = ox + LineupCadLayout.ColLeftEmu(11) * canvasScale;
+            float col12 = ox + drawW;
             var hdrLinePen = Ui.CachedPen(Color.FromArgb(0x22, 0x22, 0x22), 1.5f);
+            var hdrDivPen = Ui.CachedPen(Color.FromArgb(0xB8, 0xBC, 0xC4), 1f);
             g.FillRectangle(Brushes.White, ox, oy, drawW, hdrH);
             g.FillRectangle(Ui.CachedBrush(Color.FromArgb(0xFF, 0xFF, 0x00)), imgColL, oy, imgColR - imgColL, hdrH);
             g.DrawRectangle(Ui.CachedPen(Color.FromArgb(0x88, 0x88, 0x88), 1f), ox, oy, drawW, hdrH);
+            g.DrawLine(hdrDivPen, col1, oy, col1, oy + hdrH);
+            g.DrawLine(hdrDivPen, col2, oy, col2, oy + hdrH);
+            g.DrawLine(hdrDivPen, col10, oy, col10, oy + hdrH);
+            g.DrawLine(hdrDivPen, col11, oy, col11, oy + hdrH);
             g.DrawRectangle(hdrLinePen, imgColL, oy, imgColR - imgColL, hdrH);
             string sta = !string.IsNullOrWhiteSpace(project.StationCode) ? project.StationCode : (project.NumberPrefix ?? "");
             string titleInfo = "插图区域  |  "
@@ -1027,12 +1062,16 @@ namespace TianGongCadSuite {
                 + (string.IsNullOrWhiteSpace(project.LineCode) ? "" : project.LineCode + " · ")
                 + (currentPlan.Page.Name ?? "总图");
             // 画布坐标按物理像素缩放，字体显式使用 GraphicsUnit.Pixel，避免 125%/150% 高 DPI 下被系统按 Point 二次放大裁切
-            float hdrFontPx = Math.Max(9f, Math.Min(14f, hdrH * 0.32f));
+            float hdrFontPx = Math.Max(8f, Math.Min(13f, hdrH * 0.30f));
             using (var fnt = new Font(Ui.Family, hdrFontPx, FontStyle.Bold, GraphicsUnit.Pixel)) {
                 var br = Ui.CachedBrush(Color.Black);
                 g.DrawString(titleInfo, fnt, br, new RectangleF(imgColL, oy, imgColR - imgColL, hdrH), SfCenter);
-                g.DrawString("名称/描述  |  IO点位  |  SK编号", fnt, br, new RectangleF(ox, oy, imgColL - ox, hdrH), SfCenter);
-                g.DrawString("SK编号  |  IO点位  |  名称/描述", fnt, br, new RectangleF(imgColR, oy, ox + drawW - imgColR, hdrH), SfCenter);
+                g.DrawString("名称/描述", fnt, br, new RectangleF(col0, oy, col1 - col0, hdrH), SfCenter);
+                g.DrawString("IO点位", fnt, br, new RectangleF(col1, oy, col2 - col1, hdrH), SfCenter);
+                g.DrawString("SK编号", fnt, br, new RectangleF(col2, oy, imgColL - col2, hdrH), SfCenter);
+                g.DrawString("SK编号", fnt, br, new RectangleF(imgColR, oy, col10 - imgColR, hdrH), SfCenter);
+                g.DrawString("IO点位", fnt, br, new RectangleF(col10, oy, col11 - col10, hdrH), SfCenter);
+                g.DrawString("名称/描述", fnt, br, new RectangleF(col11, oy, col12 - col11, hdrH), SfCenter);
             }
 
             // 中央底图（缓存与当前视口等大的预缩放位图，避免每次点选箭头都 CPU 重采样大图）
@@ -1061,10 +1100,10 @@ namespace TianGongCadSuite {
             // 中央 D..I 粗黑外框（与导出 Excel 一致）
             g.DrawRectangle(hdrLinePen, imgColL, oy + hdrH, imgColR - imgColL, drawH - hdrH);
 
-            // 左右标注行 + 红色箭头（Start = 三维图落点，End = 单元格边缘，箭头指向单元格；所有 GDI+ Pen / Cap 严格释放）
+            // 左右 3 列标注行（名称/描述 | IO点位 | SK编号）+ 红色箭头（与导出 Excel 1:1 同源，SK编号绝不被长描述截断）
             var selectedPt = CurrentPoint();
             float rowPx = LineupCadLayout.RowHeightEmu(3) * canvasScale;
-            float fontPx = Math.Max(6f, Math.Min(13f, rowPx * 0.72f));
+            float fontPx = Math.Max(6f, Math.Min(12.5f, rowPx * 0.72f));
             var gridPen = Ui.CachedPen(Color.FromArgb(0xD4, 0xD4, 0xD8), 1f);
             using (var rowFont = new Font(Ui.Family, fontPx, FontStyle.Regular, GraphicsUnit.Pixel))
             using (var numFont = new Font(Ui.Family, fontPx, FontStyle.Bold, GraphicsUnit.Pixel))
@@ -1084,20 +1123,44 @@ namespace TianGongCadSuite {
                     bool isSel = selectedPt != null && co.Point == selectedPt;
                     bool isHov = !isSel && hoveredPoint != null && co.Point == hoveredPoint;
 
-                    RectangleF box = co.Side == "left"
-                        ? new RectangleF(ox + 1, ry, imgColL - ox - 2, rh)
-                        : new RectangleF(imgColR + 1, ry, ox + drawW - imgColR - 2, rh);
-
-                    Color bg = isSel ? Ui.AccentSoft : (isHov ? Color.FromArgb(0xFF, 0xF7, 0xED) : (co.HasArrow ? Color.White : Color.FromArgb(0xFF, 0xFB, 0xEB)));
-                    g.FillRectangle(Ui.CachedBrush(bg), box);
-                    g.DrawRectangle(gridPen, box.X, box.Y, box.Width, box.Height);
+                    Color rowBg = isSel ? Ui.AccentSoft : (isHov ? Color.FromArgb(0xFF, 0xF7, 0xED) : Color.White);
+                    Color numBg = isSel ? Ui.AccentSoft : (isHov ? Color.FromArgb(0xFF, 0xF7, 0xED) : (co.HasArrow ? Color.White : Color.FromArgb(0xFF, 0xFB, 0xEB)));
+                    Brush numFg = Ui.CachedBrush(isSel ? Ui.Accent : (co.HasArrow ? Ui.Text : Ui.Warn));
+                    Brush descFg = Ui.CachedBrush(co.HasArrow ? Ui.Text : Ui.Warn);
+                    Brush ioFg = Ui.CachedBrush(Ui.Muted);
 
                     string tagPart = string.IsNullOrWhiteSpace(co.Tag) ? "" : " [" + co.Tag.Trim() + "]";
-                    string text = co.Side == "left"
-                        ? (string.IsNullOrEmpty(co.Description) ? co.Number + tagPart : co.Description + tagPart + "  |  " + co.Number)
-                        : (string.IsNullOrEmpty(co.Description) ? co.Number + tagPart : co.Number + tagPart + "  |  " + co.Description);
-                    g.DrawString(text, (isSel || isHov) ? numFont : rowFont, Ui.CachedBrush(co.HasArrow ? Ui.Text : Ui.Warn),
-                        RectangleF.Inflate(box, -4, 0), co.Side == "left" ? SfCalloutLeft : SfCalloutRight);
+                    string descText = (co.Description ?? "") + tagPart;
+                    string ioText = co.Address ?? "";
+                    string numText = co.Number ?? "";
+
+                    if (co.Side == "left") {
+                        var rDesc = new RectangleF(col0 + 1, ry, Math.Max(2, col1 - col0 - 1), rh);
+                        var rIo = new RectangleF(col1, ry, Math.Max(2, col2 - col1), rh);
+                        var rNum = new RectangleF(col2, ry, Math.Max(2, imgColL - col2 - 1), rh);
+                        g.FillRectangle(Ui.CachedBrush(rowBg), rDesc);
+                        g.FillRectangle(Ui.CachedBrush(rowBg), rIo);
+                        g.FillRectangle(Ui.CachedBrush(numBg), rNum);
+                        g.DrawRectangle(gridPen, rDesc.X, rDesc.Y, rDesc.Width, rDesc.Height);
+                        g.DrawRectangle(gridPen, rIo.X, rIo.Y, rIo.Width, rIo.Height);
+                        g.DrawRectangle(gridPen, rNum.X, rNum.Y, rNum.Width, rNum.Height);
+                        if (descText.Length > 0) g.DrawString(descText, rowFont, descFg, RectangleF.Inflate(rDesc, -3, 0), SfCalloutLeft);
+                        if (ioText.Length > 0) g.DrawString(ioText, rowFont, ioFg, RectangleF.Inflate(rIo, -2, 0), SfCenter);
+                        if (numText.Length > 0) g.DrawString(numText, numFont, numFg, RectangleF.Inflate(rNum, -3, 0), SfCalloutLeft);
+                    } else {
+                        var rNum = new RectangleF(imgColR + 1, ry, Math.Max(2, col10 - imgColR - 1), rh);
+                        var rIo = new RectangleF(col10, ry, Math.Max(2, col11 - col10), rh);
+                        var rDesc = new RectangleF(col11, ry, Math.Max(2, col12 - col11 - 1), rh);
+                        g.FillRectangle(Ui.CachedBrush(numBg), rNum);
+                        g.FillRectangle(Ui.CachedBrush(rowBg), rIo);
+                        g.FillRectangle(Ui.CachedBrush(rowBg), rDesc);
+                        g.DrawRectangle(gridPen, rNum.X, rNum.Y, rNum.Width, rNum.Height);
+                        g.DrawRectangle(gridPen, rIo.X, rIo.Y, rIo.Width, rIo.Height);
+                        g.DrawRectangle(gridPen, rDesc.X, rDesc.Y, rDesc.Width, rDesc.Height);
+                        if (numText.Length > 0) g.DrawString(numText, numFont, numFg, RectangleF.Inflate(rNum, -3, 0), SfCalloutRight);
+                        if (ioText.Length > 0) g.DrawString(ioText, rowFont, ioFg, RectangleF.Inflate(rIo, -2, 0), SfCenter);
+                        if (descText.Length > 0) g.DrawString(descText, rowFont, descFg, RectangleF.Inflate(rDesc, -3, 0), SfCalloutRight);
+                    }
 
                     if (co.HasArrow) {
                         float sx = ox + co.StartX * canvasScale;
@@ -1222,6 +1285,7 @@ namespace TianGongCadSuite {
 
         void CanvasMouseDown(object sender, MouseEventArgs e) {
             if (currentPlan == null) return;
+            canvas.Focus();
             var hitBox = HitTestCalloutBox(e.Location);
             if (hitBox != null) {
                 SelectPointInList(hitBox.Point);
@@ -1343,11 +1407,11 @@ namespace TianGongCadSuite {
         }
 
         // ==================== 页面操作 ====================
-        void CreateNewPage(bool useIsometric) {
-            if (capturing) return;
+        bool CreateNewPage(bool useIsometric) {
+            if (capturing) return false;
             LineupLocation.EnsureActiveAssemblyWindow(app, assembly);
             var picked = PromptNewPageOptions(useIsometric);
-            if (picked == null) return;
+            if (picked == null) return false;
 
             // 抓图前先刷掉待落盘的防抖改动，防止 CapturePage 期间 Application.DoEvents 重入触发旧状态刷盘
             FlushPendingSave();
@@ -1363,6 +1427,7 @@ namespace TianGongCadSuite {
                 activePageIndex = project.CadPages.Count - 1;
                 Persist("已新建位置图「" + page.Name + "」（识别 " + page.Points.Count(p => p.State == "ok") + "/" + page.Points.Count + "）");
                 RefreshView();
+                return true;
             } finally {
                 capturing = false;
                 if (suspendOwner != null) suspendOwner(false);
@@ -1402,15 +1467,15 @@ namespace TianGongCadSuite {
             }
         }
 
-        void RecaptureCurrentPage() {
-            if (capturing) return;
+        bool RecaptureCurrentPage() {
+            if (capturing) return false;
             var pg = CurrentPage();
             if (pg == null) throw new InvalidOperationException("请先选择一页位置图。");
             LineupLocation.EnsureActiveAssemblyWindow(app, assembly);
             var ask = MessageBox.Show(FindForm(),
                 "用当前 CAD 画面重拍「" + pg.Name + "」并重新识别各件位置吗？\n\n· 选「是」：重拍并自动重新识别坐标\n· 选「否」：仅更换底图，保留已有手动箭头",
                 "重拍底图", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-            if (ask == DialogResult.Cancel) return;
+            if (ask == DialogResult.Cancel) return false;
             bool redetect = (ask == DialogResult.Yes);
             FlushPendingSave();
             LineupLocation.EnsureActiveAssemblyWindow(app, assembly);
@@ -1457,6 +1522,7 @@ namespace TianGongCadSuite {
                 }
                 Persist("已重拍「" + pg.Name + "」底图");
                 RefreshView();
+                return true;
             } finally {
                 capturing = false;
                 if (suspendOwner != null) suspendOwner(false);
@@ -1504,14 +1570,45 @@ namespace TianGongCadSuite {
             foreach (var p in pg.Points)
                 if (p != null && !string.IsNullOrEmpty(p.Id) && !existingById.ContainsKey(p.Id)) existingById[p.Id] = p;
             var nextPts = new List<LineupLocationPoint>();
+            var cylPtById = new Dictionary<string, LineupLocationPoint>(StringComparer.Ordinal);
             foreach (var r in project.Records.Where(x => selected.Contains(x.Id))) {
                 LineupLocationPoint old;
                 if (existingById.TryGetValue(r.Id, out old)) {
                     old.Number = r.Number; old.Model = r.Model; old.Category = r.Category; old.Description = r.Description;
                     nextPts.Add(old);
+                    if (old.State == "ok" && LineupTableData.Category(r.Category) == "气缸" && !cylPtById.ContainsKey(r.Id))
+                        cylPtById[r.Id] = old;
                 } else {
                     nextPts.Add(new LineupLocationPoint { Id = r.Id, Number = r.Number, Model = r.Model, Category = r.Category, Description = r.Description, State = "unresolved", Reason = "请在图上点选箭头落点" });
                 }
+            }
+            // 对新勾选的气缸 H/W 磁开，若所属气缸已在本页定位，直接自动继承坐标并微错开，省去手工重标
+            var byIdMap = BuildRecordMapById();
+            var sensorSeq = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var pt in nextPts) {
+                if (pt.State == "ok") continue;
+                LineupRecord sr;
+                if (!byIdMap.TryGetValue(pt.Id ?? "", out sr) || LineupTableData.Category(sr.Category) != "气缸传感器") continue;
+                var parentCyl = LineupWorkflowOps.ResolveParentCylinder(project, sr);
+                LineupLocationPoint cylPt;
+                if (parentCyl == null || !cylPtById.TryGetValue(parentCyl.Id, out cylPt)) continue;
+                int seq;
+                sensorSeq.TryGetValue(parentCyl.Id, out seq);
+                sensorSeq[parentCyl.Id] = seq + 1;
+                string pos = sr.Position;
+                if (string.IsNullOrEmpty(pos)) {
+                    string sn = (sr.Number ?? "").Trim();
+                    string cn = (parentCyl.Number ?? "").Trim();
+                    if (cn.Length > 0 && sn.StartsWith(cn, StringComparison.OrdinalIgnoreCase)) pos = sn.Substring(cn.Length).TrimStart('-', '_');
+                }
+                double dx, dy;
+                LineupLocation.ComputeSensorInheritOffset(pos, seq / 2, out dx, out dy);
+                pt.X = Math.Max(0.006, Math.Min(0.994, cylPt.X + dx));
+                pt.Y = Math.Max(0.006, Math.Min(0.994, cylPt.Y + dy));
+                pt.Side = cylPt.Side;
+                pt.State = "ok";
+                pt.Method = "3d-parent-cylinder";
+                pt.Reason = "";
             }
             pg.Points = nextPts;
             Persist("已更新「" + pg.Name + "」器件（共 " + nextPts.Count + " 项）");
@@ -1552,22 +1649,30 @@ namespace TianGongCadSuite {
                     || LineupTableData.Category(pt.Category) == "气缸";
                 if (!isCyl) continue;
                 string cylNum = (rec != null && !string.IsNullOrWhiteSpace(rec.Number) ? rec.Number : pt.Number ?? "").Trim();
-                var matched = sensors.Where(s =>
-                    (!string.IsNullOrEmpty(pt.Id) && s.CylinderId == pt.Id)
-                    || (cylNum.Length > 0 && System.Text.RegularExpressions.Regex.IsMatch((s.Number ?? "").Trim(), "^" + System.Text.RegularExpressions.Regex.Escape(cylNum) + "[HWM][0-9]*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
-                    .OrderBy(s => s.Number, StringComparer.OrdinalIgnoreCase).ToList();
+                var matched = sensors.Where(s => {
+                    if (!string.IsNullOrEmpty(pt.Id) && s.CylinderId == pt.Id) return true;
+                    var parent = LineupWorkflowOps.ResolveParentCylinder(project, s);
+                    if (parent != null && (!string.IsNullOrEmpty(pt.Id) && parent.Id == pt.Id)) return true;
+                    return cylNum.Length > 0 && System.Text.RegularExpressions.Regex.IsMatch((s.Number ?? "").Trim(), "^" + System.Text.RegularExpressions.Regex.Escape(cylNum) + "[-_]?[HWM][0-9]*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                }).OrderBy(s => s.Number, StringComparer.OrdinalIgnoreCase).ToList();
                 int k = 0;
                 foreach (var s in matched) {
                     if (existingIds.Contains(s.Id) || (!string.IsNullOrWhiteSpace(s.Number) && existingNums.Contains(s.Number.Trim()))) continue;
+                    string pos = s.Position;
+                    if (string.IsNullOrEmpty(pos) && cylNum.Length > 0 && (s.Number ?? "").Trim().StartsWith(cylNum, StringComparison.OrdinalIgnoreCase)) {
+                        pos = (s.Number ?? "").Trim().Substring(cylNum.Length).TrimStart('-', '_');
+                    }
+                    double dx = 0, dy = 0;
+                    if (pt.State == "ok") LineupLocation.ComputeSensorInheritOffset(pos, k / 2, out dx, out dy);
                     k++;
                     nextPts.Add(new LineupLocationPoint {
                         Id = s.Id, Number = s.Number, Model = s.Model, Category = s.Category, Description = s.Description,
                         Side = pt.Side,
                         State = pt.State == "ok" ? "ok" : "unresolved",
-                        Method = pt.State == "ok" ? "manual" : "",
+                        Method = pt.State == "ok" ? "3d-parent-cylinder" : "",
                         Reason = pt.State == "ok" ? "" : "继承自未定位气缸，请在图上点选位置",
-                        X = pt.State == "ok" ? pt.X : 0,
-                        Y = pt.State == "ok" ? Math.Min(0.995, pt.Y + k * 0.014) : 0
+                        X = pt.State == "ok" ? Math.Max(0.006, Math.Min(0.994, pt.X + dx)) : 0,
+                        Y = pt.State == "ok" ? Math.Max(0.006, Math.Min(0.994, pt.Y + dy)) : 0
                     });
                     existingIds.Add(s.Id);
                     if (!string.IsNullOrWhiteSpace(s.Number)) existingNums.Add(s.Number.Trim());
@@ -1625,6 +1730,9 @@ namespace TianGongCadSuite {
             using (var d = new Form()) {
                 Ui.Shell(d, isImageImport ? "从图片新建位置图" : (isIso ? "正交等轴测新建位置图" : "截取当前 CAD 画面并标箭头"), 700, 560, 580, 460);
                 d.FormBorderStyle = FormBorderStyle.Sizable;
+                var ownerForm = FindForm();
+                if (ownerForm != null && (ownerForm.Width < Ui.S(600) || ownerForm.Height < Ui.S(300)))
+                    d.StartPosition = FormStartPosition.CenterScreen;
 
                 bool hasHw = project.Records.Any(r => LineupTableData.Category(r.Category) == "气缸传感器" && !string.IsNullOrWhiteSpace(r.Number));
                 var top = new Panel { Dock = DockStyle.Top, Height = Ui.S(isImageImport ? 56 : 108), Padding = Ui.SPad(16, 10, 16, 6), BackColor = Ui.Rail };
@@ -1677,8 +1785,7 @@ namespace TianGongCadSuite {
                     smartHint = "已默认勾选未上图的已标 3D 器件（共 " + checkedIds.Count + " 项）";
                 } else {
                     foreach (var r in items) {
-                        string cat = LineupTableData.Category(r.Category);
-                        bool primary = cat == "气缸" || cat == "普通传感器" || cat == "其他电气件";
+                        bool primary = LineupWorkflowOps.IsPrimaryMarkable(r);
                         if (project.CadPages.Count == 0 && primary && items.Count <= 50) checkedIds.Add(r.Id);
                         else if (covered.Count > 0 && !covered.Contains(r.Id) && primary && items.Count <= 50) checkedIds.Add(r.Id);
                     }
@@ -1688,16 +1795,47 @@ namespace TianGongCadSuite {
                     initTab = covered.Count > 0 ? 1 : 2;
                 }
 
+                var bottom = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(58), Padding = Ui.SPad(16, 0, 16, 0) };
+                Action updateCountStatus = () => {
+                    int baseCnt = checkedIds.Count;
+                    int totalCnt = (chkHw.Visible && chkHw.Checked && baseCnt > 0)
+                        ? LineupWorkflowOps.ExpandWithChildSensors(project, checkedIds).Count
+                        : baseCnt;
+                    int extraHw = Math.Max(0, totalCnt - baseCnt);
+                    if (baseCnt == 0) {
+                        bottom.Status.ForeColor = Ui.Muted;
+                        bottom.Status.Text = smartHint;
+                    } else {
+                        string txt = "已选 " + baseCnt + " 项"
+                            + (extraHw > 0 ? (" + 自动带出 " + extraHw + " 条 H/W = 共 " + totalCnt + " 项") : "");
+                        if (totalCnt > 45) {
+                            bottom.Status.ForeColor = Ui.Warn;
+                            txt += "（项数较多，建议按机构拆页更清晰）";
+                        } else {
+                            bottom.Status.ForeColor = Ui.Ok;
+                        }
+                        bottom.Status.Text = txt;
+                    }
+                };
+                chkHw.CheckedChanged += (s, e) => updateCountStatus();
+
                 var picker = BuildRecordChecklist(items, checkedIds, covered, initTab, visibleBoundIds, mech => {
                     if (!string.IsNullOrWhiteSpace(mech) && (txtName.Text.Trim() == defName || txtName.Text.Trim().StartsWith("机构", StringComparison.Ordinal) || txtName.Text.Trim() == "总图")) {
                         txtName.Text = mech;
                     }
-                });
-                var bottom = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(58), Padding = Ui.SPad(16, 0, 16, 0) };
-                var ok = Ui.Primary(isImageImport ? "创建位置图" : "开始截图并标箭头", 148, 36); ok.DialogResult = DialogResult.OK;
+                }, updateCountStatus);
+                var ok = Ui.Primary(isImageImport ? "创建位置图" : "开始截图并标箭头", 148, 36);
+                ok.Click += (s, e) => {
+                    if (checkedIds.Count == 0) {
+                        if (MessageBox.Show(d, "当前尚未勾选任何要标注的器件，是否仍先截取空白底图（建页后可点右侧「选器件」随时添加）？",
+                            "尚未勾选器件", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                    }
+                    d.DialogResult = DialogResult.OK;
+                    d.Close();
+                };
                 var cancel = Ui.Secondary("取消", 76, 34); cancel.DialogResult = DialogResult.Cancel;
                 bottom.AddRight(cancel); bottom.AddRight(ok);
-                bottom.Status.Text = smartHint;
+                updateCountStatus();
                 d.AcceptButton = ok; d.CancelButton = cancel;
 
                 d.Controls.Add(picker);
@@ -1727,11 +1865,15 @@ namespace TianGongCadSuite {
                 var items = project.Records.Where(r => LineupWorkflowOps.IsMarkableRecord(r, true)).ToList();
                 var checkedIds = new HashSet<string>(preChecked ?? Enumerable.Empty<string>());
 
-                var picker = BuildRecordChecklist(items, checkedIds, coveredOther, 2, null, null);
                 var bottom = new ActionBar { Dock = DockStyle.Bottom, Height = Ui.S(58), Padding = Ui.SPad(16, 0, 16, 0) };
+                Action updatePickCount = () => {
+                    bottom.Status.Text = "本页已选 " + checkedIds.Count + " 项（新勾选的气缸 H/W 若所属气缸已定位将自动跟标）";
+                };
+                var picker = BuildRecordChecklist(items, checkedIds, coveredOther, 2, null, null, updatePickCount);
                 var ok = Ui.Primary("确定", 92, 36); ok.DialogResult = DialogResult.OK;
                 var cancel = Ui.Secondary("取消", 76, 34); cancel.DialogResult = DialogResult.Cancel;
                 bottom.AddRight(cancel); bottom.AddRight(ok);
+                updatePickCount();
                 d.AcceptButton = ok; d.CancelButton = cancel;
                 d.Controls.Add(picker);
                 d.Controls.Add(bottom);
@@ -1746,7 +1888,8 @@ namespace TianGongCadSuite {
             HashSet<string> coveredOther,
             int initFilterIndex,
             HashSet<string> visibleBoundIds,
-            Action<string> onMechanismPicked) {
+            Action<string> onMechanismPicked,
+            Action onCheckedChanged = null) {
 
             var host = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg, Padding = Ui.SPad(16, 8, 16, 8) };
 
@@ -1823,7 +1966,7 @@ namespace TianGongCadSuite {
                     string cat = LineupTableData.Category(r.Category);
                     if (mode == 0 && string.IsNullOrEmpty(r.ReferenceKey)) continue;
                     if (mode == 1 && coveredOther.Contains(r.Id)) continue;
-                    if (mode == 2 && cat != "气缸" && cat != "普通传感器" && cat != "其他电气件") continue;
+                    if (mode == 2 && !LineupWorkflowOps.IsPrimaryMarkable(r)) continue;
 
                     string rMech = LineupWorkflowOps.RecordMechanism(r);
                     if (rMech.Length == 0) rMech = "未分机构";
@@ -1848,6 +1991,7 @@ namespace TianGongCadSuite {
                 if (updating || e.Index < 0 || e.Index >= rows.Count) return;
                 if (e.NewValue == CheckState.Checked) checkedIds.Add(rows[e.Index].Id);
                 else checkedIds.Remove(rows[e.Index].Id);
+                if (onCheckedChanged != null) onCheckedChanged();
             };
             cmbMech.SelectedIndexChanged += (s, e) => {
                 string mf = cmbMech.SelectedIndex <= 0 ? "" : Convert.ToString(cmbMech.SelectedItem);
@@ -1867,6 +2011,7 @@ namespace TianGongCadSuite {
                 }
                 if (seg.SelectedIndex == 0) seg.SelectedIndex = 2;
                 else refresh();
+                if (onCheckedChanged != null) onCheckedChanged();
             };
             btnPickVisible.Click += (s, e) => {
                 if (visibleBoundIds == null) return;
@@ -1875,11 +2020,12 @@ namespace TianGongCadSuite {
                 cmbMech.SelectedIndex = 0;
                 seg.SelectedIndex = 0;
                 refresh();
+                if (onCheckedChanged != null) onCheckedChanged();
             };
             seg.SelectedIndexChanged += (s, e) => refresh();
             searchBox.TextChanged += (s, e) => refresh();
-            btnAll.Click += (s, e) => { updating = true; for (int i = 0; i < rows.Count; i++) { checkedIds.Add(rows[i].Id); clb.SetItemChecked(i, true); } updating = false; };
-            btnNone.Click += (s, e) => { updating = true; for (int i = 0; i < rows.Count; i++) { checkedIds.Remove(rows[i].Id); clb.SetItemChecked(i, false); } updating = false; };
+            btnAll.Click += (s, e) => { updating = true; for (int i = 0; i < rows.Count; i++) { checkedIds.Add(rows[i].Id); clb.SetItemChecked(i, true); } updating = false; if (onCheckedChanged != null) onCheckedChanged(); };
+            btnNone.Click += (s, e) => { updating = true; for (int i = 0; i < rows.Count; i++) { checkedIds.Remove(rows[i].Id); clb.SetItemChecked(i, false); } updating = false; if (onCheckedChanged != null) onCheckedChanged(); };
             refresh();
 
             host.Controls.Add(clb);

@@ -278,6 +278,12 @@ namespace TianGongCadSuite {
                     var byNum = p.Records.FirstOrDefault(r => r != null && LineupTableData.Category(r.Category) == "气缸"
                         && string.Equals((r.Number ?? "").Trim(), baseCyl, StringComparison.OrdinalIgnoreCase));
                     if (byNum != null) return byNum;
+                    string trimmedCyl = baseCyl.TrimEnd('-', '_').Trim();
+                    if (trimmedCyl.Length > 0 && trimmedCyl != baseCyl) {
+                        var byTrim = p.Records.FirstOrDefault(r => r != null && LineupTableData.Category(r.Category) == "气缸"
+                            && string.Equals((r.Number ?? "").Trim(), trimmedCyl, StringComparison.OrdinalIgnoreCase));
+                        if (byTrim != null) return byTrim;
+                    }
                 }
             }
             return null;
@@ -635,12 +641,42 @@ namespace TianGongCadSuite {
             }
         }
 
-        // ==================== 5. 机构分组、可标器件筛选、自动带 H/W 与智能 3D 型号匹配 ====================
+        // ==================== 5. 机构分组、可标器件筛选、自动带 H/W、同阀岛共用与智能 3D 型号匹配 ====================
         public static string RecordMechanism(LineupRecord r) {
             if (r == null) return "";
-            string m = (r.Mechanism ?? "").Trim();
+            string m = Regex.Replace((r.Mechanism ?? "").Trim(), @"\s+", " ").Trim();
             if (m.Length > 0) return m;
-            return (r.Notes ?? "").Trim();
+            return Regex.Replace((r.Notes ?? "").Trim(), @"\s+", " ").Trim();
+        }
+
+        // 查找同一阀岛下其余阀片（用于「一键同阀岛全部阀片共用此 3D 阀岛模型」，省去对同一阀岛反复点选）
+        public static List<LineupRecord> FindSiblingIslandValves(LineupProject p, LineupRecord valve, bool unboundOnly) {
+            var res = new List<LineupRecord>();
+            if (p == null || p.Records == null || valve == null) return res;
+            if (LineupTableData.Category(valve.Category) != "阀片") return res;
+            string key = LineupNumbering.IslandKey(valve.Number);
+            if (key.Length == 0) return res;
+            foreach (var r in p.Records) {
+                if (r == null || r.Id == valve.Id) continue;
+                if (LineupTableData.Category(r.Category) != "阀片") continue;
+                if (string.IsNullOrWhiteSpace(r.Number)) continue;
+                if (unboundOnly && !string.IsNullOrEmpty(r.ReferenceKey)) continue;
+                if (string.Equals(LineupNumbering.IslandKey(r.Number), key, StringComparison.OrdinalIgnoreCase)) {
+                    res.Add(r);
+                }
+            }
+            return res;
+        }
+
+        // 返回与指定记录共用同一 3D 模型 ReferenceKey 的其他记录（如同一阀岛上的多片电磁阀、或一体化组合件）
+        public static List<LineupRecord> ListSharedModelPeers(LineupProject p, LineupRecord rec) {
+            var res = new List<LineupRecord>();
+            if (p == null || p.Records == null || rec == null || string.IsNullOrEmpty(rec.ReferenceKey)) return res;
+            foreach (var r in p.Records) {
+                if (r == null || r.Id == rec.Id) continue;
+                if (string.Equals(r.ReferenceKey, rec.ReferenceKey, StringComparison.Ordinal)) res.Add(r);
+            }
+            return res;
         }
 
         // 是否适合在「② 标记 CAD 模型」中作为主器件标记（排除未编号的先导阀/空位预留占位行，且默认把气缸磁开归为可随气缸自动派生）
