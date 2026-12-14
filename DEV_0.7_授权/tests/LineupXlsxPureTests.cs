@@ -19,9 +19,11 @@ namespace TianGongCadSuite {
             passed++;
         }
 
-        // 最小合法 1x1 红色 PNG 字节（用于纯逻辑测试嵌入 CAD 图片，无需 System.Drawing）
+        // 最小合法 1x1 红色 PNG 与 16x10 钢蓝色 PNG 字节（纯逻辑与 COM 测试共用，零 System.Drawing 依赖）
         static readonly byte[] TinyPng = Convert.FromBase64String(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        static readonly byte[] SamplePng16x10 = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAABAAAAAKCAIAAAAy3EnLAAAAFElEQVR42mNwa9pCEmIY1TA0NQAAFfftgYs6GPAAAAAASUVORK5CYII=");
 
         public static void Run() {
             passed = 0;
@@ -500,7 +502,7 @@ namespace TianGongCadSuite {
                 }
                 Assert(enginesTested > 0, "at least one spreadsheet COM engine (Excel or WPS) tested live");
 
-                // 另存一份真旧版 .xls (BIFF8, FileFormat=56) 验证 OLE2 路由自动导入
+                // 另存一份真旧版 .xls (BIFF8, FileFormat=56) 验证 OLE2 路由自动导入 + ROT 已打开工作簿直连读取（含未保存编辑与只读打开）
                 string xlsPath = Path.Combine(dir, "SK26.01-OK170-legacy.xls");
                 if (SaveAsLegacyXls(xlsxPath, xlsPath)) {
                     Assert(LineupXlsxReader.IsOle2File(xlsPath), "generated legacy .xls has OLE2 header");
@@ -508,6 +510,10 @@ namespace TianGongCadSuite {
                     Assert(impXls.Records.Count == sum.BomRows, "legacy .xls auto-routes through COM and reads exact rows");
                     Assert(impXls.Records.Single(r => r.Number == "OK170-Y1V02").Mounting.Contains("SS5Y7-20-05"), "legacy .xls preserves vertically merged manifold");
                     Console.WriteLine("COM legacy .xls read PASSED (" + impXls.Records.Count + " rows)");
+
+                    if (Type.GetTypeFromProgID("Excel.Application") != null) {
+                        RunLiveExcelOpenWorkbookReadTests(xlsPath, sum.BomRows);
+                    }
                 }
 
                 // 验证 COM 多页签探测跳过空白模板 BOM 页签（Sheet0=空BOM表头，Sheet1=真实清单）
@@ -567,14 +573,109 @@ namespace TianGongCadSuite {
             }
         }
 
+        // 验证步骤 ① 导入/同步在目标 .xls 已在 Microsoft Excel 中打开时（即使 WPS 正在运行/为默认软件）通过 ROT 直连读取：
+        // 1) 能直接读到内存中未保存的实时编辑内容；2) 绝不额外拉起隐藏 EXCEL/WPS 进程；3) 绝不破坏原打开窗口的 RCW；4) 只读打开的工作簿同样支持直连读取。
+        static void RunLiveExcelOpenWorkbookReadTests(string xlsPath, int expectedRows) {
+            Type xlType = Type.GetTypeFromProgID("Excel.Application");
+            if (xlType == null) return;
+
+            // A) 可读写打开 + 未保存实时编辑
+            object xl = null, wbs = null, wb = null, sheets = null, bomSh = null;
+            try {
+                xl = Activator.CreateInstance(xlType);
+                xlType.InvokeMember("Visible", BindingFlags.SetProperty, null, xl, new object[] { false });
+                xlType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, xl, new object[] { false });
+                wbs = xlType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, xl, null);
+                wb = wbs.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, wbs, new object[] { xlsPath, 0, false });
+
+                // 找到 BOM 页签并直接修改 OK170-Y1C01 的描述（不保存磁盘），证明步骤①读的是 Excel 实时内存而非磁盘副本
+                sheets = wb.GetType().InvokeMember("Worksheets", BindingFlags.GetProperty, null, wb, null);
+                int shCount = Convert.ToInt32(sheets.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, sheets, null));
+                string editedCellAddr = "";
+                for (int si = 1; si <= shCount && editedCellAddr.Length == 0; si++) {
+                    object sh = sheets.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, sheets, new object[] { si });
+                    string nm = Convert.ToString(sh.GetType().InvokeMember("Name", BindingFlags.GetProperty, null, sh, null)) ?? "";
+                    if (nm.IndexOf("BOM", StringComparison.OrdinalIgnoreCase) >= 0 || nm.IndexOf("第二版", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        bomSh = sh;
+                        for (int r = 1; r <= 30; r++) {
+                            object cA = bomSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, bomSh, new object[] { "A" + r });
+                            string aVal = Convert.ToString(cA.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, cA, null)) ?? "";
+                            Marshal.ReleaseComObject(cA);
+                            if (string.Equals(aVal.Trim(), "OK170-Y1C01", StringComparison.OrdinalIgnoreCase)) {
+                                editedCellAddr = "D" + r;
+                                object cD = bomSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, bomSh, new object[] { editedCellAddr });
+                                cD.GetType().InvokeMember("Value2", BindingFlags.SetProperty, null, cD, new object[] { "阻挡气缸_ROT未保存实时编辑" });
+                                Marshal.ReleaseComObject(cD);
+                                break;
+                            }
+                        }
+                    } else {
+                        Marshal.ReleaseComObject(sh);
+                    }
+                }
+                Assert(editedCellAddr.Length > 0 && bomSh != null, "located OK170-Y1C01 row in open Excel .xls workbook for unsaved edit");
+
+                int excelWithOpen = Process.GetProcessesByName("EXCEL").Length;
+                int wpsWithOpen = Process.GetProcessesByName("et").Length;
+
+                List<string> mergedDups;
+                var liveImp = LineupXlsxReader.ReadForWorkflow(xlsPath, out mergedDups);
+                int excelAfterRead = Process.GetProcessesByName("EXCEL").Length;
+                int wpsAfterRead = Process.GetProcessesByName("et").Length;
+
+                Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest, "Step 1 COM read attaches to open Microsoft Excel .xls via ROT (LastReadWasAlreadyOpen=true)");
+                Assert(LineupExcelComReader.LastReadEngineNameForTest == "Excel", "Step 1 COM ROT read reports EngineName=Excel (got " + LineupExcelComReader.LastReadEngineNameForTest + ")");
+                Assert(liveImp.Records.Count == expectedRows, "Step 1 COM ROT read returns exact BOM row count (" + liveImp.Records.Count + ")");
+                var liveC1 = liveImp.Records.Single(r => r.Number == "OK170-Y1C01");
+                Assert(liveC1.Description == "阻挡气缸_ROT未保存实时编辑", "Step 1 COM ROT read captures live unsaved edit from open Excel memory (got: " + liveC1.Description + ")");
+                Assert(excelAfterRead == excelWithOpen, "Step 1 COM ROT read spawns zero extra EXCEL.EXE processes (" + excelWithOpen + "->" + excelAfterRead + ")");
+                Assert(wpsAfterRead <= wpsWithOpen, "Step 1 COM ROT read spawns zero extra WPS et.exe processes (" + wpsWithOpen + "->" + wpsAfterRead + ")");
+
+                // 确认读取完成后，原打开的 Excel RCW 完好无损（未被 FinalReleaseComObject 摧毁）
+                object verifyCell = bomSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, bomSh, new object[] { editedCellAddr });
+                string stillThere = Convert.ToString(verifyCell.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, verifyCell, null)) ?? "";
+                Marshal.ReleaseComObject(verifyCell);
+                Assert(stillThere == "阻挡气缸_ROT未保存实时编辑", "open Excel workbook RCW remains intact after Step 1 ROT read");
+                Console.WriteLine("COM Step 1 open Microsoft Excel (.xls unsaved live edit) ROT read PASSED");
+            } finally {
+                if (bomSh != null) { try { Marshal.ReleaseComObject(bomSh); } catch { } }
+                if (sheets != null) { try { Marshal.ReleaseComObject(sheets); } catch { } }
+                if (wb != null) { try { wb.GetType().InvokeMember("Close", BindingFlags.InvokeMethod, null, wb, new object[] { false }); } catch { } try { Marshal.FinalReleaseComObject(wb); } catch { } }
+                if (wbs != null) { try { Marshal.FinalReleaseComObject(wbs); } catch { } }
+                if (xl != null) { try { xlType.InvokeMember("Quit", BindingFlags.InvokeMethod, null, xl, null); } catch { } try { Marshal.FinalReleaseComObject(xl); } catch { } }
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            // B) 只读打开的 .xls 工作簿同样允许步骤 ① 通过 ROT 直连只读导入
+            object xlRo = null, wbsRo = null, wbRo = null;
+            try {
+                xlRo = Activator.CreateInstance(xlType);
+                xlType.InvokeMember("Visible", BindingFlags.SetProperty, null, xlRo, new object[] { false });
+                xlType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, xlRo, new object[] { false });
+                wbsRo = xlType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, xlRo, null);
+                wbRo = wbsRo.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, wbsRo, new object[] { xlsPath, 0, true });
+
+                int excelBeforeRo = Process.GetProcessesByName("EXCEL").Length;
+                var roImp = LineupXlsxReader.Read(xlsPath);
+                int excelAfterRo = Process.GetProcessesByName("EXCEL").Length;
+                Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest && LineupExcelComReader.LastReadEngineNameForTest == "Excel",
+                    "Step 1 COM ROT read supports ReadOnly open Excel workbook");
+                Assert(roImp.Records.Count == expectedRows && excelAfterRo == excelBeforeRo,
+                    "Step 1 ReadOnly open Excel ROT read returns exact rows without spawning extra Excel");
+                Console.WriteLine("COM Step 1 open ReadOnly Microsoft Excel ROT read PASSED");
+            } finally {
+                if (wbRo != null) { try { wbRo.GetType().InvokeMember("Close", BindingFlags.InvokeMethod, null, wbRo, new object[] { false }); } catch { } try { Marshal.FinalReleaseComObject(wbRo); } catch { } }
+                if (wbsRo != null) { try { Marshal.FinalReleaseComObject(wbsRo); } catch { } }
+                if (xlRo != null) { try { xlType.InvokeMember("Quit", BindingFlags.InvokeMethod, null, xlRo, null); } catch { } try { Marshal.FinalReleaseComObject(xlRo); } catch { } }
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+        }
+
         static void RunLiveExcelOpenAndClosedEmbedTests(string dir) {
             string pngPath = Path.Combine(dir, "excel-embed-shot.png");
-            using (var bmp = new System.Drawing.Bitmap(640, 400))
-            using (var g = System.Drawing.Graphics.FromImage(bmp)) {
-                g.Clear(System.Drawing.Color.LightGray);
-                g.FillRectangle(System.Drawing.Brushes.SteelBlue, 120, 90, 220, 140);
-                bmp.Save(pngPath, System.Drawing.Imaging.ImageFormat.Png);
-            }
+            File.WriteAllBytes(pngPath, SamplePng16x10);
 
             string v3Template = @"d:\Antigravity工作文件夹\天工CAD插件\lineup模板\SKXX-ST110-隔热垫上线-lineup 公司内部模版-V3.0-20260610.xlsm";
             string targetPath = Path.Combine(dir, File.Exists(v3Template) ? "v3-excel-live.xlsm" : "custom-excel-live.xlsx");
@@ -1181,13 +1282,13 @@ namespace TianGongCadSuite {
                 "PickCadSheetIndex prefers LineUP第三版-CAD over backup (2)");
             Assert(LineupXlsxReader.PickCadSheetIndex(new[] { "说明", "BOM", "CAD位置图" }) == 2,
                 "PickCadSheetIndex recognizes CAD位置图");
-            Assert(!LineupExcelComWriter.IsExistingCalloutNumber("Y1C*/Y1C*H/*W/SE/E\n电气元件编号"),
+            Assert(!LineupWorkflowOps.IsExistingCalloutNumber("Y1C*/Y1C*H/*W/SE/E\n电气元件编号"),
                 "IsExistingCalloutNumber rejects company V3.0 template placeholder header");
-            Assert(!LineupExcelComWriter.IsExistingCalloutNumber("元件编号"), "IsExistingCalloutNumber rejects 元件编号 header");
-            Assert(!LineupExcelComWriter.IsExistingCalloutNumber("预留"), "IsExistingCalloutNumber rejects placeholder 预留");
-            Assert(LineupExcelComWriter.IsExistingCalloutNumber("110-Y1C01"), "IsExistingCalloutNumber accepts real SK cylinder number");
-            Assert(LineupExcelComWriter.IsExistingCalloutNumber("110-Y1V01"), "IsExistingCalloutNumber accepts real SK valve number");
-            Assert(LineupExcelComWriter.IsExistingCalloutNumber("SE01"), "IsExistingCalloutNumber accepts SE01");
+            Assert(!LineupWorkflowOps.IsExistingCalloutNumber("元件编号"), "IsExistingCalloutNumber rejects 元件编号 header");
+            Assert(!LineupWorkflowOps.IsExistingCalloutNumber("预留"), "IsExistingCalloutNumber rejects placeholder 预留");
+            Assert(LineupWorkflowOps.IsExistingCalloutNumber("110-Y1C01"), "IsExistingCalloutNumber accepts real SK cylinder number");
+            Assert(LineupWorkflowOps.IsExistingCalloutNumber("110-Y1V01"), "IsExistingCalloutNumber accepts real SK valve number");
+            Assert(LineupWorkflowOps.IsExistingCalloutNumber("SE01"), "IsExistingCalloutNumber accepts SE01");
 
             // 5. 阀岛同岛阀片筛选 + 共用模型计数 + 重合坐标扇形错开
             var islandProj = new LineupProject();
@@ -1207,7 +1308,7 @@ namespace TianGongCadSuite {
             for (int i = 0; i < 6; i++) {
                 coincident.Add(new LineupLocationPoint { Id = "v" + i, Number = "110-Y2V0" + (i + 1), State = "ok", X = 0.45, Y = 0.50 });
             }
-            LineupLocation.FanOutCoincidentPoints(coincident);
+            LineupWorkflowOps.FanOutCoincidentPoints(coincident);
             for (int i = 0; i < coincident.Count; i++) {
                 Assert(coincident[i].X > 0.01 && coincident[i].X < 0.99 && coincident[i].Y > 0.01 && coincident[i].Y < 0.99, "fanned point stays inside image");
                 for (int j = i + 1; j < coincident.Count; j++) {

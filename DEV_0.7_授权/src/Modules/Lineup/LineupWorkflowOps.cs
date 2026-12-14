@@ -77,6 +77,59 @@ namespace TianGongCadSuite {
     public static class LineupWorkflowOps {
         static readonly HashSet<string> BomCategories = new HashSet<string>(LineupTableData.Categories);
         static readonly Regex SensorBaseRegex = new Regex(@"^(.+?)([HWM][0-9]*)$", RegexOptions.IgnoreCase);
+        static readonly HashSet<string> CadHeaderTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "SK编号", "SK编号No.", "编号", "名称/描述", "IO点位", "插图区域", "项目编号", "工位号", "线体号", "名称", "地址", "0"
+        };
+
+        // 判断 CAD 位置图 C/J 列中的单元格内容是否为真实已标 SK 编号（排除模板表头、公式、占位符及 V3.0 示例行）
+        public static bool IsExistingCalloutNumber(string raw) {
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string s = raw.Trim();
+            if (s.Length == 0 || CadHeaderTokens.Contains(s)) return false;
+            if (s.StartsWith("=", StringComparison.Ordinal)) return false;
+            if (LineupXlsxReader.IsPlaceholderNumber(s)) return false;
+            // 过滤公司 V3.0 模板中的示例表头（如 "Y1C*/Y1C*H/*W/SE/E\n电气元件编号"），防止空白模板被误判为已有标注页
+            if (s.IndexOf('*') >= 0) return false;
+            if (s.IndexOf("元件编号", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("SK编号", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("插图区域", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("名称/描述", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("IO点位", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            return true;
+        }
+
+        // 将共用同一 3D 模型（如同阀岛多片电磁阀、或组合总成）而投影到几乎重合坐标的多个点自动纵向微错开，
+        // 避免多条红色箭头叠在同一个像素点上看不清。
+        public static void FanOutCoincidentPoints(IList<LineupLocationPoint> points) {
+            if (points == null || points.Count < 2) return;
+            var visited = new bool[points.Count];
+            for (int i = 0; i < points.Count; i++) {
+                if (visited[i]) continue;
+                var pi = points[i];
+                if (pi == null || pi.State != "ok") continue;
+                var group = new List<int> { i };
+                for (int j = i + 1; j < points.Count; j++) {
+                    if (visited[j]) continue;
+                    var pj = points[j];
+                    if (pj == null || pj.State != "ok") continue;
+                    double ddx = pj.X - pi.X, ddy = pj.Y - pi.Y;
+                    if (ddx * ddx + ddy * ddy <= 0.004 * 0.004) {
+                        group.Add(j);
+                        visited[j] = true;
+                    }
+                }
+                if (group.Count < 2) continue;
+                visited[i] = true;
+                double baseY = pi.Y;
+                double step = group.Count <= 6 ? 0.013 : Math.Max(0.007, 0.08 / group.Count);
+                double half = (group.Count - 1) * 0.5;
+                for (int k = 0; k < group.Count; k++) {
+                    var pt = points[group[k]];
+                    double ny = baseY + (k - half) * step;
+                    pt.Y = Math.Max(0.006, Math.Min(0.994, ny));
+                }
+            }
+        }
 
         // ==================== 1. 重导自动同步 ====================
         public static LineupSyncImportResult SyncImport(LineupProject target, LineupImport batch, string sourceWorkbookPath) {

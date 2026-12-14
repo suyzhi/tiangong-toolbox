@@ -538,6 +538,62 @@ static class LineupPneumaticPureTests {
         Check(LineupLocation.SelectProjectedBoxAnchor(new[] { new PointF(-0.4f, 0.2f), new PointF(0.3f, 0.8f), new PointF(-0.05f, 0.5f) }, out nx, out ny)
             && nx > 0.05 && nx < 0.25 && Math.Abs(ny - 0.5) < 0.05, "partially clipped box anchors inside visible portion");
 
+        // 3D 包围盒 6 面 12 三角精确视口裁切（SelectProjectedBox3DAnchor）：
+        // 1) 斜向擦过视口右下角的 3D 盒（所有角点满足 x+y >= 2.15 严格在画外，但 2D 角点 AABB [0.85..1.45]×[0.85..1.45] 撞进视口）：
+        //    旧 SelectProjectedBoxAnchor 会误判入画，新 SelectProjectedBox3DAnchor 必须严格拒绝！
+        double boxArea;
+        var diagMissCorners = new[] {
+            new PointF(0.85f, 1.30f), new PointF(1.30f, 0.85f), new PointF(0.95f, 1.40f), new PointF(1.40f, 0.95f),
+            new PointF(0.90f, 1.35f), new PointF(1.35f, 0.90f), new PointF(1.00f, 1.45f), new PointF(1.45f, 1.00f)
+        };
+        Check(LineupLocation.SelectProjectedBoxAnchor(diagMissCorners, new PointF(1.15f, 1.15f), out nx, out ny),
+            "legacy 2D corner AABB demonstrates false positive on diagonal near-miss box");
+        Check(!LineupLocation.SelectProjectedBox3DAnchor(diagMissCorners, new PointF(1.15f, 1.15f), out nx, out ny, out boxArea),
+            "3D 6-face Sutherland-Hodgman box anchor strictly rejects diagonal near-miss box");
+
+        // 2) 全部 8 角点都在画外但完全覆盖视口的特写 3D 盒（center=null）：仍应精确裁切落到画面中央
+        var spanBox = new[] {
+            new PointF(-0.4f, -0.4f), new PointF(1.4f, -0.4f), new PointF(-0.4f, 1.4f), new PointF(1.4f, 1.4f),
+            new PointF(-0.3f, -0.3f), new PointF(1.5f, -0.3f), new PointF(-0.3f, 1.5f), new PointF(1.5f, 1.5f)
+        };
+        Check(LineupLocation.SelectProjectedBox3DAnchor(spanBox, null, out nx, out ny, out boxArea)
+            && Math.Abs(nx - 0.5) < 0.08 && Math.Abs(ny - 0.5) < 0.08 && boxArea > 0.5,
+            "3D 6-face box anchor clips giant spanning box cleanly onto viewport center");
+
+        // 3) 大型子装配（>= 64 可见叶件，如 120 件阀岛与 240 件超大型总成）的缓存复用与主壳体优先预算切分
+        var island120 = new List<LineupLocation.ProjectedLeafCandidate>(120);
+        for (int i = 0; i < 120; i++) {
+            island120.Add(new LineupLocation.ProjectedLeafCandidate {
+                Index = i, HasRange = true, CenterInFrame = true,
+                ClippedArea = (i < 12) ? 0.04 : 0.001, BoxVolume = (i < 12) ? 0.002 : 0.00001,
+                FileKey = (i < 12) ? ("ValveSlice_" + (i % 4) + ".par") : ("FittingOrBolt_" + (i % 8) + ".par")
+            });
+        }
+        List<int> meshIdx120, ovfIdx120;
+        LineupLocation.PartitionLeafMeshBudget(island120, null, 192, 48, out meshIdx120, out ovfIdx120);
+        Check(meshIdx120.Count == 120 && ovfIdx120.Count == 0,
+            "120-leaf valve island with 12 repeated unique parts fits completely inside mesh budget without loose-AABB fallback");
+
+        var giant240 = new List<LineupLocation.ProjectedLeafCandidate>(240);
+        for (int i = 0; i < 240; i++) {
+            bool isMainBody = (i >= 200 && i < 220); // 故意把 20 个主阀体放在列表尾部验证排序优先
+            giant240.Add(new LineupLocation.ProjectedLeafCandidate {
+                Index = i, HasRange = true, CenterInFrame = isMainBody,
+                ClippedArea = isMainBody ? 0.05 : 0.0005, BoxVolume = isMainBody ? 0.003 : 0.000005,
+                FileKey = "UniquePart_" + (i % 80) + ".par"
+            });
+        }
+        var preCached = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "UniquePart_0.par", "UniquePart_1.par" };
+        List<int> meshIdx240, ovfIdx240;
+        LineupLocation.PartitionLeafMeshBudget(giant240, preCached, 192, 48, out meshIdx240, out ovfIdx240);
+        Check(meshIdx240.Count >= 20 && ovfIdx240.Count > 0, "giant 240-leaf 80-unique-file subassembly splits cleanly at unique-file budget");
+        for (int k = 0; k < 20; k++) {
+            Check(giant240[meshIdx240[k]].CenterInFrame && giant240[meshIdx240[k]].ClippedArea >= 0.04,
+                "giant subassembly prioritizes centered main bodies before tiny edge fasteners (slot " + k + ")");
+        }
+        Check(meshIdx240.Any(idx => giant240[idx].FileKey == "UniquePart_0.par"),
+            "already-cached leaf files reuse facetCache without burning unique-file budget");
+
         // ROI 差分免疫鼠标悬停预高亮（背景外有一大片假悬停像素，ROI 内只有目标气缸像素）
         using (var bg = new Bitmap(200, 120))
         using (var hl = new Bitmap(200, 120)) {

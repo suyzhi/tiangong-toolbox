@@ -94,16 +94,30 @@ namespace TianGongCadSuite {
         const int XlMoveAndSize = 1;
         const int XlMove = 2;
 
-        static readonly HashSet<string> CadHeaderTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-            "SK编号", "SK编号No.", "编号", "名称/描述", "IO点位", "插图区域", "项目编号", "工位号", "线体号", "名称", "地址", "0"
-        };
-
         [DllImport("user32.dll")]
         static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
         [DllImport("ole32.dll")]
         static extern int GetRunningObjectTable(int reserved, out IRunningObjectTable prot);
         [DllImport("ole32.dll")]
         static extern int CreateBindCtx(int reserved, out IBindCtx ppbc);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern uint GetLongPathName(string lpszShortPath, System.Text.StringBuilder lpszLongPath, uint cchBuffer);
+
+        static string NormalizeFilePath(string path) {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            string full;
+            try { full = Path.GetFullPath(path.Trim()); } catch { full = path.Trim(); }
+            try {
+                var sb = new System.Text.StringBuilder(Math.Max(260, full.Length + 64));
+                uint len = GetLongPathName(full, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity) return sb.ToString();
+                if (len >= sb.Capacity) {
+                    sb = new System.Text.StringBuilder((int)len + 4);
+                    if (GetLongPathName(full, sb, (uint)sb.Capacity) > 0) return sb.ToString();
+                }
+            } catch { }
+            return full;
+        }
 
         // 供测试指定单一 COM 引擎（如 Excel.Application）验证后台写入；生产环境恒为 null
         internal static string ForceProgIdForTest = null;
@@ -295,9 +309,8 @@ namespace TianGongCadSuite {
                         mon.GetDisplayName(ctx, null, out displayName);
                         if (string.IsNullOrWhiteSpace(displayName) || displayName.StartsWith("!", StringComparison.Ordinal)) continue;
                         if (!Path.IsPathRooted(displayName)) continue;
-                        string norm;
-                        try { norm = Path.GetFullPath(displayName); } catch { norm = displayName; }
-                        if (!string.Equals(norm, fullPath, StringComparison.OrdinalIgnoreCase)) continue;
+                        string norm = NormalizeFilePath(displayName);
+                        if (!string.Equals(norm, NormalizeFilePath(fullPath), StringComparison.OrdinalIgnoreCase)) continue;
 
                         if (rot.GetObject(mon, out obj) != 0 || obj == null) continue;
                         // 确认该 ROT 对象确实是 Excel / WPS Workbook（具备 Worksheets 与 Application 属性）
@@ -1059,19 +1072,7 @@ namespace TianGongCadSuite {
         }
 
         internal static bool IsExistingCalloutNumber(string raw) {
-            if (string.IsNullOrWhiteSpace(raw)) return false;
-            string s = raw.Trim();
-            if (s.Length == 0 || CadHeaderTokens.Contains(s)) return false;
-            if (s.StartsWith("=", StringComparison.Ordinal)) return false;
-            if (LineupXlsxReader.IsPlaceholderNumber(s)) return false;
-            // 过滤公司 V3.0 模板中的示例表头（如 "Y1C*/Y1C*H/*W/SE/E\n电气元件编号"），防止空白模板被误判为已有标注页
-            if (s.IndexOf('*') >= 0) return false;
-            if (s.IndexOf("元件编号", StringComparison.OrdinalIgnoreCase) >= 0
-                || s.IndexOf("SK编号", StringComparison.OrdinalIgnoreCase) >= 0
-                || s.IndexOf("插图区域", StringComparison.OrdinalIgnoreCase) >= 0
-                || s.IndexOf("名称/描述", StringComparison.OrdinalIgnoreCase) >= 0
-                || s.IndexOf("IO点位", StringComparison.OrdinalIgnoreCase) >= 0) return false;
-            return true;
+            return LineupWorkflowOps.IsExistingCalloutNumber(raw);
         }
 
         static bool HasBorderEdge(object ws, string cellRef, int edge) {

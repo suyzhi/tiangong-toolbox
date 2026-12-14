@@ -6,6 +6,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
 using System.Threading;
 using Microsoft.Win32;
 
@@ -24,6 +26,32 @@ namespace TianGongCadSuite {
 
         [DllImport("user32.dll")]
         static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
+        [DllImport("ole32.dll")]
+        static extern int GetRunningObjectTable(int reserved, out IRunningObjectTable prot);
+        [DllImport("ole32.dll")]
+        static extern int CreateBindCtx(int reserved, out IBindCtx ppbc);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern uint GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        // 供测试断言本次读取是否通过 ROT / 已打开窗口直连及其所属引擎；生产环境不依赖
+        internal static bool LastReadWasAlreadyOpenForTest = false;
+        internal static string LastReadEngineNameForTest = "";
+
+        static string NormalizeFilePath(string path) {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            string full;
+            try { full = Path.GetFullPath(path.Trim()); } catch { full = path.Trim(); }
+            try {
+                var sb = new StringBuilder(Math.Max(260, full.Length + 64));
+                uint len = GetLongPathName(full, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity) return sb.ToString();
+                if (len >= sb.Capacity) {
+                    sb = new StringBuilder((int)len + 4);
+                    if (GetLongPathName(full, sb, (uint)sb.Capacity) > 0) return sb.ToString();
+                }
+            } catch { }
+            return full;
+        }
 
         static HashSet<int> SnapshotProcessIds(string processName) {
             var ids = new HashSet<int>();
@@ -90,6 +118,7 @@ namespace TianGongCadSuite {
             public SortedDictionary<int, Dictionary<int, string>> CadGrid;
             public SortedDictionary<int, Dictionary<int, string>> LogGrid;
             public string EngineName;
+            public bool WasAlreadyOpen;
         }
 
         static readonly ComEngine EngineExcel = new ComEngine("Excel", "Excel.Application", "EXCEL", false);
@@ -121,18 +150,40 @@ namespace TianGongCadSuite {
         }
 
         public static LineupImport Read(string path, bool allowDuplicates, bool isTsd) {
-            string fullPath = Path.GetFullPath(path);
+            LastReadWasAlreadyOpenForTest = false;
+            LastReadEngineNameForTest = "";
+
+            string fullPath = NormalizeFilePath(path);
             var errors = new List<string>();
             int availableCount = 0;
 
+            // 1. 优先通过 Win32 ROT（及 GetActiveObject 兜底）直连用户已在 Excel / WPS 中打开的工作簿：
+            //    既能读到未保存实时编辑与只读打开副本，又彻底避免在 WPS 运行/默认时额外拉起隐藏表格进程或撞文件锁。
+            LineupImport openParsed;
+            string openEngine;
+            string openErr;
+            if (TryReadFromOpenWorkbook(fullPath, allowDuplicates, isTsd, out openParsed, out openEngine, out openErr)) {
+                LastReadWasAlreadyOpenForTest = true;
+                LastReadEngineNameForTest = openEngine ?? "";
+                return openParsed;
+            }
+            if (!string.IsNullOrEmpty(openErr)) {
+                availableCount++;
+                errors.Add((string.IsNullOrEmpty(openEngine) ? "已打开窗口" : (openEngine + "（已打开）")) + "：" + openErr);
+            }
+
+            // 2. 工作簿未打开（或已打开窗口不可用）时，按系统默认优先顺序拉起后台引擎只读读取
             foreach (var engine in OrderedEngines()) {
                 Type comType = Type.GetTypeFromProgID(engine.ProgId);
                 if (comType == null) continue;
                 availableCount++;
 
                 LineupImport parsed;
+                bool wasAlreadyOpen;
                 string err;
-                if (TryReadWithEngine(fullPath, engine, comType, allowDuplicates, isTsd, out parsed, out err)) {
+                if (TryReadWithEngine(fullPath, engine, comType, allowDuplicates, isTsd, out parsed, out wasAlreadyOpen, out err)) {
+                    LastReadWasAlreadyOpenForTest = wasAlreadyOpen;
+                    LastReadEngineNameForTest = engine.DisplayName;
                     return parsed;
                 }
                 if (!string.IsNullOrEmpty(err)) errors.Add(engine.DisplayName + "：" + err);
@@ -156,17 +207,46 @@ namespace TianGongCadSuite {
 
         // 供测试指定单一 COM 引擎（Excel.Application / KET.Application）独立验证
         internal static LineupImport ReadWithProgId(string path, string progId, bool allowDuplicates, bool isTsd) {
-            string fullPath = Path.GetFullPath(path);
+            LastReadWasAlreadyOpenForTest = false;
+            LastReadEngineNameForTest = "";
+            string fullPath = NormalizeFilePath(path);
             var engine = Engines.FirstOrDefault(e => string.Equals(e.ProgId, progId, StringComparison.OrdinalIgnoreCase))
                 ?? new ComEngine(progId, progId, "", true);
             Type comType = Type.GetTypeFromProgID(engine.ProgId);
             if (comType == null) throw new InvalidOperationException("本机未注册 COM 组件：" + engine.ProgId);
             LineupImport parsed;
+            bool wasAlreadyOpen;
             string err;
-            if (!TryReadWithEngine(fullPath, engine, comType, allowDuplicates, isTsd, out parsed, out err)) {
+            if (!TryReadWithEngine(fullPath, engine, comType, allowDuplicates, isTsd, out parsed, out wasAlreadyOpen, out err)) {
                 throw new InvalidDataException(engine.DisplayName + " 读取失败：" + err);
             }
+            LastReadWasAlreadyOpenForTest = wasAlreadyOpen;
+            LastReadEngineNameForTest = engine.DisplayName;
             return parsed;
+        }
+
+        static bool TryReadFromOpenWorkbook(
+            string fullPath,
+            bool allowDuplicates,
+            bool isTsd,
+            out LineupImport result,
+            out string engineName,
+            out string error) {
+            result = null;
+            engineName = "";
+            error = "";
+            ComWorkbookSnapshot snap = null;
+            try {
+                snap = RunWorkWithWatchdog(ComEngineTimeoutMs, _ => ExtractSnapshotFromOpenWorkbook(fullPath));
+            } catch (Exception ex) {
+                error = CleanError(ex);
+                return false;
+            } finally {
+                ReleaseComGarbage();
+            }
+            if (snap == null) return false;
+            engineName = snap.EngineName ?? "";
+            return TryParseSnapshot(snap, allowDuplicates, isTsd, out result, out error);
         }
 
         static bool TryReadWithEngine(
@@ -176,13 +256,15 @@ namespace TianGongCadSuite {
             bool allowDuplicates,
             bool isTsd,
             out LineupImport result,
+            out bool wasAlreadyOpen,
             out string error) {
             result = null;
+            wasAlreadyOpen = false;
             error = "";
             ComWorkbookSnapshot snap = null;
             try {
                 // 在独立 STA 线程 + 超时看门狗下运行 COM 读取，避免坏文件/密码框/加密弹窗拖死天工 CAD 界面
-                snap = RunExtractWithWatchdog(fullPath, engine, comType, ComEngineTimeoutMs);
+                snap = RunWorkWithWatchdog(ComEngineTimeoutMs, ownedPid => ExtractSnapshotIsolated(fullPath, engine, comType, ownedPid));
             } catch (Exception ex) {
                 error = CleanError(ex);
                 return false;
@@ -190,6 +272,18 @@ namespace TianGongCadSuite {
                 ReleaseComGarbage();
             }
 
+            if (snap != null) wasAlreadyOpen = snap.WasAlreadyOpen;
+            return TryParseSnapshot(snap, allowDuplicates, isTsd, out result, out error);
+        }
+
+        static bool TryParseSnapshot(
+            ComWorkbookSnapshot snap,
+            bool allowDuplicates,
+            bool isTsd,
+            out LineupImport result,
+            out string error) {
+            result = null;
+            error = "";
             if (snap == null || snap.BomGrid == null || snap.BomGrid.Count == 0) {
                 error = "工作簿内容为空";
                 return false;
@@ -222,14 +316,14 @@ namespace TianGongCadSuite {
             }
         }
 
-        static ComWorkbookSnapshot RunExtractWithWatchdog(string fullPath, ComEngine engine, Type comType, int timeoutMs) {
+        static ComWorkbookSnapshot RunWorkWithWatchdog(int timeoutMs, Func<int[], ComWorkbookSnapshot> work) {
             ComWorkbookSnapshot snap = null;
             Exception workerError = null;
             int[] ownedSpawnedPid = new int[1]; // 仅记录插件本次新拉起且归我们管理的隐藏进程 PID
 
             var worker = new Thread(() => {
                 try {
-                    snap = ExtractSnapshotIsolated(fullPath, engine, comType, ownedSpawnedPid);
+                    snap = work(ownedSpawnedPid);
                 } catch (Exception ex) {
                     workerError = ex;
                 } finally {
@@ -252,13 +346,104 @@ namespace TianGongCadSuite {
             return snap;
         }
 
+        // 通过 Win32 ROT 文件 Moniker 精确直连已打开的工作簿（跨所有 Excel / WPS 实例，不受 WPS 劫持 Excel.Application ProgID 影响），
+        // 兜底再扫描 Marshal.GetActiveObject；全程只读提取且不改动、不关闭用户任何窗口，也不使用 FinalReleaseComObject。
+        static ComWorkbookSnapshot ExtractSnapshotFromOpenWorkbook(string fullPath) {
+            // 1a. Win32 ROT 文件 Moniker 精确扫描
+            IRunningObjectTable rot = null;
+            IEnumMoniker enumMon = null;
+            IBindCtx ctx = null;
+            try {
+                if (GetRunningObjectTable(0, out rot) == 0 && rot != null && CreateBindCtx(0, out ctx) == 0 && ctx != null) {
+                    rot.EnumRunning(out enumMon);
+                    if (enumMon != null) {
+                        var mons = new IMoniker[1];
+                        while (enumMon.Next(1, mons, IntPtr.Zero) == 0 && mons[0] != null) {
+                            IMoniker mon = mons[0];
+                            mons[0] = null;
+                            object obj = null;
+                            object wsCheck = null;
+                            object app = null;
+                            bool matchedWorkbook = false;
+                            try {
+                                string displayName;
+                                try { mon.GetDisplayName(ctx, null, out displayName); } catch { continue; }
+                                if (string.IsNullOrWhiteSpace(displayName) || displayName.StartsWith("!", StringComparison.Ordinal)) continue;
+                                if (!Path.IsPathRooted(displayName)) continue;
+                                string norm = NormalizeFilePath(displayName);
+                                if (!string.Equals(norm, fullPath, StringComparison.OrdinalIgnoreCase)) continue;
+
+                                if (rot.GetObject(mon, out obj) != 0 || obj == null) continue;
+                                try { wsCheck = GetPropWithRetry(obj, "Worksheets"); } catch { wsCheck = null; }
+                                if (wsCheck == null) continue;
+                                Release(wsCheck, false);
+                                wsCheck = null;
+                                matchedWorkbook = true;
+
+                                string engineName = EngineExcel.DisplayName;
+                                try {
+                                    app = GetPropWithRetry(obj, "Application");
+                                    if (app != null) {
+                                        string appName = Convert.ToString(GetPropWithRetry(app, "Name")) ?? "";
+                                        bool isWps = appName.IndexOf("WPS", StringComparison.OrdinalIgnoreCase) >= 0
+                                            || appName.IndexOf("Kingsoft", StringComparison.OrdinalIgnoreCase) >= 0
+                                            || appName.IndexOf("金山", StringComparison.OrdinalIgnoreCase) >= 0;
+                                        engineName = isWps ? EngineWpsKet.DisplayName : EngineExcel.DisplayName;
+                                    }
+                                } catch { }
+
+                                return ExtractSnapshotFromWorkbook(obj, engineName, true);
+                            } catch {
+                                if (matchedWorkbook) throw;
+                            } finally {
+                                Release(wsCheck, false);
+                                Release(app, false);
+                                Release(obj, false);
+                                Release(mon, false);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                Release(enumMon, false);
+                Release(ctx, false);
+                Release(rot, false);
+            }
+
+            // 1b. 兜底扫描通过 GetActiveObject 暴露的运行中表格实例（兼容部分不注册文件 Moniker 的 WPS 版本）
+            foreach (var engine in OrderedEngines()) {
+                object activeApp = null;
+                try { activeApp = Marshal.GetActiveObject(engine.ProgId); } catch { activeApp = null; }
+                if (activeApp == null) continue;
+                object wbs = null;
+                object found = null;
+                bool matchedWorkbook = false;
+                try {
+                    wbs = GetPropWithRetry(activeApp, "Workbooks");
+                    int cnt = SafeCount(wbs);
+                    found = cnt > 0 ? FindAlreadyOpenWorkbook(wbs, cnt, fullPath) : null;
+                    if (found != null) {
+                        matchedWorkbook = true;
+                        return ExtractSnapshotFromWorkbook(found, engine.DisplayName, true);
+                    }
+                } catch {
+                    if (matchedWorkbook) throw;
+                } finally {
+                    Release(found, false);
+                    Release(wbs, false);
+                    Release(activeApp, false);
+                }
+            }
+
+            return null;
+        }
+
         static ComWorkbookSnapshot ExtractSnapshotIsolated(string fullPath, ComEngine engine, Type comType, int[] ownedSpawnedPid) {
             var beforePids = SnapshotProcessIds(engine.ProcessName);
 
             object app = null;
             object workbooks = null;
             object wb = null;
-            object sheets = null;
             bool ownServer = false;
             bool spawnedNewProc = false;
             int exactPid = 0;
@@ -324,7 +509,39 @@ namespace TianGongCadSuite {
                     RestoreAppFlags(app, ref alertsChanged, prevAlerts, ref eventsChanged, prevEvents, ref autoSecChanged, prevAutoSec, ref askLinksChanged, prevAskLinks);
                 }
 
-                sheets = GetProp(wb, "Worksheets");
+                return ExtractSnapshotFromWorkbook(wb, engine.DisplayName, !openedByUs);
+            } finally {
+                bool closeSucceeded = true;
+                if (wb != null) {
+                    if (openedByUs) {
+                        closeSucceeded = CloseWorkbookWithRetry(wb);
+                    }
+                    Release(wb, ownServer);
+                }
+                if (app != null && !ownServer) {
+                    RestoreAppFlags(app, ref alertsChanged, prevAlerts, ref eventsChanged, prevEvents, ref autoSecChanged, prevAutoSec, ref askLinksChanged, prevAskLinks);
+                }
+                int remainingWbs = workbooks != null ? SafeCount(workbooks) : 0;
+                Release(workbooks, ownServer);
+                // 若实例归插件接管，即使 wb.Close 因 RPC 繁忙失败导致 remainingWbs 仍为 1，也必须调用 Quit 防止隐藏 EXCEL.EXE 永久泄漏锁文件
+                if (app != null && ownServer && (remainingWbs == 0 || !closeSucceeded)) {
+                    bool quitOk = false;
+                    try { Call(app, "Quit"); quitOk = true; } catch { }
+                    Release(app, true);
+                    app = null;
+                    if (!quitOk && spawnedNewProc && exactPid > 0) {
+                        SafeKillProcess(exactPid);
+                    }
+                } else {
+                    Release(app, false);
+                }
+            }
+        }
+
+        static ComWorkbookSnapshot ExtractSnapshotFromWorkbook(object wb, string engineName, bool wasAlreadyOpen) {
+            object sheets = null;
+            try {
+                sheets = GetPropWithRetry(wb, "Worksheets");
                 int sheetCount = SafeCount(sheets);
                 if (sheetCount <= 0) throw new InvalidDataException("工作簿中没有找到任何工作表。");
 
@@ -332,10 +549,10 @@ namespace TianGongCadSuite {
                 for (int i = 1; i <= sheetCount; i++) {
                     object sh = null;
                     try {
-                        sh = GetIndexed(sheets, "Item", i);
-                        sheetNames.Add(Convert.ToString(GetProp(sh, "Name")) ?? "");
+                        sh = GetIndexedWithRetry(sheets, "Item", i);
+                        sheetNames.Add(Convert.ToString(GetPropWithRetry(sh, "Name")) ?? "");
                     } finally {
-                        Release(sh);
+                        Release(sh, false);
                     }
                 }
 
@@ -344,7 +561,8 @@ namespace TianGongCadSuite {
                 int logIdx = LineupXlsxReader.PickChangelogSheetIndex(sheetNames);
 
                 var snap = new ComWorkbookSnapshot {
-                    EngineName = engine.DisplayName,
+                    EngineName = engineName,
+                    WasAlreadyOpen = wasAlreadyOpen,
                     BomGrid = new SortedDictionary<int, Dictionary<int, string>>(),
                     BomMerges = new List<LineupCellMerge>(),
                     BomStruckRows = new HashSet<int>(),
@@ -360,10 +578,10 @@ namespace TianGongCadSuite {
                     object bomWs = null;
                     bool hasBomHeader = false;
                     try {
-                        bomWs = GetIndexed(sheets, "Item", candIdx + 1);
+                        bomWs = GetIndexedWithRetry(sheets, "Item", candIdx + 1);
                         hasBomHeader = ReadBomWorksheet(bomWs, tryGrid, tryMerges, tryStruck);
                     } finally {
-                        Release(bomWs);
+                        Release(bomWs, false);
                     }
                     if (snap.BomGrid.Count == 0 && tryGrid.Count > 0) {
                         snap.BomGrid = tryGrid;
@@ -381,54 +599,30 @@ namespace TianGongCadSuite {
                 if (cadIdx >= 0) {
                     object cadWs = null;
                     try {
-                        cadWs = GetIndexed(sheets, "Item", cadIdx + 1);
+                        cadWs = GetIndexedWithRetry(sheets, "Item", cadIdx + 1);
                         ReadCadHeaderWorksheet(cadWs, snap.CadGrid);
                     } catch {
                         // CAD 抬头读取失败不影响主 BOM 导入
                     } finally {
-                        Release(cadWs);
+                        Release(cadWs, false);
                     }
                 }
 
                 if (logIdx >= 0) {
                     object logWs = null;
                     try {
-                        logWs = GetIndexed(sheets, "Item", logIdx + 1);
+                        logWs = GetIndexedWithRetry(sheets, "Item", logIdx + 1);
                         ReadChangelogWorksheet(logWs, snap.LogGrid);
                     } catch {
                         // 更新日志读取失败不影响主 BOM 导入
                     } finally {
-                        Release(logWs);
+                        Release(logWs, false);
                     }
                 }
 
                 return snap;
             } finally {
-                Release(sheets);
-                bool closeSucceeded = true;
-                if (wb != null) {
-                    if (openedByUs) {
-                        closeSucceeded = CloseWorkbookWithRetry(wb);
-                    }
-                    Release(wb);
-                }
-                if (app != null && !ownServer) {
-                    RestoreAppFlags(app, ref alertsChanged, prevAlerts, ref eventsChanged, prevEvents, ref autoSecChanged, prevAutoSec, ref askLinksChanged, prevAskLinks);
-                }
-                int remainingWbs = workbooks != null ? SafeCount(workbooks) : 0;
-                Release(workbooks);
-                // 若实例归插件接管，即使 wb.Close 因 RPC 繁忙失败导致 remainingWbs 仍为 1，也必须调用 Quit 防止隐藏 EXCEL.EXE 永久泄漏锁文件
-                if (app != null && ownServer && (remainingWbs == 0 || !closeSucceeded)) {
-                    bool quitOk = false;
-                    try { Call(app, "Quit"); quitOk = true; } catch { }
-                    Release(app);
-                    app = null;
-                    if (!quitOk && spawnedNewProc && exactPid > 0) {
-                        SafeKillProcess(exactPid);
-                    }
-                } else {
-                    Release(app);
-                }
+                Release(sheets, false);
             }
         }
 
@@ -467,10 +661,9 @@ namespace TianGongCadSuite {
                 object candidate = null;
                 try {
                     candidate = GetIndexed(workbooks, "Item", i);
-                    string fn = Convert.ToString(GetProp(candidate, "FullName")) ?? "";
+                    string fn = Convert.ToString(GetPropWithRetry(candidate, "FullName")) ?? "";
                     if (!string.IsNullOrWhiteSpace(fn)) {
-                        string norm;
-                        try { norm = Path.GetFullPath(fn); } catch { norm = fn; }
+                        string norm = NormalizeFilePath(fn);
                         if (string.Equals(norm, targetFullPath, StringComparison.OrdinalIgnoreCase)) {
                             object matched = candidate;
                             candidate = null; // 交给调用方持有和释放
@@ -479,7 +672,7 @@ namespace TianGongCadSuite {
                     }
                 } catch {
                 } finally {
-                    Release(candidate);
+                    Release(candidate, false);
                 }
             }
             return null;
@@ -540,7 +733,7 @@ namespace TianGongCadSuite {
                 readRange = GetIndexed(ws, "Range", addr);
 
                 // 一次 COM 往返取回整个 UsedRange 区域值，避免逐格跨进程调用
-                object rawVal = GetProp(readRange, "Value2");
+                object rawVal = GetPropWithRetry(readRange, "Value2");
                 FillGridFromRangeValue(rawVal, firstRow, firstCol, grid);
 
                 // 先在内存中定位表头行与动态列映射，并校验至少存在 1 条有效 BOM 数据行（跳过空白模板表页签）
@@ -833,6 +1026,38 @@ namespace TianGongCadSuite {
             try { return Convert.ToInt32(GetProp(collection, "Count")); } catch { return 0; }
         }
 
+        static object GetPropWithRetry(object target, string name) {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    return GetProp(target, name);
+                } catch (Exception ex) {
+                    var comEx = UnwrapComException(ex);
+                    if (comEx != null && (comEx.ErrorCode == RpcECallRejected || comEx.ErrorCode == RpcEServerCallRetryLater) && attempt < 2) {
+                        Thread.Sleep(150);
+                        continue;
+                    }
+                    throw;
+                }
+            }
+            return GetProp(target, name);
+        }
+
+        static object GetIndexedWithRetry(object target, string name, params object[] args) {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    return GetIndexed(target, name, args);
+                } catch (Exception ex) {
+                    var comEx = UnwrapComException(ex);
+                    if (comEx != null && (comEx.ErrorCode == RpcECallRejected || comEx.ErrorCode == RpcEServerCallRetryLater) && attempt < 2) {
+                        Thread.Sleep(150);
+                        continue;
+                    }
+                    throw;
+                }
+            }
+            return GetIndexed(target, name, args);
+        }
+
         static object GetProp(object target, string name) {
             return target.GetType().InvokeMember(name, BindingFlags.GetProperty, null, target, null);
         }
@@ -870,10 +1095,13 @@ namespace TianGongCadSuite {
             return msg;
         }
 
-        static void Release(object comObj) {
+        static void Release(object comObj, bool finalRelease = false) {
             if (comObj == null) return;
             try {
-                if (Marshal.IsComObject(comObj)) Marshal.FinalReleaseComObject(comObj);
+                if (Marshal.IsComObject(comObj)) {
+                    if (finalRelease) Marshal.FinalReleaseComObject(comObj);
+                    else Marshal.ReleaseComObject(comObj);
+                }
             } catch { }
         }
 

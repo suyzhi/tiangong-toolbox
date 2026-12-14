@@ -22,7 +22,7 @@ namespace TianGongCadSuite {
             Guard.Install();
             try{addin=instance;context=new ToolContext((F.Application)application);registry=ModuleCatalog.Create(context);
                 // GuiVersion 变了 CAD 才会按新的组名重建功能区按钮（firstTime=true）；改组名/增删按钮时要跟着加一。
-                addin.Description=Product.Name+" "+Product.Version;addin.GuiVersion=53;   /* 53：0.15.2 Lineup ROT已开Excel直连嵌入、双语/No.表头权重、非相邻二维解交叉、孤立磁开与步骤快捷键/防抖撤销修复 */addin.Visible=true;
+                addin.Description=Product.Name+" "+Product.Version;addin.GuiVersion=54;   /* 54：0.15.3 Lineup 步骤①ROT已开Excel直连读取、大子装配层次视口剪枝无幽灵箭头、PureTests编译修复 */addin.Visible=true;
                 events=new Connection(addin.AddInEvents,typeof(F.ISEAddInEvents),this);
                 // 按命令 ID 取（不要用下标：命令 1/4 已从功能区下线，下标会错位）
 diagnostics=new Diagnostics(context.Application,()=>Run(registry.Find(1)),()=>Run(registry.Find(2)),()=>Run(registry.Find(3)));addin.Object=diagnostics;
