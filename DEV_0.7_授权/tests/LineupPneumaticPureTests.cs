@@ -48,6 +48,8 @@ static class LineupPneumaticPureTests {
         int x = rc.Left + Math.Min(10, Math.Max(2, rc.Width / 2));
         int y = rc.Top + Math.Min(10, Math.Max(2, rc.Height / 2));
         IntPtr lp = new IntPtr(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+        SendMessage(g.Handle, WM_LBUTTONDOWN, (IntPtr)1, lp);
+        SendMessage(g.Handle, WM_LBUTTONUP, IntPtr.Zero, lp);
         SendMessage(g.Handle, WM_LBUTTONDBLCLK, (IntPtr)1, lp);
         SendMessage(g.Handle, WM_LBUTTONUP, IntPtr.Zero, lp);
         Application.DoEvents();
@@ -325,6 +327,9 @@ static class LineupPneumaticPureTests {
 
             // 21. UI/UX 回归测试：PasteCells 跨只读上级列、CurrentId 空行清空、行内改号防重、型号库提示保留与窄屏防重叠
             TestLineupUxAndRegressionFixes(tmpDir);
+
+            // 22. 新版四步工作流（导入→标记模型→截图标箭头→导出）、贴边点选、悬浮截图条、H/W继承与高清 PNG 渲染
+            TestNewFourStepWorkflowAndRenderer(tmpDir);
         } finally {
             try { Directory.Delete(tmpDir, true); } catch { }
         }
@@ -804,6 +809,146 @@ static class LineupPneumaticPureTests {
             var footerStatus = (Label)typeof(LineupModelLibraryForm).GetField("footerStatus", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(libPick);
             Check(footerStatus.Text.Contains("TEST-X1"), "PersistDraft preserves status message in pick mode");
             libPick.Close();
+        }
+    }
+
+    static void TestNewFourStepWorkflowAndRenderer(string tmpDir) {
+        // 1. 气缸 H/W/M 传感器继承父气缸坐标的防重叠偏移算法
+        double dxH, dyH, dxW, dyW, dxM, dyM, dxH2, dyH2;
+        LineupLocation.ComputeSensorInheritOffset("H", 0, out dxH, out dyH);
+        LineupLocation.ComputeSensorInheritOffset("W", 0, out dxW, out dyW);
+        LineupLocation.ComputeSensorInheritOffset("M", 0, out dxM, out dyM);
+        LineupLocation.ComputeSensorInheritOffset("H2", 1, out dxH2, out dyH2);
+        Check(dyH < 0 && dyW > 0 && Math.Abs(dyH - dyW) >= 0.02, "H and W sensor inherit offsets separate cleanly above and below parent cylinder");
+        Check(dyH2 < dyH && Math.Abs(dyM) < Math.Abs(dyW), "H2 fans further than H1 and M sits near center");
+
+        // 2. 构建多机构 + 占位行 + 已标/未标 + 位置图页的离线测试工程
+        string asm = Path.Combine(tmpDir, "SK26.01-ST110-Workflow4.asm");
+        File.WriteAllText(asm, "fixture");
+        string assetsDir = LineupProject.CadAssetsDir(asm);
+        Directory.CreateDirectory(assetsDir);
+        string bgImg = Path.Combine(assetsDir, "page-test.png");
+        using (var srcBmp = new Bitmap(800, 500)) {
+            using (var g = Graphics.FromImage(srcBmp)) {
+                g.Clear(Color.FromArgb(245, 247, 250));
+                g.FillRectangle(Brushes.SteelBlue, 180, 120, 140, 90);
+                g.FillRectangle(Brushes.DarkSlateGray, 480, 220, 150, 100);
+            }
+            srcBmp.Save(bgImg, System.Drawing.Imaging.ImageFormat.Png);
+        }
+
+        var proj = new LineupProject { AssemblyFile = asm, ProjectCode = "SK26.01", StationCode = "ST110", LineCode = "L1" };
+        var c1 = new LineupRecord { Category = "气缸", Number = "ST110-Y1C01", Description = "夹紧气缸", Model = "CDQ2B32-20Z", Brand = "SMC", Mechanism = "夹爪机构", ReferenceKey = "KEY_C1", InstancePath = new[] { "夹爪", "CDQ2B32:1" } };
+        var c1h = new LineupRecord { Category = "气缸传感器", Number = "ST110-Y1C01H", Description = "原位", Model = "D-M9B", Brand = "SMC", Mechanism = "夹爪机构", CylinderId = c1.Id };
+        var c1w = new LineupRecord { Category = "气缸传感器", Number = "ST110-Y1C01W", Description = "工作位", Model = "D-M9B", Brand = "SMC", Mechanism = "夹爪机构", CylinderId = c1.Id };
+        var c2 = new LineupRecord { Category = "气缸", Number = "ST110-Y1C02", Description = "压装气缸", Model = "MGPM40-50Z", Brand = "SMC", Mechanism = "压装机构" };
+        var se1 = new LineupRecord { Category = "普通传感器", Number = "SE01", Description = "产品到位", Model = "E3Z-T61", Brand = "OMRON", Mechanism = "压装机构", ReferenceKey = "KEY_SE1", InstancePath = new[] { "压装", "E3Z:1" } };
+        var placeholder = new LineupRecord { Category = "阀片", Number = "", Description = "先导阀，默认配置", Mechanism = "夹爪机构" };
+        proj.Records.AddRange(new[] { c1, c1h, c1w, c2, se1, placeholder });
+        proj.CadPages.Add(new LineupCadPage {
+            Name = "夹爪与压装总图", LineCode = "L1", ImageFile = "page-test.png", Width = 800, Height = 500,
+            Points = new List<LineupLocationPoint> {
+                new LineupLocationPoint { Id = c1.Id, Number = c1.Number, Description = c1.Description, State = "ok", X = 0.30, Y = 0.33 },
+                new LineupLocationPoint { Id = c1h.Id, Number = c1h.Number, Description = c1h.Description, State = "ok", X = 0.30, Y = 0.315, Method = "3d-parent-cylinder" },
+                new LineupLocationPoint { Id = se1.Id, Number = se1.Number, Description = se1.Description, State = "ok", X = 0.70, Y = 0.54 }
+            }
+        });
+        proj.Save(Path.ChangeExtension(asm, ".lineup.xml"));
+
+        // 3. 高清位置图 PNG 渲染器验证（有效 PNG 头 + 尺寸 + 实际绘出红色箭头像素）
+        string pngOutDir = Path.Combine(tmpDir, "png-export");
+        var pngFiles = LineupCadRenderer.ExportAllPagesPng(proj, pngOutDir, 1600);
+        Check(pngFiles.Count == 1 && File.Exists(pngFiles[0]), "LineupCadRenderer exports page PNG file");
+        byte[] hdr = new byte[4];
+        using (var fs = File.OpenRead(pngFiles[0])) fs.Read(hdr, 0, 4);
+        Check(hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47, "rendered PNG starts with valid PNG magic header");
+        using (var rendered = new Bitmap(pngFiles[0])) {
+            Check(rendered.Width == 1600 && rendered.Height >= 600, "rendered PNG matches target width and reasonable aspect height");
+            int redPx = 0;
+            for (int y = 0; y < rendered.Height; y += 2) {
+                for (int x = 0; x < rendered.Width; x += 2) {
+                    var px = rendered.GetPixel(x, y);
+                    if (px.R > 190 && px.G < 45 && px.B < 45) redPx++;
+                }
+            }
+            Check(redPx > 40, "rendered PNG contains visible red callout arrows (" + redPx + " sampled red px)");
+        }
+
+        // 4. 真实窗体验证四步导航、步骤②机构/状态/搜索筛选、贴边模式、悬浮截图条、步骤④导出置顶
+        using (var form = new LineupTableForm(asm, Path.Combine(tmpDir, "wf4-models.xml"))) {
+            form.Show();
+            Application.DoEvents();
+            Check(form.CurrentStepIndex == 0, "form opens on Step 0 (导入清单)");
+
+            // 切换到步骤 ②：标记 CAD 模型
+            form.GoStep(1);
+            Application.DoEvents();
+            Check(form.CurrentStepIndex == 1 && form.ModelMarkView != null && form.ModelMarkView.Visible, "GoStep(1) activates dedicated LineupModelMarkPanel");
+            // 默认「主器件」应仅包含 c1, c2, se1（排除 2 条 H/W 和 1 条无编号占位行）
+            Check(form.ModelMarkView.VisibleItemCount == 3, "ModelMarkPanel default Primary filter excludes H/W sensors and unnumbered placeholders");
+            // 状态筛选：未标记 (index 1) 只有 c2；已标记 (index 2) 有 c1, se1；含H/W (index 3) 有 5 条
+            form.ModelMarkView.SelectStatusForTest(1);
+            Check(form.ModelMarkView.VisibleItemCount == 1 && form.ModelMarkView.SelectedRecordId == c2.Id, "ModelMarkPanel Unbound filter isolates unmarked primary item c2");
+            form.ModelMarkView.SelectStatusForTest(2);
+            Check(form.ModelMarkView.VisibleItemCount == 2, "ModelMarkPanel Bound filter shows 2 bound primary items");
+            form.ModelMarkView.SelectStatusForTest(3);
+            Check(form.ModelMarkView.VisibleItemCount == 5, "ModelMarkPanel All+H/W filter shows 5 numbered records (still excludes placeholder)");
+            // 机构筛选：压装机构 -> c2 + se1 (在主器件模式)
+            form.ModelMarkView.SelectStatusForTest(0);
+            form.ModelMarkView.SelectMechanismForTest("压装机构");
+            Check(form.ModelMarkView.VisibleItemCount == 2, "ModelMarkPanel mechanism filter narrows to 压装机构 (2 items)");
+            form.ModelMarkView.SetSearchForTest("MGPM40");
+            Check(form.ModelMarkView.VisibleItemCount == 1 && form.ModelMarkView.SelectedRecordId == c2.Id, "ModelMarkPanel search filter matches model MGPM40");
+            form.ModelMarkView.SetSearchForTest("");
+            form.ModelMarkView.SelectMechanismForTest("");
+
+            // 贴边点选模式：缩小到右侧细长停靠窗并恢复原尺寸
+            Size fullSize = form.Size;
+            form.SetMarkDockMode(true);
+            Application.DoEvents();
+            Check(form.MarkDockMode && form.ModelMarkView.IsCompactDock && form.Width <= Ui.S(410) && form.Height >= Ui.S(480),
+                "SetMarkDockMode(true) docks slim vertical marking panel on screen edge");
+            form.SetMarkDockMode(false);
+            Application.DoEvents();
+            Check(!form.MarkDockMode && !form.ModelMarkView.IsCompactDock && Math.Abs(form.Width - fullSize.Width) <= 4,
+                "SetMarkDockMode(false) restores normal full-width window");
+
+            // 切换到步骤 ③：截图标箭头 + 悬浮摆视角截图条
+            form.GoStep(2);
+            Application.DoEvents();
+            Check(form.CurrentStepIndex == 2 && form.CadStudioView != null && form.CadStudioView.Visible && form.CadStudioView.HasPages,
+                "GoStep(2) activates LineupCadStudioPanel with loaded CAD page");
+            form.SetFloatingCaptureMode(true);
+            Application.DoEvents();
+            Check(form.FloatingCaptureMode && form.Height <= Ui.S(160), "SetFloatingCaptureMode(true) collapses to compact CAD capture bar");
+            form.SetFloatingCaptureMode(false);
+            Application.DoEvents();
+            Check(!form.FloatingCaptureMode && Math.Abs(form.Width - fullSize.Width) <= 4, "SetFloatingCaptureMode(false) restores full CAD studio");
+
+            // 切换到步骤 ④：导出面板（验证导出卡片置顶 + SkipExistingInSource 默认勾选）
+            form.GoStep(3);
+            Application.DoEvents();
+            Check(form.CurrentStepIndex == 3 && form.ExportView != null && form.ExportView.Visible, "GoStep(3) activates LineupExportPanel");
+            Check(form.ExportView.SkipExistingInSource, "ExportPanel defaults SkipExistingInSource to true");
+            var exportCardField = typeof(LineupExportPanel).GetField("exportCard", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var auditCardField = typeof(LineupExportPanel).GetField("auditCard", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var expCard = exportCardField.GetValue(form.ExportView) as Control;
+            var audCard = auditCardField.GetValue(form.ExportView) as Control;
+            Check(expCard != null && audCard != null && expCard.Top < audCard.Top, "ExportPanel places exportCard at the top above auditCard");
+
+            // MinimumSize 860px 下验证 4 个步骤胶囊全部完整可见且不与右侧栏重叠
+            form.Size = form.MinimumSize;
+            Application.DoEvents();
+            var topStepBar = (Control)typeof(LineupTableForm).GetField("topStepBar", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            var stepFlow = (Control)typeof(LineupTableForm).GetField("stepFlow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            var topRightFlow = (Control)typeof(LineupTableForm).GetField("topRightFlow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            var pills = (Control[])typeof(LineupTableForm).GetField("stepPills", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            Check(stepFlow.Right <= topRightFlow.Left && topRightFlow.Right <= topStepBar.ClientSize.Width + 1,
+                "4-step topStepBar never overlaps topRightFlow at MinimumSize");
+            Check(pills.Length == 4 && pills[3].Right <= stepFlow.ClientSize.Width + 2,
+                "4th step pill (导出) remains unclipped inside stepFlow at MinimumSize");
+
+            form.Close();
         }
     }
 }

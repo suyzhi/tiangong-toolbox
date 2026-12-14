@@ -21,6 +21,8 @@ namespace TianGongCadSuite {
         readonly Action<IWin32Window> embedIntoSource;
         readonly Action<IWin32Window> rollbackEmbed;
         readonly Action<IWin32Window> changeSourceWorkbook;
+        readonly Action<IWin32Window> exportPng;
+        readonly Action<IWin32Window> exportXlsx;
 
         // 卡片 1：签字页规范自检
         readonly Card auditCard;
@@ -46,6 +48,9 @@ namespace TianGongCadSuite {
         readonly Button btnChangeSource;
         readonly Button btnEmbedSource;
         readonly Button btnRollbackSource;
+        readonly Button btnExportXlsxCard;
+        readonly Button btnExportPngCard;
+        readonly CheckBox chkSkipExisting = new CheckBox { Text = "跳过原表旧图已标编号（防重复）", AutoSize = true, Checked = true, BackColor = Color.Transparent };
         readonly TextBox tbProject = new TextBox { BorderStyle = BorderStyle.FixedSingle };
         readonly TextBox tbStation = new TextBox { BorderStyle = BorderStyle.FixedSingle };
         readonly TextBox tbLine = new TextBox { BorderStyle = BorderStyle.FixedSingle };
@@ -57,6 +62,8 @@ namespace TianGongCadSuite {
         readonly CheckBox chkHighlight = new CheckBox { Text = "在导出的 BOM 中用淡黄色标出待完善行", AutoSize = true, BackColor = Color.Transparent };
         readonly CheckBox chkMarkChanges = new CheckBox { Text = "按规范标红新增项，并对取消项红底加删除线保留", AutoSize = true, Checked = true, BackColor = Color.Transparent };
         readonly ToolTip tips = new ToolTip { AutoPopDelay = 10000, InitialDelay = 250 };
+
+        public bool SkipExistingInSource { get { return chkSkipExisting.Checked; } }
 
         bool loading, synced;
 
@@ -82,7 +89,9 @@ namespace TianGongCadSuite {
             Action exportCsvFn,
             Action<IWin32Window> embedIntoSourceFn = null,
             Action<IWin32Window> rollbackEmbedFn = null,
-            Action<IWin32Window> changeSourceWorkbookFn = null) {
+            Action<IWin32Window> changeSourceWorkbookFn = null,
+            Action<IWin32Window> exportPngFn = null,
+            Action<IWin32Window> exportXlsxFn = null) {
 
             getProject = getProjectFn;
             commitMeta = commitMetaFn;
@@ -94,6 +103,8 @@ namespace TianGongCadSuite {
             embedIntoSource = embedIntoSourceFn;
             rollbackEmbed = rollbackEmbedFn;
             changeSourceWorkbook = changeSourceWorkbookFn;
+            exportPng = exportPngFn;
+            exportXlsx = exportXlsxFn;
 
             Dock = DockStyle.Fill;
             BackColor = Ui.Bg;
@@ -195,8 +206,8 @@ namespace TianGongCadSuite {
             verBody.Controls.Add(logEmptyLabel);
             versionCard.Controls.Add(verBody);
 
-            // ---- 卡片 3：抬头信息与导出选项 ----
-            exportCard = Ui.Card("导出与嵌入原表格 (.xlsx / .xlsm)", embedIntoSource != null ? 256 : 214, "抬头信息自动保存到本项目");
+            // ---- 卡片 1（置顶主操作）：导出与嵌入原表格 ----
+            exportCard = Ui.Card("导出与嵌入原表格 (.xlsx / .xlsm / PNG)", embedIntoSource != null ? 294 : 246, "可直接嵌回本地/加密原表，或导出标准 5 页签 Excel 与高清位置图 PNG");
             var exBody = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
 
             sourceBar.Dock = DockStyle.Top;
@@ -290,30 +301,53 @@ namespace TianGongCadSuite {
             optGrid.Controls.Add(chkMarkChanges, 1, 1);
 
             var altRow = new FlowLayoutPanel {
-                Dock = DockStyle.Bottom, Height = Ui.S(30), WrapContents = false, BackColor = Color.White
+                Dock = DockStyle.Bottom, Height = Ui.S(36), WrapContents = false, BackColor = Color.White, Padding = Ui.SPad(0, 4, 0, 0)
             };
-            altRow.Controls.Add(new Label { Text = "其他格式：", AutoSize = true, ForeColor = Ui.Muted, Font = Ui.F8, Margin = Ui.SPad(0, 5, 4, 0) });
+            btnExportXlsxCard = Ui.Primary("导出标准 Excel (.xlsx)", 152, 30);
+            btnExportXlsxCard.Font = Ui.F8;
+            btnExportXlsxCard.Margin = Ui.SPad(0, 0, 8, 0);
+            btnExportXlsxCard.Visible = exportXlsx != null;
+            btnExportXlsxCard.Click += (s, e) => TryUi(() => { if (exportXlsx != null) exportXlsx(FindForm()); }, "导出 Excel");
+
+            btnExportPngCard = Ui.Secondary("导出位置图 PNG…", 124, 30);
+            btnExportPngCard.Font = Ui.F8;
+            btnExportPngCard.Margin = Ui.SPad(0, 0, 10, 0);
+            btnExportPngCard.Visible = exportPng != null;
+            btnExportPngCard.Click += (s, e) => TryUi(() => { if (exportPng != null) exportPng(FindForm()); }, "导出位置图 PNG");
+
+            altRow.Controls.Add(btnExportXlsxCard);
+            altRow.Controls.Add(btnExportPngCard);
+            altRow.Controls.Add(new Label { Text = "其他：", AutoSize = true, ForeColor = Ui.Muted, Font = Ui.F8, Margin = Ui.SPad(0, 6, 4, 0) });
             Action<string, Action> addAlt = (t, act) => {
                 var b = Ui.Small(t);
                 ((FlatButton)b).SetFore(Ui.Text2);
-                b.Margin = Ui.SPad(0, 0, 6, 0);
+                b.Margin = Ui.SPad(0, 2, 6, 0);
                 b.Click += (s, e) => { if (act != null) act(); };
                 altRow.Controls.Add(b);
             };
-            addAlt("复制到 WPS / Excel (11列)", copyTsv11);
-            addAlt("复制参考 BOM (10列)", copyTsv10);
+            addAlt("复制 11 列", copyTsv11);
+            addAlt("复制 10 列", copyTsv10);
             addAlt("导出 CSV", exportCsv);
+
+            var skipRow = new Panel { Dock = DockStyle.Top, Height = Ui.S(24), BackColor = Color.White, Visible = embedIntoSource != null };
+            chkSkipExisting.Dock = DockStyle.Left;
+            chkSkipExisting.Font = Ui.F8;
+            chkSkipExisting.ForeColor = Ui.Muted;
+            tips.SetToolTip(chkSkipExisting, "勾选后自动跳过原表 LineUP第三版_CAD 中已出现过的编号；取消勾选则会把所选图页完整追加到原表下方");
+            skipRow.Controls.Add(chkSkipExisting);
 
             exBody.Controls.Add(altRow);
             exBody.Controls.Add(optGrid);
             exBody.Controls.Add(metaGrid);
+            exBody.Controls.Add(skipRow);
             exBody.Controls.Add(sourceSpacer);
             exBody.Controls.Add(sourceBar);
             exportCard.Controls.Add(exBody);
 
-            stack.Add(auditCard, true);
-            stack.Add(versionCard, false);
+            // 导出卡置顶，其次版本日志，最下方放签字页规范自检（不阻挡导出）
             stack.Add(exportCard, false);
+            stack.Add(versionCard, false);
+            stack.Add(auditCard, true);
             Controls.Add(stack);
         }
 
@@ -415,6 +449,7 @@ namespace TianGongCadSuite {
                 }
                 btnEmbedSource.Enabled = pages > 0;
             }
+            if (btnExportPngCard != null) btnExportPngCard.Enabled = pages > 0;
 
             loading = false;
             synced = true;

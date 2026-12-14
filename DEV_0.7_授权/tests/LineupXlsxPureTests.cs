@@ -38,6 +38,8 @@ namespace TianGongCadSuite {
             TestRecordLabelsAndParentCylinderDisplay();
             TestCrossPageDeduplicationAndAudit();
             TestDynamicBomFormulasAndExistingFilter();
+            TestChineseSectionAndFlatBomImport();
+            TestMechanismGroupingChildSensorsAndAutoMatch();
             Console.WriteLine("LineupXlsxPureTests PASSED " + passed);
         }
 
@@ -156,6 +158,27 @@ namespace TianGongCadSuite {
             // 验证左右侧箭头 Y 顺序单调不交叉
             for (int i = 1; i < lefts.Count; i++) Assert(lefts[i].ExcelRow > lefts[i - 1].ExcelRow, "left callouts strictly monotonic");
             for (int i = 1; i < rights.Count; i++) Assert(rights[i].ExcelRow > rights[i - 1].ExcelRow, "right callouts strictly monotonic");
+
+            // 验证气缸与 H/W 磁开按簇成组（永不与相邻气缸磁开穿插）+ 居中区自动均衡左右栏
+            var clusterPage = new LineupCadPage { Name = "成组均衡测试", Width = 1600, Height = 1000 };
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c1", Category = "气缸", Number = "ST10-Y1C01", State = "ok", X = 0.36, Y = 0.38 });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c1h", Category = "气缸传感器", Number = "ST10-Y1C01H", State = "ok", X = 0.36, Y = 0.365, Method = "3d-parent-cylinder" });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c1w", Category = "气缸传感器", Number = "ST10-Y1C01W", State = "ok", X = 0.36, Y = 0.395, Method = "3d-parent-cylinder" });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c2", Category = "气缸", Number = "ST10-Y1C02", State = "ok", X = 0.49, Y = 0.355 });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c2h", Category = "气缸传感器", Number = "ST10-Y1C02H", State = "ok", X = 0.49, Y = 0.340, Method = "3d-parent-cylinder" });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c2w", Category = "气缸传感器", Number = "ST10-Y1C02W", State = "ok", X = 0.49, Y = 0.370, Method = "3d-parent-cylinder" });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c3", Category = "气缸", Number = "ST10-Y1C03", State = "ok", X = 0.46, Y = 0.54 });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c3h", Category = "气缸传感器", Number = "ST10-Y1C03H", State = "ok", X = 0.46, Y = 0.525, Method = "3d-parent-cylinder" });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c3w", Category = "气缸传感器", Number = "ST10-Y1C03W", State = "ok", X = 0.46, Y = 0.555, Method = "3d-parent-cylinder" });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c4", Category = "气缸", Number = "ST10-Y1C04", State = "ok", X = 0.65, Y = 0.70 });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c4h", Category = "气缸传感器", Number = "ST10-Y1C04H", State = "ok", X = 0.65, Y = 0.685, Method = "3d-parent-cylinder" });
+            clusterPage.Points.Add(new LineupLocationPoint { Id = "c4w", Category = "气缸传感器", Number = "ST10-Y1C04W", State = "ok", X = 0.65, Y = 0.715, Method = "3d-parent-cylinder" });
+            var cPlan = LineupCadLayout.Solve(clusterPage, 1, null, null, null);
+            var cLeft = cPlan.Callouts.Where(c => c.Side == "left").OrderBy(c => c.ExcelRow).ToList();
+            var cRight = cPlan.Callouts.Where(c => c.Side == "right").OrderBy(c => c.ExcelRow).ToList();
+            Assert(cLeft.Count == 6 && cRight.Count == 6, "center-zone balancing distributes 4 cylinder clusters evenly (6 left, 6 right)");
+            Assert(cLeft[0].Number == "ST10-Y1C01H" && cLeft[1].Number == "ST10-Y1C01" && cLeft[2].Number == "ST10-Y1C01W", "C01 family stays contiguous (H/C/W) without interleaving");
+            Assert(cRight[0].Number == "ST10-Y1C02H" && cRight[1].Number == "ST10-Y1C02" && cRight[2].Number == "ST10-Y1C02W", "C02 family balances cleanly to right side (H/C/W)");
         }
 
         static void TestXlsxExportAndRoundTrip() {
@@ -795,6 +818,87 @@ namespace TianGongCadSuite {
             var filtered = LineupWorkflowOps.FilterPageForExistingNumbers(page, null, existing, out skipped);
             Assert(skipped.Count == 1 && skipped[0] == "OK170-Y1C01", "reports silently skipped existing number");
             Assert(filtered.Points.Count == 1 && filtered.Points[0].Number == "OK170-Y1C02", "retains only new un-annotated number");
+        }
+
+        static void TestChineseSectionAndFlatBomImport() {
+            // 1. 纯中文分区标题（无英文 CYLINDER LIST / VALVE LIST 等）也能正确识别各分区
+            var cnGrid = new SortedDictionary<int, Dictionary<int, string>> {
+                { 1, new Dictionary<int, string> { { 0, "编号" }, { 1, "描述" }, { 2, "型号" }, { 3, "机构名称" } } },
+                { 2, new Dictionary<int, string> { { 0, "气缸清单" } } },
+                { 3, new Dictionary<int, string> { { 0, "ST10-Y1C01" }, { 1, "夹紧气缸" }, { 2, "CDQ2B32-20Z" }, { 3, "上料夹爪" } } },
+                { 4, new Dictionary<int, string> { { 0, "电磁阀清单" } } },
+                { 5, new Dictionary<int, string> { { 0, "ST10-Y1V01" }, { 1, "两位五通阀" }, { 2, "SY5120" }, { 3, "上料夹爪" } } },
+                { 6, new Dictionary<int, string> { { 0, "传感器清单" } } },
+                { 7, new Dictionary<int, string> { { 0, "SE01" }, { 1, "到位检测" }, { 2, "E3Z-T61" }, { 3, "上料夹爪" } } },
+                { 8, new Dictionary<int, string> { { 0, "其他电气件" } } },
+                { 9, new Dictionary<int, string> { { 0, "E01" }, { 1, "视觉相机" }, { 2, "IV3-G500CA" }, { 3, "检测台" } } }
+            };
+            var cnRes = LineupXlsxReader.ParseBomGrid(cnGrid, new List<LineupCellMerge>(), false);
+            Assert(cnRes.Records.Count == 4, "Chinese-only section headers import all 4 records");
+            Assert(cnRes.Records[0].Category == "气缸" && cnRes.Records[0].Mechanism == "上料夹爪", "Chinese section assigns 气缸 and 机构名称");
+            Assert(cnRes.Records[1].Category == "阀片", "Chinese section assigns 阀片");
+            Assert(cnRes.Records[2].Category == "普通传感器", "Chinese section assigns 普通传感器");
+            Assert(cnRes.Records[3].Category == "其他电气件", "Chinese section assigns 其他电气件");
+
+            // 2. 扁平精简 BOM（无任何分区标题行，仅 编号 + 描述 + 型号）按编号/描述自动推断分类
+            var flatGrid = new SortedDictionary<int, Dictionary<int, string>> {
+                { 1, new Dictionary<int, string> { { 0, "SK编号" }, { 1, "名称/描述" }, { 2, "型号" } } },
+                { 2, new Dictionary<int, string> { { 0, "ST20-Y1C01" }, { 1, "顶升气缸" }, { 2, "MGPM25-50Z" } } },
+                { 3, new Dictionary<int, string> { { 0, "ST20-Y1C01H" }, { 1, "原位磁开" }, { 2, "D-M9B" } } },
+                { 4, new Dictionary<int, string> { { 0, "ST20-Y1V01" }, { 1, "电磁阀" }, { 2, "SY5120" } } },
+                { 5, new Dictionary<int, string> { { 0, "SE05" }, { 1, "托盘到位光电" }, { 2, "EE-SX674" } } },
+                { 6, new Dictionary<int, string> { { 0, "E02" }, { 1, "伺服电机" }, { 2, "HF-KP43" } } }
+            };
+            var flatRes = LineupXlsxReader.ParseBomGrid(flatGrid, new List<LineupCellMerge>(), false);
+            Assert(flatRes.Records.Count == 5, "flat BOM without section headers imports all 5 records");
+            Assert(flatRes.Records[0].Category == "气缸", "flat BOM infers 气缸 from Y1C01");
+            Assert(flatRes.Records[1].Category == "气缸传感器", "flat BOM infers 气缸传感器 from Y1C01H");
+            Assert(flatRes.Records[2].Category == "阀片", "flat BOM infers 阀片 from Y1V01");
+            Assert(flatRes.Records[3].Category == "普通传感器", "flat BOM infers 普通传感器 from SE05");
+            Assert(flatRes.Records[4].Category == "其他电气件", "flat BOM infers 其他电气件 from E02");
+        }
+
+        static void TestMechanismGroupingChildSensorsAndAutoMatch() {
+            var p = new LineupProject();
+            var c1 = new LineupRecord { Category = "气缸", Number = "ST110-Y1C01", Description = "夹爪气缸", Model = "MHZL2-20D", Mechanism = "隔热垫夹爪", ReferenceKey = "K_BOUND" };
+            var c1h = new LineupRecord { Category = "气缸传感器", Number = "ST110-Y1C01H", Description = "原位", Model = "D-M9B", Mechanism = "隔热垫夹爪", CylinderId = c1.Id };
+            var c1w = new LineupRecord { Category = "气缸传感器", Number = "ST110-Y1C01W", Description = "工作位", Model = "D-M9B", Mechanism = "隔热垫夹爪" }; // 故意不填 CylinderId 测试按编号前缀反查
+            var c2 = new LineupRecord { Category = "气缸", Number = "ST110-Y1C02", Description = "压装气缸", Model = "CDQ2B40-30DZ", Mechanism = "压装机构" };
+            var c3 = new LineupRecord { Category = "气缸", Number = "ST110-Y1C03", Description = "辅助缸A", Model = "MGPM20-20Z", Mechanism = "二次定位台" };
+            var c4 = new LineupRecord { Category = "气缸", Number = "ST110-Y1C04", Description = "辅助缸B", Model = "MGPM20-20Z", Mechanism = "二次定位台" };
+            var se1 = new LineupRecord { Category = "普通传感器", Number = "SE01", Description = "到位光电", Model = "E3Z-T61", Mechanism = "压装机构" };
+            var placeholder = new LineupRecord { Category = "阀片", Number = "", Description = "先导阀，默认配置", Mechanism = "压装机构" };
+            p.Records.AddRange(new[] { c1, c1h, c1w, c2, c3, c4, se1, placeholder });
+
+            Assert(!LineupWorkflowOps.IsMarkableRecord(placeholder, true), "unnumbered placeholder row is excluded from markable records");
+            Assert(LineupWorkflowOps.IsPrimaryMarkable(c1) && !LineupWorkflowOps.IsPrimaryMarkable(c1h), "IsPrimaryMarkable keeps cylinders and defers H/W sensors");
+
+            var mechs = LineupWorkflowOps.ListMechanisms(p);
+            Assert(mechs.Count == 3, "ListMechanisms groups records into 3 mechanisms");
+            var mClamp = mechs.Single(m => m.Name == "隔热垫夹爪");
+            Assert(mClamp.TotalCount == 3 && mClamp.PrimaryTotalCount == 1 && mClamp.PrimaryBoundCount == 1, "mechanism stat tracks primary vs total and bound counts");
+
+            // 选中 c1 + se1，自动扩展出 c1h 和 c1w（包括未填 CylinderId 的 c1w）
+            var expanded = LineupWorkflowOps.ExpandWithChildSensors(p, new[] { c1.Id, se1.Id });
+            Assert(expanded.Count == 4 && expanded.Contains(c1.Id) && expanded.Contains(c1h.Id) && expanded.Contains(c1w.Id) && expanded.Contains(se1.Id),
+                "ExpandWithChildSensors appends both CylinderId-linked and number-prefix-linked H/W sensors");
+
+            // 智能 3D 自动匹配：唯一匹配默认勾选，同型号多件默认不勾选，已用 key 跳过
+            var scanned = new List<LineupScanStub> {
+                new LineupScanStub { ReferenceKey = "K_BOUND", Category = "气缸", Model = "MHZL2-20D", Mechanism = "隔热垫夹爪", DisplayPath = "夹爪/MHZL2-20D:1" },
+                new LineupScanStub { ReferenceKey = "K_C2", Category = "气缸", Model = "CDQ2B40-30DZ(0_0)", Mechanism = "压装机构_子装", DisplayPath = "压装/CDQ2B40:1" },
+                new LineupScanStub { ReferenceKey = "K_SE1", Category = "普通传感器", Model = "E3Z_T61", Mechanism = "", DisplayPath = "顶层/E3Z_T61:1" },
+                new LineupScanStub { ReferenceKey = "K_C3", Category = "气缸", Model = "MGPM20-20Z", Mechanism = "二次定位台", DisplayPath = "定位台/MGPM20:1" },
+                new LineupScanStub { ReferenceKey = "K_C4", Category = "气缸", Model = "MGPM20-20Z", Mechanism = "二次定位台", DisplayPath = "定位台/MGPM20:2" }
+            };
+            var sug = LineupWorkflowOps.MatchScannedCandidatesToRecords(p, scanned);
+            Assert(!sug.Any(s => s.Candidate.ReferenceKey == "K_BOUND"), "already bound CAD ReferenceKey is excluded from suggestions");
+            var sgC2 = sug.Single(s => s.Record.Id == c2.Id);
+            Assert(sgC2.DefaultChecked && sgC2.Candidate.ReferenceKey == "K_C2", "unique mechanism+model match is default-checked");
+            var sgSe1 = sug.Single(s => s.Record.Id == se1.Id);
+            Assert(sgSe1.DefaultChecked && sgSe1.Candidate.ReferenceKey == "K_SE1", "unique station-wide model match is default-checked");
+            var multi = sug.Where(s => s.Record.Id == c3.Id || s.Record.Id == c4.Id).ToList();
+            Assert(multi.Count == 2 && multi.All(s => !s.DefaultChecked && s.Reason.Contains("多实例")), "multi-instance same-model matches default unchecked with warning reason");
         }
 
         static string ReadZipText(ZipArchive zip, string entryName) {

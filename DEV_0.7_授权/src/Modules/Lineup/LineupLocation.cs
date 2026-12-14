@@ -575,6 +575,50 @@ namespace TianGongCadSuite {
             return CaptureCore(app,doc,project,ids,directory,"view.png",true,true,false,null);
         }
 
+        // 零截图快速探测当前天工 CAD 视角画面内有哪些已绑定 3D 模型可见且落在画面范围内（供建页一键只勾可见器件）
+        public static HashSet<string> FindVisibleBoundRecordIds(F.Application app,A.AssemblyDocument doc,LineupProject project){
+            var result=new HashSet<string>(StringComparer.Ordinal);
+            if(app==null||doc==null||project==null||project.Records==null)return result;
+            EnsureActiveAssemblyWindow(app,doc);
+            dynamic win=null,view=null;
+            try{win=app.ActiveWindow;view=win!=null?win.View:null;}catch{}
+            if(win==null||view==null)return result;
+            var cam=CameraProjector.TryCreate(win,view,CaptureWidth,CaptureHeight);
+            if(cam==null)return result;
+
+            foreach(var r in project.Records){
+                if(r==null||string.IsNullOrEmpty(r.ReferenceKey))continue;
+                try{
+                    var target=LineupCad.ResolveTarget(doc,r);
+                    if(target==null||!IsTargetVisible(target))continue;
+                    double rx0,ry0,rz0,rx1,ry1,rz1;
+                    if(!TryReadRange(target,out rx0,out ry0,out rz0,out rx1,out ry1,out rz1))continue;
+                    var pts=new List<PointF>(8);
+                    double[] xs={rx0,rx1},ys={ry0,ry1},zs={rz0,rz1};
+                    foreach(double x in xs)foreach(double y in ys)foreach(double z in zs){
+                        double px,py;if(cam.Project(x,y,z,out px,out py))pts.Add(new PointF((float)px,(float)py));
+                    }
+                    double cx,cy;
+                    PointF? centerPt=cam.Project((rx0+rx1)*0.5,(ry0+ry1)*0.5,(rz0+rz1)*0.5,out cx,out cy)?(PointF?)new PointF((float)cx,(float)cy):null;
+                    double ax,ay;
+                    if(SelectProjectedBoxAnchor(pts,centerPt,out ax,out ay)&&ax>=0.005&&ax<=0.995&&ay>=0.005&&ay<=0.995){
+                        result.Add(r.Id);
+                    }
+                }catch{}
+            }
+            return result;
+        }
+
+        // 计算气缸磁开传感器（H/W/M）继承所属气缸坐标时的微小纵向偏移，防止气缸与 H/W 三条箭头重叠在同一像素
+        internal static void ComputeSensorInheritOffset(string position,int siblingIndex,out double dx,out double dy){
+            dx=0;
+            string pos=(position??"").Trim().ToUpperInvariant();
+            if(pos.StartsWith("H",StringComparison.Ordinal))dy=-0.015-(siblingIndex>0?(siblingIndex*0.010):0);
+            else if(pos.StartsWith("W",StringComparison.Ordinal))dy=0.015+(siblingIndex>0?(siblingIndex*0.010):0);
+            else if(pos.StartsWith("M",StringComparison.Ordinal))dy=siblingIndex%2==0?0.006:-0.006;
+            else dy=0.014*(siblingIndex+1);
+        }
+
         // 新版多页 CAD 位置图抓图：支持「等轴测」或「保持当前 CAD 视角」，自动清理临时差分图，结果直接存入 .lineup.cad
         public static LineupCadPage CapturePage(F.Application app,A.AssemblyDocument doc,LineupProject project,IEnumerable<string> ids,string pageName,bool useIsometric,bool zoomToTargets,bool autoDetect,Action<string> progress){
             EnsureActiveAssemblyWindow(app,doc);
@@ -655,6 +699,58 @@ namespace TianGongCadSuite {
                     }
                     point.Id=r.Id;point.Number=r.Number;point.Model=r.Model;point.Category=r.Category;point.Description=r.Description;
                     package.Points.Add(point);
+                }
+
+                // 自动为未单独绑 3D 的气缸传感器（H/W/M）继承所属气缸的 3D 投影坐标（附带轻微纵向错开，箭头整齐不重叠）
+                if(autoDetect){
+                    var cylAnchorById=new Dictionary<string,PointF>(StringComparer.Ordinal);
+                    for(int i=0;i<package.Points.Count;i++){
+                        var pt=package.Points[i];
+                        if(pt!=null&&pt.State=="ok"&&!string.IsNullOrEmpty(pt.Id)&&LineupTableData.Category(pt.Category)=="气缸"){
+                            cylAnchorById[pt.Id]=new PointF((float)pt.X,(float)pt.Y);
+                        }
+                    }
+                    var recById=new Dictionary<string,LineupRecord>(StringComparer.Ordinal);
+                    foreach(var r in targetRecords)if(r!=null&&!string.IsNullOrEmpty(r.Id)&&!recById.ContainsKey(r.Id))recById[r.Id]=r;
+                    var sensorSeqByCyl=new Dictionary<string,int>(StringComparer.Ordinal);
+                    for(int i=0;i<package.Points.Count;i++){
+                        var pt=package.Points[i];
+                        if(pt==null||pt.State=="ok")continue;
+                        LineupRecord sr;
+                        if(!recById.TryGetValue(pt.Id??"",out sr))continue;
+                        if(LineupTableData.Category(sr.Category)!="气缸传感器"||!string.IsNullOrEmpty(sr.ReferenceKey))continue;
+                        var parentCyl=LineupWorkflowOps.ResolveParentCylinder(project,sr);
+                        if(parentCyl==null)continue;
+                        PointF cylPt;
+                        if(!cylAnchorById.TryGetValue(parentCyl.Id,out cylPt)){
+                            if(cam!=null&&!string.IsNullOrEmpty(parentCyl.ReferenceKey)){
+                                try{
+                                    var cylTarget=LineupCad.ResolveTarget(doc,parentCyl);
+                                    var cylProj=TryProjectTarget(cam,cylTarget,facetCache);
+                                    if(cylProj!=null&&cylProj.State=="ok"){
+                                        cylPt=new PointF((float)cylProj.X,(float)cylProj.Y);
+                                        cylAnchorById[parentCyl.Id]=cylPt;
+                                    }else continue;
+                                }catch{continue;}
+                            }else continue;
+                        }
+                        int seq=0;
+                        sensorSeqByCyl.TryGetValue(parentCyl.Id,out seq);
+                        sensorSeqByCyl[parentCyl.Id]=seq+1;
+                        double dx,dy;
+                        string pos=sr.Position;
+                        if(string.IsNullOrEmpty(pos)){
+                            string sn=(sr.Number??"").Trim();
+                            string cn=(parentCyl.Number??"").Trim();
+                            if(cn.Length>0&&sn.StartsWith(cn,StringComparison.OrdinalIgnoreCase))pos=sn.Substring(cn.Length);
+                        }
+                        ComputeSensorInheritOffset(pos,seq/2,out dx,out dy);
+                        pt.X=Math.Max(0.006,Math.Min(0.994,cylPt.X+dx));
+                        pt.Y=Math.Max(0.006,Math.Min(0.994,cylPt.Y+dy));
+                        pt.State="ok";
+                        pt.Method="3d-parent-cylinder";
+                        pt.Reason="";
+                    }
                 }
 
                 // 仅作废像素差分兜底产出的点位，绝不误清前面已通过基准相机快照精确投影的 3D 点

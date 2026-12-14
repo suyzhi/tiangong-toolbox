@@ -29,6 +29,67 @@ namespace TianGongCadSuite {
             "OTHER ELECTRICAL PARTS LIST"
         };
 
+        static readonly string[][] ChineseSectionKeywords = {
+            new[] { "气缸列表", "气缸清单" },
+            new[] { "气动线圈", "阀片列表", "阀片清单", "电磁阀列表", "电磁阀清单", "阀列表", "阀清单" },
+            new[] { "气缸位置传感器", "气缸传感器列表", "气缸传感器清单", "磁性开关列表", "磁性开关清单" },
+            new[] { "普通检测类传感器", "普通传感器列表", "普通传感器清单", "检测传感器列表", "检测传感器清单", "传感器列表", "传感器清单" },
+            new[] { "其他电气器件", "其他电气件列表", "其他电气件清单", "电气元件列表", "电气元件清单" }
+        };
+
+        static readonly string[][] ChineseSectionExact = {
+            new[] { "气缸" },
+            new[] { "阀片", "电磁阀" },
+            new[] { "气缸传感器", "磁性开关" },
+            new[] { "普通传感器", "传感器" },
+            new[] { "其他电气件", "其他电气" }
+        };
+
+        static readonly Regex SkNumberLooksLikeCode = new Regex(@"^[A-Z0-9]{1,8}[-_][A-Z0-9]|^(SE|E)\d+", RegexOptions.IgnoreCase);
+        static readonly Regex CylSensorNumRx = new Regex(@"Y\d+C\d+(?:-\d+)?[HWM]\d*$", RegexOptions.IgnoreCase);
+        static readonly Regex CylNumRx = new Regex(@"Y\d+C\d+", RegexOptions.IgnoreCase);
+        static readonly Regex ValveNumRx = new Regex(@"Y\d+V\d+", RegexOptions.IgnoreCase);
+        static readonly Regex GeneralSensorNumRx = new Regex(@"(?:^|-)SE\d+", RegexOptions.IgnoreCase);
+        static readonly Regex OtherElecNumRx = new Regex(@"(?:^|-)E\d+", RegexOptions.IgnoreCase);
+
+        internal static int MatchSectionIndex(string text) {
+            if (string.IsNullOrWhiteSpace(text)) return -1;
+            string s = text.Trim();
+            int idx = Array.FindIndex(SectionPrefixes, p => s.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0) return idx;
+            if (SkNumberLooksLikeCode.IsMatch(s)) return -1;
+            for (int i = 0; i < ChineseSectionExact.Length; i++) {
+                foreach (var ex in ChineseSectionExact[i]) {
+                    if (string.Equals(s, ex, StringComparison.OrdinalIgnoreCase)) return i;
+                }
+            }
+            for (int i = 0; i < ChineseSectionKeywords.Length; i++) {
+                foreach (var kw in ChineseSectionKeywords[i]) {
+                    if (s.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0 && s.Length <= 80) return i;
+                }
+            }
+            return -1;
+        }
+
+        internal static string InferCategoryFromRow(string number, string description) {
+            string n = (number ?? "").Trim();
+            string d = (description ?? "").Trim();
+            if (n.Length > 0) {
+                if (CylSensorNumRx.IsMatch(n)) return "气缸传感器";
+                if (CylNumRx.IsMatch(n)) return "气缸";
+                if (ValveNumRx.IsMatch(n)) return "阀片";
+                if (GeneralSensorNumRx.IsMatch(n)) return "普通传感器";
+                if (OtherElecNumRx.IsMatch(n)) return "其他电气件";
+            }
+            if (d.Length > 0) {
+                if (d.Contains("磁开") || d.Contains("磁性开关") || d.Contains("原位）") || d.Contains("工作位）")) return "气缸传感器";
+                if (d.Contains("气缸") || d.Contains("夹爪")) return "气缸";
+                if (d.Contains("二位五通") || d.Contains("三位五通") || d.Contains("电磁阀") || d.Contains("先导阀") || d.Contains("空位预留")) return "阀片";
+                if (d.Contains("传感器") || d.Contains("检测") || d.Contains("接近开关") || d.Contains("光电")) return "普通传感器";
+            }
+            return "其他电气件";
+        }
+
         public static bool IsTsdEncrypted(string path) {
             byte[] buf = ReadHeaderBytes(path, 16);
             return buf.Length >= 4 && buf[0] == 0x25 && buf[1] == 0x54 && buf[2] == 0x53 && buf[3] == 0x44; // "%TSD"
@@ -204,9 +265,7 @@ namespace TianGongCadSuite {
         }
 
         internal static bool IsSectionTitle(string text) {
-            if (string.IsNullOrWhiteSpace(text)) return false;
-            string s = text.Trim();
-            return Array.FindIndex(SectionPrefixes, p => s.StartsWith(p, StringComparison.OrdinalIgnoreCase)) >= 0;
+            return MatchSectionIndex(text) >= 0;
         }
 
         static LineupImport ParseBomSheet(
@@ -323,7 +382,14 @@ namespace TianGongCadSuite {
                         if (tv.Length > 0) { leadText = tv; break; }
                     }
                 }
-                int secIdx = Array.FindIndex(SectionPrefixes, p => leadText.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+                int secIdx = MatchSectionIndex(leadText);
+                // 中文简写分区标题（不含英文标准前缀）时，确认本行没有型号与描述再判定为分区栏，防止误判数据行
+                if (secIdx >= 0 && Array.FindIndex(SectionPrefixes, p => leadText.StartsWith(p, StringComparison.OrdinalIgnoreCase)) < 0
+                    && mapping != null
+                    && ((mapping[4] >= 0 && !string.IsNullOrWhiteSpace(getCol(mapping[4])))
+                        || (mapping[3] >= 0 && !string.IsNullOrWhiteSpace(getCol(mapping[3])) && !string.Equals(getCol(mapping[3]), leadText, StringComparison.OrdinalIgnoreCase)))) {
+                    secIdx = -1;
+                }
                 if (secIdx >= 0) {
                     category = LineupTableData.Categories[secIdx];
                     var secCells = new string[11];
@@ -332,7 +398,7 @@ namespace TianGongCadSuite {
                     continue;
                 }
 
-                if (mapping == null || string.IsNullOrEmpty(category)) continue;
+                if (mapping == null) continue;
                 // 跳过按公司规范加了删除线的“取消元件”历史留档行，避免二次导入时复活已取消器件
                 if (struckRows != null && struckRows.Contains(kv.Key)) continue;
                 if (struckColsByRow != null) {
@@ -348,7 +414,9 @@ namespace TianGongCadSuite {
                 // 跳过完全空白或只有纵向合并传下来的安装方式/备注、却没有编号/描述/型号的纯空行
                 if (string.IsNullOrWhiteSpace(vals[0]) && string.IsNullOrWhiteSpace(vals[3]) && string.IsNullOrWhiteSpace(vals[4])) continue;
 
-                var rec = new LineupRecord { Category = category };
+                // 若表格省略了五大分区标题栏，按编号规则与描述自动归入五类，确保精简表也能顺利导入
+                string rowCategory = string.IsNullOrEmpty(category) ? InferCategoryFromRow(vals[0], vals[3]) : category;
+                var rec = new LineupRecord { Category = rowCategory };
                 LineupTableData.SetCells(rec, vals);
                 result.Records.Add(rec);
             }
@@ -363,7 +431,7 @@ namespace TianGongCadSuite {
             return result;
         }
 
-        // 将单行单元格映射为 LineupTableData.Headers（0..10）对应的列下标；找不到「编号」与「型号」返回 null
+        // 将单行单元格映射为 LineupTableData.Headers（0..10）对应的列下标；要求含「编号」且含「型号」或「描述」
         internal static int[] TryMapBomHeaders(Dictionary<int, string> rowMap) {
             int[] map = new int[LineupTableData.Headers.Length];
             for (int i = 0; i < map.Length; i++) map[i] = -1;
@@ -372,7 +440,7 @@ namespace TianGongCadSuite {
                 int fieldIdx = LineupTableData.MatchBomHeaderField(cell.Value);
                 if (fieldIdx >= 0 && map[fieldIdx] < 0) map[fieldIdx] = cell.Key;
             }
-            if (map[0] < 0 || map[4] < 0) return null;
+            if (map[0] < 0 || (map[4] < 0 && map[3] < 0)) return null;
             return map;
         }
 

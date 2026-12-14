@@ -10,7 +10,7 @@ namespace TianGongCadSuite {
     public sealed class LineupModule : IToolModule {
         readonly ToolContext context; public LineupModule(ToolContext c){context=c;}
         public string Id {get{return "lineup";}}
-        public IEnumerable<ToolCommand> Commands {get{yield return new ToolCommand(3,"Lineup 模型标记","三步完成：整理清单 → 标位置图 → 导出标准 Excel","打开装配即可自动识别器件、点选绑定模型、标注 CAD 位置图并导出 5 页签 Excel。",context.HasAssembly,()=>{var d=context.RequireAssembly();context.Show(()=>new LineupTableForm(context.Application,d),null,f=>{var lf=f as LineupTableForm;return lf!=null&&lf.IsSameAssembly(d);});});}}
+        public IEnumerable<ToolCommand> Commands {get{yield return new ToolCommand(3,"Lineup 模型标记","四步完成：导入 Lineup → 标记 CAD 模型 → 截图标箭头 → 导出","支持导入本地/加密 Lineup 表格、贴边点选标记 3D 模型、CAD 截图自动画箭头并导出或直接嵌回原表。",context.HasAssembly,()=>{var d=context.RequireAssembly();context.Show(()=>new LineupTableForm(context.Application,d),null,f=>{var lf=f as LineupTableForm;return lf!=null&&lf.IsSameAssembly(d);});});}}
         public void Dispose(){}
     }
     public sealed class LineupForm:Form {

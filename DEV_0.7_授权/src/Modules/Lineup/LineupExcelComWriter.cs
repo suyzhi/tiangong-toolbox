@@ -21,6 +21,7 @@ namespace TianGongCadSuite {
         public LineupEmbedMode Mode = LineupEmbedMode.AppendToSheet;
         public LineupEmbedBatch PreviousBatch;
         public string CadAssetsDir = "";
+        public bool SkipExistingNumbersInTarget = true;
     }
 
     public sealed class LineupEmbedResult {
@@ -465,27 +466,34 @@ namespace TianGongCadSuite {
                     }
 
                     var effectivePages = new List<LineupCadPage>();
-                    var seenBatchNumbers = new HashSet<string>(existingCadNumbers, StringComparer.OrdinalIgnoreCase);
+                    var seenBatchNumbers = req.SkipExistingNumbersInTarget
+                        ? new HashSet<string>(existingCadNumbers, StringComparer.OrdinalIgnoreCase)
+                        : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var pg in pages) {
                         int origCount = pg.Points == null ? 0 : pg.Points.Count;
-                        List<string> skipped;
-                        var filtered = LineupWorkflowOps.FilterPageForExistingNumbers(pg, byId, seenBatchNumbers, out skipped);
-                        if (skipped.Count > 0) {
-                            result.SkippedExistingNumbersCount += skipped.Count;
-                            foreach (var sn in skipped) {
-                                if (result.SkippedExistingNumbersSample.Count < 8 && !result.SkippedExistingNumbersSample.Contains(sn))
-                                    result.SkippedExistingNumbersSample.Add(sn);
+                        LineupCadPage filtered;
+                        if (req.SkipExistingNumbersInTarget) {
+                            List<string> skipped;
+                            filtered = LineupWorkflowOps.FilterPageForExistingNumbers(pg, byId, seenBatchNumbers, out skipped);
+                            if (skipped.Count > 0) {
+                                result.SkippedExistingNumbersCount += skipped.Count;
+                                foreach (var sn in skipped) {
+                                    if (result.SkippedExistingNumbersSample.Count < 8 && !result.SkippedExistingNumbersSample.Contains(sn))
+                                        result.SkippedExistingNumbersSample.Add(sn);
+                                }
                             }
-                        }
-                        if (origCount > 0 && (filtered.Points == null || filtered.Points.Count == 0)) {
-                            result.PagesSkippedAllExisting++;
-                            continue;
-                        }
-                        if (filtered.Points != null) {
-                            foreach (var pt in filtered.Points) {
-                                string pn = LineupWorkflowOps.ResolvePointNumber(pt, byId);
-                                if (pn.Length > 0) seenBatchNumbers.Add(pn);
+                            if (origCount > 0 && (filtered.Points == null || filtered.Points.Count == 0)) {
+                                result.PagesSkippedAllExisting++;
+                                continue;
                             }
+                            if (filtered.Points != null) {
+                                foreach (var pt in filtered.Points) {
+                                    string pn = LineupWorkflowOps.ResolvePointNumber(pt, byId);
+                                    if (pn.Length > 0) seenBatchNumbers.Add(pn);
+                                }
+                            }
+                        } else {
+                            filtered = pg.Copy();
                         }
                         effectivePages.Add(filtered);
                     }
