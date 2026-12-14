@@ -159,7 +159,7 @@ namespace TianGongCadSuite {
             if (string.IsNullOrWhiteSpace(request.WorkbookPath) || !File.Exists(request.WorkbookPath))
                 throw new FileNotFoundException("找不到目标 Lineup Excel 工作簿。", request.WorkbookPath);
 
-            string fullPath = Path.GetFullPath(request.WorkbookPath);
+            string fullPath = NormalizeFilePath(request.WorkbookPath);
             var pages = SelectTargetPages(request.Project, request.PageIndices);
             if (pages.Count == 0) throw new InvalidOperationException("请先至少选择一页 CAD 位置图再嵌入原表格。");
 
@@ -172,7 +172,7 @@ namespace TianGongCadSuite {
             if (!File.Exists(batch.WorkbookPath))
                 throw new FileNotFoundException("找不到原 Lineup 工作簿，无法撤回。", batch.WorkbookPath);
 
-            string fullPath = Path.GetFullPath(batch.WorkbookPath);
+            string fullPath = NormalizeFilePath(batch.WorkbookPath);
             return RunWithWatchdog(ComWriteTimeoutMs, ownedPid => RollbackCore(fullPath, batch, ownedPid));
         }
 
@@ -284,10 +284,18 @@ namespace TianGongCadSuite {
             }
         }
 
+        static InvalidOperationException BuildBusyEditingWriteException(string fullPath, string engineName) {
+            string file = string.IsNullOrEmpty(fullPath) ? "目标工作簿" : Path.GetFileName(fullPath);
+            string host = string.IsNullOrWhiteSpace(engineName) ? "Excel / WPS" : engineName;
+            return new InvalidOperationException(
+                "「" + file + "」当前正在 " + host + " 中编辑单元格或有未关闭的弹窗，无法写入。请先在表格窗口中按 Enter 或 Esc 退出编辑状态后重试。");
+        }
+
         // 通过 Windows Running Object Table (ROT) 按文件 Moniker 精确直连已打开的工作簿：
         // 彻底解决 WPS 与 Microsoft Excel 并存（WPS 接管 Excel.Application ROT 槽位）或多 Excel 进程并存时
         // Marshal.GetActiveObject 仅能查到首个实例、漏查目标打开窗口的问题，且绝不额外拉起任何新表格进程。
         static ComWorkbookSession TryAttachOpenWorkbookFromRot(string fullPath) {
+            string normTarget = NormalizeFilePath(fullPath);
             IRunningObjectTable rot = null;
             IEnumMoniker enumMon = null;
             IBindCtx ctx = null;
@@ -304,34 +312,38 @@ namespace TianGongCadSuite {
                     object obj = null;
                     object app = null;
                     object wbs = null;
+                    string hostDisplayName = "";
                     try {
                         string displayName;
                         mon.GetDisplayName(ctx, null, out displayName);
                         if (string.IsNullOrWhiteSpace(displayName) || displayName.StartsWith("!", StringComparison.Ordinal)) continue;
                         if (!Path.IsPathRooted(displayName)) continue;
                         string norm = NormalizeFilePath(displayName);
-                        if (!string.Equals(norm, NormalizeFilePath(fullPath), StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!string.Equals(norm, normTarget, StringComparison.OrdinalIgnoreCase)) continue;
 
                         if (rot.GetObject(mon, out obj) != 0 || obj == null) continue;
                         // 确认该 ROT 对象确实是 Excel / WPS Workbook（具备 Worksheets 与 Application 属性）
                         object wsCheck = null;
-                        try { wsCheck = GetProp(obj, "Worksheets"); } catch { wsCheck = null; }
+                        try {
+                            wsCheck = GetPropWithRetry(obj, "Worksheets");
+                        } catch (Exception wsEx) {
+                            if (LineupExcelComReader.IsRpcBusyException(wsEx)) throw BuildBusyEditingWriteException(fullPath, "");
+                            wsCheck = null;
+                        }
                         if (wsCheck == null) continue;
                         Release(wsCheck, false);
 
-                        app = GetProp(obj, "Application");
+                        app = GetPropWithRetry(obj, "Application");
                         if (app == null) continue;
-                        wbs = GetProp(app, "Workbooks");
-
-                        string appName = "";
-                        try { appName = Convert.ToString(GetProp(app, "Name")) ?? ""; } catch { }
-                        bool isWps = appName.IndexOf("WPS", StringComparison.OrdinalIgnoreCase) >= 0
-                            || appName.IndexOf("Kingsoft", StringComparison.OrdinalIgnoreCase) >= 0
-                            || appName.IndexOf("金山", StringComparison.OrdinalIgnoreCase) >= 0;
+                        int hostPid;
+                        bool isWps = LineupExcelComReader.DetectHostEngine(app, out hostDisplayName, out hostPid);
                         var eng = isWps ? EngineWpsKet : EngineExcel;
 
+                        wbs = GetPropWithRetry(app, "Workbooks");
+
                         bool isRo = false;
-                        try { object ro = GetProp(obj, "ReadOnly"); if (ro is bool) isRo = (bool)ro; } catch { }
+                        try { object ro = GetPropWithRetry(obj, "ReadOnly"); if (ro is bool) isRo = (bool)ro; }
+                        catch (Exception roEx) { if (LineupExcelComReader.IsRpcBusyException(roEx)) throw BuildBusyEditingWriteException(fullPath, hostDisplayName); }
                         if (isRo) {
                             throw new InvalidOperationException("「" + Path.GetFileName(fullPath) + "」当前在 " + eng.DisplayName + " 中以只读方式打开，无法写入。请以可编辑模式重新打开后再试。");
                         }
@@ -349,7 +361,8 @@ namespace TianGongCadSuite {
                         return sess;
                     } catch (InvalidOperationException) {
                         throw;
-                    } catch {
+                    } catch (Exception ex) {
+                        if (LineupExcelComReader.IsRpcBusyException(ex)) throw BuildBusyEditingWriteException(fullPath, hostDisplayName);
                     } finally {
                         Release(wbs, false);
                         Release(app, false);
@@ -381,19 +394,25 @@ namespace TianGongCadSuite {
                 try { activeApp = Marshal.GetActiveObject(engine.ProgId); } catch { activeApp = null; }
                 if (activeApp == null) continue;
                 object wbs = null;
+                object found = null;
+                string actualDisplay = engine.DisplayName;
                 try {
-                    wbs = GetProp(activeApp, "Workbooks");
+                    int activePid;
+                    bool actualIsWps = LineupExcelComReader.DetectHostEngine(activeApp, out actualDisplay, out activePid);
+                    var actualEngine = actualIsWps ? EngineWpsKet : EngineExcel;
+
+                    wbs = GetPropWithRetry(activeApp, "Workbooks");
                     int cnt = SafeCount(wbs);
-                    object found = cnt > 0 ? FindAlreadyOpenWorkbook(wbs, cnt, fullPath) : null;
+                    found = cnt > 0 ? FindAlreadyOpenWorkbook(wbs, cnt, fullPath) : null;
                     if (found != null) {
                         bool isRo = false;
-                        try { object ro = GetProp(found, "ReadOnly"); if (ro is bool) isRo = (bool)ro; } catch { }
+                        try { object ro = GetPropWithRetry(found, "ReadOnly"); if (ro is bool) isRo = (bool)ro; }
+                        catch (Exception roEx) { if (LineupExcelComReader.IsRpcBusyException(roEx)) throw BuildBusyEditingWriteException(fullPath, actualDisplay); }
                         if (isRo) {
-                            Release(found, false);
-                            throw new InvalidOperationException("「" + Path.GetFileName(fullPath) + "」当前在 " + engine.DisplayName + " 中以只读方式打开，无法写入。请以可编辑模式重新打开后再试。");
+                            throw new InvalidOperationException("「" + Path.GetFileName(fullPath) + "」当前在 " + actualEngine.DisplayName + " 中以只读方式打开，无法写入。请以可编辑模式重新打开后再试。");
                         }
                         var sess = new ComWorkbookSession {
-                            Engine = engine,
+                            Engine = actualEngine,
                             App = activeApp,
                             Workbooks = wbs,
                             Workbook = found,
@@ -401,10 +420,15 @@ namespace TianGongCadSuite {
                             OpenedByUs = false,
                             WasAlreadyOpen = true
                         };
-                        activeApp = null; wbs = null;
+                        activeApp = null; wbs = null; found = null;
                         return sess;
                     }
+                } catch (InvalidOperationException) {
+                    throw;
+                } catch {
+                    // 非目标运行实例处于繁忙或不可访问状态时继续探测其他引擎，避免无关窗口拖垮本次写入
                 } finally {
+                    Release(found, false);
                     Release(wbs, false);
                     Release(activeApp, false);
                 }
@@ -418,15 +442,20 @@ namespace TianGongCadSuite {
                 if (comType == null) continue;
                 available++;
 
-                var beforePids = SnapshotProcessIds(engine.ProcessName);
+                var beforePids = SnapshotSpreadsheetProcessIds();
                 var sess = new ComWorkbookSession { Engine = engine };
                 try {
                     sess.App = Activator.CreateInstance(comType);
-                    sess.ExactPid = TryGetAppProcessId(sess.App);
+                    string actualDisplay;
+                    int actualPid;
+                    bool actualIsWps = LineupExcelComReader.DetectHostEngine(sess.App, out actualDisplay, out actualPid);
+                    sess.Engine = actualIsWps ? EngineWpsKet : EngineExcel;
+                    bool effectiveSingleInstanceRisk = engine.SingleInstanceRisk || actualIsWps;
+                    sess.ExactPid = actualPid;
                     if (sess.ExactPid > 0) {
                         sess.SpawnedNewProc = !beforePids.Contains(sess.ExactPid);
                     } else {
-                        var afterPids = SnapshotProcessIds(engine.ProcessName);
+                        var afterPids = SnapshotSpreadsheetProcessIds();
                         afterPids.ExceptWith(beforePids);
                         if (afterPids.Count == 1) {
                             sess.ExactPid = afterPids.First();
@@ -434,12 +463,12 @@ namespace TianGongCadSuite {
                         }
                     }
 
-                    sess.Workbooks = GetProp(sess.App, "Workbooks");
+                    sess.Workbooks = GetPropWithRetry(sess.App, "Workbooks");
                     int initialWbCount = SafeCount(sess.Workbooks);
                     bool wasVisible = false;
-                    try { object vis = GetProp(sess.App, "Visible"); if (vis is bool) wasVisible = (bool)vis; } catch { }
+                    try { object vis = GetPropWithRetry(sess.App, "Visible"); if (vis is bool) wasVisible = (bool)vis; } catch { }
 
-                    sess.OwnServer = engine.SingleInstanceRisk
+                    sess.OwnServer = effectiveSingleInstanceRisk
                         ? (initialWbCount == 0 && (sess.SpawnedNewProc || !wasVisible))
                         : (initialWbCount == 0);
 
@@ -452,7 +481,7 @@ namespace TianGongCadSuite {
                         sess.Workbook = FindAlreadyOpenWorkbook(sess.Workbooks, initialWbCount, fullPath);
                         if (sess.Workbook != null) {
                             bool isRo = false;
-                            try { object ro = GetProp(sess.Workbook, "ReadOnly"); if (ro is bool) isRo = (bool)ro; } catch { }
+                            try { object ro = GetPropWithRetry(sess.Workbook, "ReadOnly"); if (ro is bool) isRo = (bool)ro; } catch { }
                             if (isRo) throw new InvalidOperationException("「" + Path.GetFileName(fullPath) + "」当前处于只读状态，无法写入。");
                             sess.WasAlreadyOpen = true;
                             sess.OpenedByUs = false;
@@ -469,7 +498,7 @@ namespace TianGongCadSuite {
                     sess.WasAlreadyOpen = false;
 
                     bool openedRo = false;
-                    try { object ro = GetProp(sess.Workbook, "ReadOnly"); if (ro is bool) openedRo = (bool)ro; } catch { }
+                    try { object ro = GetPropWithRetry(sess.Workbook, "ReadOnly"); if (ro is bool) openedRo = (bool)ro; } catch { }
                     if (openedRo) {
                         throw new InvalidOperationException("「" + Path.GetFileName(fullPath) + "」当前为只读或已被其他程序独占锁定，无法保存写入。");
                     }
@@ -478,8 +507,9 @@ namespace TianGongCadSuite {
                     sess.Dispose();
                     throw;
                 } catch (Exception ex) {
+                    string errEngine = sess.Engine != null ? sess.Engine.DisplayName : engine.DisplayName;
                     sess.Dispose();
-                    errors.Add(engine.DisplayName + "：" + CleanError(ex));
+                    errors.Add(errEngine + "：" + CleanError(ex));
                 }
             }
 
@@ -1618,15 +1648,15 @@ namespace TianGongCadSuite {
         }
 
         static object FindAlreadyOpenWorkbook(object workbooks, int count, string targetFullPath) {
+            string normTarget = NormalizeFilePath(targetFullPath);
             for (int i = 1; i <= count; i++) {
                 object candidate = null;
                 try {
-                    candidate = GetIndexed(workbooks, "Item", i);
-                    string fn = Convert.ToString(GetProp(candidate, "FullName")) ?? "";
+                    candidate = GetIndexedWithRetry(workbooks, "Item", i);
+                    string fn = Convert.ToString(GetPropWithRetry(candidate, "FullName")) ?? "";
                     if (!string.IsNullOrWhiteSpace(fn)) {
-                        string norm;
-                        try { norm = Path.GetFullPath(fn); } catch { norm = fn; }
-                        if (string.Equals(norm, targetFullPath, StringComparison.OrdinalIgnoreCase)) {
+                        string norm = NormalizeFilePath(fn);
+                        if (string.Equals(norm, normTarget, StringComparison.OrdinalIgnoreCase)) {
                             object matched = candidate;
                             candidate = null;
                             return matched;
@@ -1759,6 +1789,14 @@ namespace TianGongCadSuite {
             return Convert.ToString(val, CultureInfo.InvariantCulture) ?? "";
         }
 
+        static HashSet<int> SnapshotSpreadsheetProcessIds() {
+            var ids = new HashSet<int>();
+            foreach (string name in new[] { "EXCEL", "et", "wps" }) {
+                foreach (int id in SnapshotProcessIds(name)) ids.Add(id);
+            }
+            return ids;
+        }
+
         static HashSet<int> SnapshotProcessIds(string processName) {
             var ids = new HashSet<int>();
             if (string.IsNullOrEmpty(processName)) return ids;
@@ -1797,7 +1835,39 @@ namespace TianGongCadSuite {
 
         static int SafeCount(object collection) {
             if (collection == null) return 0;
-            try { return Convert.ToInt32(GetProp(collection, "Count")); } catch { return 0; }
+            try { return Convert.ToInt32(GetPropWithRetry(collection, "Count")); } catch { return 0; }
+        }
+
+        static object GetPropWithRetry(object target, string name) {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    return GetProp(target, name);
+                } catch (Exception ex) {
+                    var comEx = UnwrapComException(ex);
+                    if (comEx != null && (comEx.ErrorCode == RpcECallRejected || comEx.ErrorCode == RpcEServerCallRetryLater) && attempt < 2) {
+                        Thread.Sleep(150);
+                        continue;
+                    }
+                    throw;
+                }
+            }
+            return GetProp(target, name);
+        }
+
+        static object GetIndexedWithRetry(object target, string name, params object[] args) {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    return GetIndexed(target, name, args);
+                } catch (Exception ex) {
+                    var comEx = UnwrapComException(ex);
+                    if (comEx != null && (comEx.ErrorCode == RpcECallRejected || comEx.ErrorCode == RpcEServerCallRetryLater) && attempt < 2) {
+                        Thread.Sleep(150);
+                        continue;
+                    }
+                    throw;
+                }
+            }
+            return GetIndexed(target, name, args);
         }
 
         static object GetProp(object target, string name) {

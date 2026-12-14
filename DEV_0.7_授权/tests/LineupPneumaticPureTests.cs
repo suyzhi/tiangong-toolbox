@@ -560,6 +560,23 @@ static class LineupPneumaticPureTests {
             && Math.Abs(nx - 0.5) < 0.08 && Math.Abs(ny - 0.5) < 0.08 && boxArea > 0.5,
             "3D 6-face box anchor clips giant spanning box cleanly onto viewport center");
 
+        // 2b) 亚像素擦边松散盒（中心在画外且裁切面积 < 1e-5）：必须拒识防幽灵贴边箭头
+        var sliverBox = new[] {
+            new PointF(0.9995f, 0.9995f), new PointF(1.40f, 0.9995f), new PointF(0.9995f, 1.40f), new PointF(1.40f, 1.40f),
+            new PointF(0.9998f, 0.9998f), new PointF(1.42f, 0.9998f), new PointF(0.9998f, 1.42f), new PointF(1.42f, 1.42f)
+        };
+        Check(!LineupLocation.SelectProjectedBox3DAnchor(sliverBox, new PointF(1.20f, 1.20f), out nx, out ny, out boxArea),
+            "3D 6-face box anchor rejects sub-pixel corner-graze sliver (<1e-5) to prevent phantom edge arrows");
+
+        // 2c) 异构面数大型子装配自适应叶件步长：高面数曲面件（2000面×50件）不得拉高全局步长饿死同子装内低面数可见盒件（12面）
+        Check(LineupLocation.ComputeLeafTriangleStride(12, 51, 2400) == 1,
+            "low-poly 12-triangle visible leaf always keeps stride=1 even inside 51-leaf heterogeneous subassembly");
+        Check(LineupLocation.ComputeLeafTriangleStride(24, 192, 2400) == 1,
+            "24-triangle leaf keeps full coverage (stride=1) regardless of sibling polycount");
+        int hiStride = LineupLocation.ComputeLeafTriangleStride(2400, 50, 2400);
+        Check(hiStride >= 20 && hiStride <= 60,
+            "high-poly 2400-triangle leaf in 50-leaf subassembly downsamples smoothly to per-leaf budget (stride=" + hiStride + ")");
+
         // 3) 大型子装配（>= 64 可见叶件，如 120 件阀岛与 240 件超大型总成）的缓存复用与主壳体优先预算切分
         var island120 = new List<LineupLocation.ProjectedLeafCandidate>(120);
         for (int i = 0; i < 120; i++) {

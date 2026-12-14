@@ -22,7 +22,7 @@ namespace TianGongCadSuite {
             Guard.Install();
             try{addin=instance;context=new ToolContext((F.Application)application);registry=ModuleCatalog.Create(context);
                 // GuiVersion 变了 CAD 才会按新的组名重建功能区按钮（firstTime=true）；改组名/增删按钮时要跟着加一。
-                addin.Description=Product.Name+" "+Product.Version;addin.GuiVersion=54;   /* 54：0.15.3 Lineup 步骤①ROT已开Excel直连读取、大子装配层次视口剪枝无幽灵箭头、PureTests编译修复 */addin.Visible=true;
+                addin.Description=Product.Name+" "+Product.Version;addin.GuiVersion=55;   /* 55：0.15.4 Lineup WPS真实进程识别、已开明文xlsx未保存实时同步、ROT单元格编辑防误拉进程、大子装配逐叶自适应采样与旋转嵌套验真 */addin.Visible=true;
                 events=new Connection(addin.AddInEvents,typeof(F.ISEAddInEvents),this);
                 // 按命令 ID 取（不要用下标：命令 1/4 已从功能区下线，下标会错位）
 diagnostics=new Diagnostics(context.Application,()=>Run(registry.Find(1)),()=>Run(registry.Find(2)),()=>Run(registry.Find(3)));addin.Object=diagnostics;

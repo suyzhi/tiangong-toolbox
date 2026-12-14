@@ -188,20 +188,25 @@ namespace TianGongCadSuite {
                 clippedArea = totalClipped * 0.5;
                 return true;
             }
-            if (clippedCenters.Count > 0 && totalClipped > 0) {
+            double halfArea = totalClipped * 0.5;
+            if (clippedCenters.Count > 0 && halfArea >= 1e-5) {
                 // 3D 包围盒为凸多面体，其投影与 [0,1]×[0,1] 的交集必为凸区域；
-                // 各裁切面片面积加权质心 (avgX, avgY) 严格位于可见盒面内部且完全不受四边形对角线剖分方向偏置。
+                // 各裁切面片面积加权质心 (avgX, avgY) 严格位于可见盒面内部且完全不受四边形对角线剖分方向偏置；
+                // 对中心在画外的松散包围盒要求裁切面积 >= 1e-5（约 16px²@1600×1000），拦截亚像素擦边幽灵盒。
                 double avgX = sumX / totalClipped, avgY = sumY / totalClipped;
                 normX = Math.Max(0.002, Math.Min(0.998, avgX));
                 normY = Math.Max(0.002, Math.Min(0.998, avgY));
-                clippedArea = totalClipped * 0.5;
+                clippedArea = halfArea;
                 return true;
             }
-            // 极小盒体（投影面积 < 1e-12 但三角中心仍在画面内）回退到质心判定
-            double tx, ty;
-            if (SelectProjectedTriangleAnchor(boxTris, out tx, out ty)) {
-                normX = tx; normY = ty; clippedArea = 0;
-                return true;
+            // 未传入 center 时的极小画内盒体回退到三角质心判定（仅允许真正位于画内而非亚像素擦边）
+            if (!center.HasValue) {
+                double tx, ty;
+                if (SelectProjectedTriangleAnchor(boxTris, out tx, out ty)
+                    && tx >= 0.005 && tx <= 0.995 && ty >= 0.005 && ty <= 0.995) {
+                    normX = tx; normY = ty; clippedArea = halfArea;
+                    return true;
+                }
             }
             return false;
         }
@@ -469,10 +474,17 @@ namespace TianGongCadSuite {
             }
         }
 
-        const int MaxSubassemblyWalkNodes = 2500;
+        const int MaxSubassemblyWalkNodes = 8000;
         const int MaxSubassemblyWalkDepth = 8;
         const int MaxMeshLeavesPerTarget = 192;
         const int MaxNewUniqueFacetLoadsPerTarget = 48;
+
+        // 逐叶件自适应三角采样步长：避免少数高面数曲面/螺纹叶件拉高全局步长而饿死同子装内的低面数可见盒体叶件（<=24面全采）
+        internal static int ComputeLeafTriangleStride(int leafTriCount, int leafCount, int maxSampleTris) {
+            if (leafTriCount <= 24) return 1;
+            int perLeafBudget = Math.Max(24, maxSampleTris / Math.Max(1, leafCount));
+            return Math.Max(1, leafTriCount / perLeafBudget);
+        }
 
         internal sealed class ProjectedLeafCandidate {
             public int Index;
@@ -612,11 +624,20 @@ namespace TianGongCadSuite {
             CameraProjector cam,
             double x0,double y0,double z0,double x1,double y1,double z1,
             out double normX,out double normY,out double clippedArea,out bool centerInFrame){
-            normX=0;normY=0;clippedArea=0;centerInFrame=false;
+            bool allCornersIn;
+            return TryProjectBox3D(cam,x0,y0,z0,x1,y1,z1,out normX,out normY,out clippedArea,out centerInFrame,out allCornersIn);
+        }
+
+        static bool TryProjectBox3D(
+            CameraProjector cam,
+            double x0,double y0,double z0,double x1,double y1,double z1,
+            out double normX,out double normY,out double clippedArea,out bool centerInFrame,out bool allCornersInFrame){
+            normX=0;normY=0;clippedArea=0;centerInFrame=false;allCornersInFrame=false;
             if(cam==null)return false;
             var corners8=new PointF[8];
             var validList=new List<PointF>(8);
             int valid=0;
+            int inMarginCorners=0;
             for(int idx=0;idx<8;idx++){
                 double x=(idx&1)==0?x0:x1;
                 double y=(idx&2)==0?y0:y1;
@@ -627,8 +648,10 @@ namespace TianGongCadSuite {
                     corners8[idx]=pt;
                     validList.Add(pt);
                     valid++;
+                    if(px>=0.005&&px<=0.995&&py>=0.005&&py<=0.995)inMarginCorners++;
                 }
             }
+            allCornersInFrame=(valid==8&&inMarginCorners==8);
             double cx2,cy2;
             PointF? centerPt=cam.Project((x0+x1)*0.5,(y0+y1)*0.5,(z0+z1)*0.5,out cx2,out cy2)?(PointF?)new PointF((float)cx2,(float)cy2):null;
             centerInFrame=centerPt.HasValue&&centerPt.Value.X>=0f&&centerPt.Value.X<=1f&&centerPt.Value.Y>=0f&&centerPt.Value.Y<=1f;
@@ -819,7 +842,8 @@ namespace TianGongCadSuite {
                         td.Range(out x0,out y0,out z0,out x1,out y1,out z1);
                     }
                 }
-                return IsFinite(x0)&&IsFinite(y0)&&IsFinite(z0)&&IsFinite(x1)&&IsFinite(y1)&&IsFinite(z1)&&x1>=x0&&y1>=y0&&z1>=z0;
+                return IsFinite(x0)&&IsFinite(y0)&&IsFinite(z0)&&IsFinite(x1)&&IsFinite(y1)&&IsFinite(z1)
+                    &&x1>=x0&&y1>=y0&&z1>=z0&&((x1-x0)+(y1-y0)+(z1-z0))>1e-7;
             }catch{return false;}
         }
 
@@ -853,16 +877,17 @@ namespace TianGongCadSuite {
             if(totalTris<=0)return false;
 
             int maxSampleTris=cam.IsFast?2400:160;
-            int stride=Math.Max(1,totalTris/maxSampleTris);
-            var projTris=new List<PointF>(Math.Min(totalTris,maxSampleTris)*3+leafFacets.Count*3+12);
-            int triIndex=0;
+            var projTris=new List<PointF>(Math.Min(totalTris,maxSampleTris+leafFacets.Count*24)*3+12);
             for(int li=0;li<leafFacets.Count;li++){
                 var m=leafFacets[li].Key.Matrix;
                 var f=leafFacets[li].Value;
+                int leafTris=f.Length/9;
+                int leafStride=ComputeLeafTriangleStride(leafTris,leafFacets.Count,maxSampleTris);
+                int leafTriIdx=0;
                 for(int k=0;k+8<f.Length;k+=9){
-                    bool pickFirst=(k==0);
-                    if(!pickFirst&&(triIndex%stride)!=0){triIndex++;continue;}
-                    triIndex++;
+                    bool pick=(leafStride<=1)||(leafTriIdx==0)||(leafTriIdx%leafStride)==0;
+                    leafTriIdx++;
+                    if(!pick)continue;
                     double ax=f[k],ay=f[k+1],az=f[k+2];
                     double bx=f[k+3],by=f[k+4],bz=f[k+5];
                     double cx=f[k+6],cy=f[k+7],cz=f[k+8];
@@ -948,8 +973,9 @@ namespace TianGongCadSuite {
             }
 
             if(inViewportLeaves.Count==0){
-                // 子装配中所有可见叶件均经逐件紧致 3D 包围盒裁切确认在当前视口外，直接判视野外，杜绝松散父 AABB 幽灵箭头
-                if(isSub&&(totalVisibleLeaves>0||prunedOffScreenBranch)&&!walkTruncated){
+                // 子装配中所有可见叶件均经逐件紧致 3D 包围盒裁切确认在当前视口外，直接判视野外，杜绝松散父 AABB 幽灵箭头；
+                // 即便超过遍历节点上限（walkTruncated），只要松散父盒中心不在画面内也绝不退回贴边画幽灵箭头。
+                if(isSub&&(totalVisibleLeaves>0||prunedOffScreenBranch)&&(!walkTruncated||!parentCenterIn)){
                     return new LineupLocationPoint{State="unresolved",Reason="该模型在当前视角画面之外，请调整视角重拍或在图上手动点选"};
                 }
             }else{
@@ -1022,7 +1048,7 @@ namespace TianGongCadSuite {
                 }
 
                 // 所有入视口候选叶件经真实实体面片（含跨画框 Sutherland-Hodgman 裁切）均未落入画面，确定在视野外
-                if(!walkTruncated){
+                if(!walkTruncated||!parentCenterIn){
                     return new LineupLocationPoint{State="unresolved",Reason="该模型在当前视角画面之外，请调整视角重拍或在图上手动点选"};
                 }
             }
@@ -1124,17 +1150,17 @@ namespace TianGongCadSuite {
                     double rx0,ry0,rz0,rx1,ry1,rz1;
                     if(!TryReadRange(target,out rx0,out ry0,out rz0,out rx1,out ry1,out rz1))continue;
                     double ax,ay,clippedArea;
-                    bool centerInBox;
-                    if(!TryProjectBox3D(cam,rx0,ry0,rz0,rx1,ry1,rz1,out ax,out ay,out clippedArea,out centerInBox))continue;
-                    bool centerInFrame=centerInBox&&ax>=0.01&&ax<=0.99&&ay>=0.01&&ay<=0.99;
+                    bool centerInBox,allCornersInFrame;
+                    if(!TryProjectBox3D(cam,rx0,ry0,rz0,rx1,ry1,rz1,out ax,out ay,out clippedArea,out centerInBox,out allCornersInFrame))continue;
                     bool isSub=false;
                     try{
                         var occ=target as A.Occurrence;
                         if(occ!=null)isSub=occ.Subassembly;
                         else{var sub=target as A.SubOccurrence;if(sub!=null)isSub=sub.Subassembly;}
                     }catch{}
-                    if(!centerInFrame||isSub){
-                        // 子装配或仅包围盒角点擦边的边界件，用真实实体网格投影复核，彻底拦截画面外子装配被松散 AABB 误判入框
+                    // 仅当单体零件的 8 个包围盒角点全部稳落在视口内时走零网格快通道；
+                    // 子装配或局部放大跨出视口边界的单体件（如 L 型框架/斜放件），统一走真实实体网格投影复核，确保与截图结果 100% 一致
+                    if(isSub||!allCornersInFrame){
                         var exact=TryProjectTarget(cam,target,facetCache);
                         if(exact==null||exact.State!="ok")continue;
                         ax=exact.X;ay=exact.Y;

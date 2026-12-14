@@ -512,7 +512,7 @@ namespace TianGongCadSuite {
                     Console.WriteLine("COM legacy .xls read PASSED (" + impXls.Records.Count + " rows)");
 
                     if (Type.GetTypeFromProgID("Excel.Application") != null) {
-                        RunLiveExcelOpenWorkbookReadTests(xlsPath, sum.BomRows);
+                        RunLiveExcelOpenWorkbookReadTests(xlsxPath, xlsPath, sum.BomRows);
                     }
                 }
 
@@ -573,22 +573,72 @@ namespace TianGongCadSuite {
             }
         }
 
-        // 验证步骤 ① 导入/同步在目标 .xls 已在 Microsoft Excel 中打开时（即使 WPS 正在运行/为默认软件）通过 ROT 直连读取：
-        // 1) 能直接读到内存中未保存的实时编辑内容；2) 绝不额外拉起隐藏 EXCEL/WPS 进程；3) 绝不破坏原打开窗口的 RCW；4) 只读打开的工作簿同样支持直连读取。
-        static void RunLiveExcelOpenWorkbookReadTests(string xlsPath, int expectedRows) {
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern uint GetShortPathName(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
+
+        static string ToShortPathForTest(string path) {
+            try {
+                var sb = new StringBuilder(1024);
+                uint len = GetShortPathName(path, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity) return sb.ToString();
+            } catch { }
+            return path;
+        }
+
+        static string DetectTrueEngineNameForTest(object app) {
+            if (app == null) return "Excel";
+            try {
+                object hw = app.GetType().InvokeMember("Hwnd", BindingFlags.GetProperty, null, app, null);
+                if (hw != null) {
+                    IntPtr h = new IntPtr(Convert.ToInt64(hw));
+                    if (h != IntPtr.Zero) {
+                        int pid;
+                        GetWindowThreadProcessId(h, out pid);
+                        if (pid > 0) {
+                            using (var pr = Process.GetProcessById(pid)) {
+                                if (string.Equals(pr.ProcessName, "et", StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(pr.ProcessName, "wps", StringComparison.OrdinalIgnoreCase)) {
+                                    return "WPS 表格";
+                                }
+                                if (string.Equals(pr.ProcessName, "EXCEL", StringComparison.OrdinalIgnoreCase)) {
+                                    return "Excel";
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch { }
+            try {
+                string appPath = Convert.ToString(app.GetType().InvokeMember("Path", BindingFlags.GetProperty, null, app, null)) ?? "";
+                if (appPath.IndexOf("WPS", StringComparison.OrdinalIgnoreCase) >= 0
+                    || appPath.IndexOf("Kingsoft", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    return "WPS 表格";
+                }
+            } catch { }
+            return "Excel";
+        }
+
+        // 验证步骤 ① 导入/同步在目标工作簿已打开时（含 .xls / 明文 .xlsx / WPS / 8.3短路径 / 只读打开）通过 ROT 直连读取：
+        // 1) 能直接读到内存中未保存的实时编辑内容（含明文 .xlsx 未保存修改，而干净保存的 .xlsx 仍走 OpenXML 快通道）；
+        // 2) 通过真实 PID 进程名准确区分 WPS 表格 (et.exe) 与 Microsoft Excel (EXCEL.EXE)，不被 WPS 伪造的 Application.Name 误导；
+        // 3) 绝不额外拉起隐藏进程，绝不破坏原打开窗口的 RCW，且兼容 8.3 短路径与只读打开。
+        static void RunLiveExcelOpenWorkbookReadTests(string xlsxPath, string xlsPath, int expectedRows) {
             Type xlType = Type.GetTypeFromProgID("Excel.Application");
             if (xlType == null) return;
 
-            // A) 可读写打开 + 未保存实时编辑
+            // A) .xls 可读写打开 + 未保存实时编辑 + 8.3 短路径 ROT 读取
             object xl = null, wbs = null, wb = null, sheets = null, bomSh = null;
             try {
                 xl = Activator.CreateInstance(xlType);
                 xlType.InvokeMember("Visible", BindingFlags.SetProperty, null, xl, new object[] { false });
                 xlType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, xl, new object[] { false });
+                string expectedEng = DetectTrueEngineNameForTest(xl);
                 wbs = xlType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, xl, null);
                 wb = wbs.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, wbs, new object[] { xlsPath, 0, false });
 
-                // 找到 BOM 页签并直接修改 OK170-Y1C01 的描述（不保存磁盘），证明步骤①读的是 Excel 实时内存而非磁盘副本
+                // 找到 BOM 页签并直接修改 OK170-Y1C01 的描述（不保存磁盘），证明步骤①读的是打开窗口实时内存而非磁盘副本
                 sheets = wb.GetType().InvokeMember("Worksheets", BindingFlags.GetProperty, null, wb, null);
                 int shCount = Convert.ToInt32(sheets.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, sheets, null));
                 string editedCellAddr = "";
@@ -613,7 +663,7 @@ namespace TianGongCadSuite {
                         Marshal.ReleaseComObject(sh);
                     }
                 }
-                Assert(editedCellAddr.Length > 0 && bomSh != null, "located OK170-Y1C01 row in open Excel .xls workbook for unsaved edit");
+                Assert(editedCellAddr.Length > 0 && bomSh != null, "located OK170-Y1C01 row in open .xls workbook for unsaved edit");
 
                 int excelWithOpen = Process.GetProcessesByName("EXCEL").Length;
                 int wpsWithOpen = Process.GetProcessesByName("et").Length;
@@ -623,20 +673,27 @@ namespace TianGongCadSuite {
                 int excelAfterRead = Process.GetProcessesByName("EXCEL").Length;
                 int wpsAfterRead = Process.GetProcessesByName("et").Length;
 
-                Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest, "Step 1 COM read attaches to open Microsoft Excel .xls via ROT (LastReadWasAlreadyOpen=true)");
-                Assert(LineupExcelComReader.LastReadEngineNameForTest == "Excel", "Step 1 COM ROT read reports EngineName=Excel (got " + LineupExcelComReader.LastReadEngineNameForTest + ")");
+                Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest, "Step 1 COM read attaches to open .xls via ROT (LastReadWasAlreadyOpen=true)");
+                Assert(LineupExcelComReader.LastReadEngineNameForTest == expectedEng,
+                    "Step 1 COM ROT read reports true host engine=" + expectedEng + " (got " + LineupExcelComReader.LastReadEngineNameForTest + ")");
                 Assert(liveImp.Records.Count == expectedRows, "Step 1 COM ROT read returns exact BOM row count (" + liveImp.Records.Count + ")");
                 var liveC1 = liveImp.Records.Single(r => r.Number == "OK170-Y1C01");
-                Assert(liveC1.Description == "阻挡气缸_ROT未保存实时编辑", "Step 1 COM ROT read captures live unsaved edit from open Excel memory (got: " + liveC1.Description + ")");
+                Assert(liveC1.Description == "阻挡气缸_ROT未保存实时编辑", "Step 1 COM ROT read captures live unsaved edit from open memory (got: " + liveC1.Description + ")");
                 Assert(excelAfterRead == excelWithOpen, "Step 1 COM ROT read spawns zero extra EXCEL.EXE processes (" + excelWithOpen + "->" + excelAfterRead + ")");
                 Assert(wpsAfterRead <= wpsWithOpen, "Step 1 COM ROT read spawns zero extra WPS et.exe processes (" + wpsWithOpen + "->" + wpsAfterRead + ")");
 
-                // 确认读取完成后，原打开的 Excel RCW 完好无损（未被 FinalReleaseComObject 摧毁）
+                // 8.3 短路径同样精准命中已打开工作簿
+                string shortXls = ToShortPathForTest(xlsPath);
+                var shortImp = LineupXlsxReader.ReadForWorkflow(shortXls, out mergedDups);
+                Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest && shortImp.Records.Single(r => r.Number == "OK170-Y1C01").Description == "阻挡气缸_ROT未保存实时编辑",
+                    "Step 1 COM ROT read matches 8.3 short path to open workbook");
+
+                // 确认读取完成后，原打开的 RCW 完好无损（未被 FinalReleaseComObject 摧毁）
                 object verifyCell = bomSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, bomSh, new object[] { editedCellAddr });
                 string stillThere = Convert.ToString(verifyCell.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, verifyCell, null)) ?? "";
                 Marshal.ReleaseComObject(verifyCell);
-                Assert(stillThere == "阻挡气缸_ROT未保存实时编辑", "open Excel workbook RCW remains intact after Step 1 ROT read");
-                Console.WriteLine("COM Step 1 open Microsoft Excel (.xls unsaved live edit) ROT read PASSED");
+                Assert(stillThere == "阻挡气缸_ROT未保存实时编辑", "open workbook RCW remains intact after Step 1 ROT read");
+                Console.WriteLine("COM Step 1 open .xls (unsaved live edit + 8.3 short path, engine=" + expectedEng + ") ROT read PASSED");
             } finally {
                 if (bomSh != null) { try { Marshal.ReleaseComObject(bomSh); } catch { } }
                 if (sheets != null) { try { Marshal.ReleaseComObject(sheets); } catch { } }
@@ -653,23 +710,154 @@ namespace TianGongCadSuite {
                 xlRo = Activator.CreateInstance(xlType);
                 xlType.InvokeMember("Visible", BindingFlags.SetProperty, null, xlRo, new object[] { false });
                 xlType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, xlRo, new object[] { false });
+                string expectedRoEng = DetectTrueEngineNameForTest(xlRo);
                 wbsRo = xlType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, xlRo, null);
                 wbRo = wbsRo.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, wbsRo, new object[] { xlsPath, 0, true });
 
                 int excelBeforeRo = Process.GetProcessesByName("EXCEL").Length;
+                int wpsBeforeRo = Process.GetProcessesByName("et").Length;
                 var roImp = LineupXlsxReader.Read(xlsPath);
                 int excelAfterRo = Process.GetProcessesByName("EXCEL").Length;
-                Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest && LineupExcelComReader.LastReadEngineNameForTest == "Excel",
-                    "Step 1 COM ROT read supports ReadOnly open Excel workbook");
-                Assert(roImp.Records.Count == expectedRows && excelAfterRo == excelBeforeRo,
-                    "Step 1 ReadOnly open Excel ROT read returns exact rows without spawning extra Excel");
-                Console.WriteLine("COM Step 1 open ReadOnly Microsoft Excel ROT read PASSED");
+                int wpsAfterRo = Process.GetProcessesByName("et").Length;
+                Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest && LineupExcelComReader.LastReadEngineNameForTest == expectedRoEng,
+                    "Step 1 COM ROT read supports ReadOnly open workbook (engine=" + expectedRoEng + ")");
+                Assert(roImp.Records.Count == expectedRows && excelAfterRo == excelBeforeRo && wpsAfterRo <= wpsBeforeRo,
+                    "Step 1 ReadOnly open ROT read returns exact rows without spawning extra processes");
+                Console.WriteLine("COM Step 1 open ReadOnly ROT read PASSED");
             } finally {
                 if (wbRo != null) { try { wbRo.GetType().InvokeMember("Close", BindingFlags.InvokeMethod, null, wbRo, new object[] { false }); } catch { } try { Marshal.FinalReleaseComObject(wbRo); } catch { } }
                 if (wbsRo != null) { try { Marshal.FinalReleaseComObject(wbsRo); } catch { } }
                 if (xlRo != null) { try { xlType.InvokeMember("Quit", BindingFlags.InvokeMethod, null, xlRo, null); } catch { } try { Marshal.FinalReleaseComObject(xlRo); } catch { } }
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
+            }
+
+            // C) 明文 .xlsx 打开态：干净未改（Saved=true）仍走毫秒级 OpenXML 快通道；一旦有未保存编辑（Saved=false）自动经 ROT 读实时内存
+            object xlX = null, wbsX = null, wbX = null, sheetsX = null, bomShX = null;
+            try {
+                xlX = Activator.CreateInstance(xlType);
+                xlType.InvokeMember("Visible", BindingFlags.SetProperty, null, xlX, new object[] { false });
+                xlType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, xlX, new object[] { false });
+                string expectedXEng = DetectTrueEngineNameForTest(xlX);
+                wbsX = xlType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, xlX, null);
+                wbX = wbsX.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, wbsX, new object[] { xlsxPath, 0, false });
+
+                List<string> mergedClean;
+                var cleanImp = LineupXlsxReader.ReadForWorkflow(xlsxPath, out mergedClean);
+                Assert(!LineupExcelComReader.LastReadWasAlreadyOpenForTest && cleanImp.Records.Count == expectedRows,
+                    "clean saved open plaintext .xlsx stays on fast OpenXML path");
+
+                sheetsX = wbX.GetType().InvokeMember("Worksheets", BindingFlags.GetProperty, null, wbX, null);
+                int shCount = Convert.ToInt32(sheetsX.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, sheetsX, null));
+                string dirtyAddr = "";
+                for (int si = 1; si <= shCount && dirtyAddr.Length == 0; si++) {
+                    object sh = sheetsX.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, sheetsX, new object[] { si });
+                    string nm = Convert.ToString(sh.GetType().InvokeMember("Name", BindingFlags.GetProperty, null, sh, null)) ?? "";
+                    if (nm.IndexOf("BOM", StringComparison.OrdinalIgnoreCase) >= 0 || nm.IndexOf("第二版", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        bomShX = sh;
+                        for (int r = 1; r <= 30; r++) {
+                            object cA = bomShX.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, bomShX, new object[] { "A" + r });
+                            string aVal = Convert.ToString(cA.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, cA, null)) ?? "";
+                            Marshal.ReleaseComObject(cA);
+                            if (string.Equals(aVal.Trim(), "OK170-Y1C01", StringComparison.OrdinalIgnoreCase)) {
+                                dirtyAddr = "D" + r;
+                                object cD = bomShX.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, bomShX, new object[] { dirtyAddr });
+                                cD.GetType().InvokeMember("Value2", BindingFlags.SetProperty, null, cD, new object[] { "阻挡气缸_XLSX未保存编辑" });
+                                Marshal.ReleaseComObject(cD);
+                                break;
+                            }
+                        }
+                    } else {
+                        Marshal.ReleaseComObject(sh);
+                    }
+                }
+                Assert(dirtyAddr.Length > 0, "located OK170-Y1C01 in open plaintext .xlsx for unsaved edit test");
+
+                int xlPreDirty = Process.GetProcessesByName("EXCEL").Length;
+                int wpsPreDirty = Process.GetProcessesByName("et").Length;
+                List<string> mergedDirty;
+                var dirtyImp = LineupXlsxReader.ReadForWorkflow(xlsxPath, out mergedDirty);
+                int xlPostDirty = Process.GetProcessesByName("EXCEL").Length;
+                int wpsPostDirty = Process.GetProcessesByName("et").Length;
+
+                Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest && LineupExcelComReader.LastReadEngineNameForTest == expectedXEng,
+                    "Step 1 dirty open plaintext .xlsx attaches via ROT with true engine=" + expectedXEng);
+                Assert(dirtyImp.Records.Single(r => r.Number == "OK170-Y1C01").Description == "阻挡气缸_XLSX未保存编辑",
+                    "Step 1 dirty open plaintext .xlsx reads live unsaved edit from memory");
+                Assert(xlPostDirty == xlPreDirty && wpsPostDirty <= wpsPreDirty,
+                    "Step 1 dirty open plaintext .xlsx spawns zero extra processes");
+                Console.WriteLine("COM Step 1 open plaintext .xlsx (clean fast-path + dirty live ROT read) PASSED");
+            } finally {
+                if (bomShX != null) { try { Marshal.ReleaseComObject(bomShX); } catch { } }
+                if (sheetsX != null) { try { Marshal.ReleaseComObject(sheetsX); } catch { } }
+                if (wbX != null) { try { wbX.GetType().InvokeMember("Close", BindingFlags.InvokeMethod, null, wbX, new object[] { false }); } catch { } try { Marshal.FinalReleaseComObject(wbX); } catch { } }
+                if (wbsX != null) { try { Marshal.FinalReleaseComObject(wbsX); } catch { } }
+                if (xlX != null) { try { xlType.InvokeMember("Quit", BindingFlags.InvokeMethod, null, xlX, null); } catch { } try { Marshal.FinalReleaseComObject(xlX); } catch { } }
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            // D) 直接通过 WPS (KET.Application) 打开 .xls 并做未保存修改，验证步骤 ① 直连 WPS 且准确识别为「WPS 表格」
+            Type ketType = Type.GetTypeFromProgID("KET.Application");
+            if (ketType != null) {
+                object ket = null, ketWbs = null, ketWb = null, ketSheets = null, ketBomSh = null;
+                int ketInitWbs = -1;
+                try {
+                    ket = Activator.CreateInstance(ketType);
+                    ketWbs = ketType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, ket, null);
+                    ketInitWbs = Convert.ToInt32(ketWbs.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, ketWbs, null));
+                    if (ketInitWbs == 0) {
+                        try { ketType.InvokeMember("Visible", BindingFlags.SetProperty, null, ket, new object[] { false }); } catch { }
+                        try { ketType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, ket, new object[] { false }); } catch { }
+                    }
+                    ketWb = ketWbs.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, ketWbs, new object[] { xlsPath, 0, false });
+                    ketSheets = ketWb.GetType().InvokeMember("Worksheets", BindingFlags.GetProperty, null, ketWb, null);
+                    int cnt = Convert.ToInt32(ketSheets.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, ketSheets, null));
+                    string editAddr = "";
+                    for (int si = 1; si <= cnt && editAddr.Length == 0; si++) {
+                        object sh = ketSheets.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, ketSheets, new object[] { si });
+                        string nm = Convert.ToString(sh.GetType().InvokeMember("Name", BindingFlags.GetProperty, null, sh, null)) ?? "";
+                        if (nm.IndexOf("BOM", StringComparison.OrdinalIgnoreCase) >= 0 || nm.IndexOf("第二版", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            ketBomSh = sh;
+                            for (int r = 1; r <= 30; r++) {
+                                object cA = ketBomSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, ketBomSh, new object[] { "A" + r });
+                                string aVal = Convert.ToString(cA.GetType().InvokeMember("Value2", BindingFlags.GetProperty, null, cA, null)) ?? "";
+                                Marshal.ReleaseComObject(cA);
+                                if (string.Equals(aVal.Trim(), "OK170-Y1C01", StringComparison.OrdinalIgnoreCase)) {
+                                    editAddr = "D" + r;
+                                    object cD = ketBomSh.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, ketBomSh, new object[] { editAddr });
+                                    cD.GetType().InvokeMember("Value2", BindingFlags.SetProperty, null, cD, new object[] { "阻挡气缸_WPS窗口未保存编辑" });
+                                    Marshal.ReleaseComObject(cD);
+                                    break;
+                                }
+                            }
+                        } else {
+                            Marshal.ReleaseComObject(sh);
+                        }
+                    }
+                    Assert(editAddr.Length > 0, "located OK170-Y1C01 in open WPS KET.Application .xls workbook");
+                    int xlPreWps = Process.GetProcessesByName("EXCEL").Length;
+                    List<string> mergedWps;
+                    var wpsImp = LineupXlsxReader.ReadForWorkflow(xlsPath, out mergedWps);
+                    int xlPostWps = Process.GetProcessesByName("EXCEL").Length;
+                    Assert(LineupExcelComReader.LastReadWasAlreadyOpenForTest && LineupExcelComReader.LastReadEngineNameForTest == "WPS 表格",
+                        "Step 1 open WPS KET.Application ROT read identifies WPS 表格 accurately (got " + LineupExcelComReader.LastReadEngineNameForTest + ")");
+                    Assert(wpsImp.Records.Single(r => r.Number == "OK170-Y1C01").Description == "阻挡气缸_WPS窗口未保存编辑",
+                        "Step 1 open WPS ROT read captures live unsaved edit");
+                    Assert(xlPostWps == xlPreWps, "Step 1 open WPS ROT read spawns zero EXCEL.EXE processes");
+                    Console.WriteLine("COM Step 1 open WPS KET.Application (.xls unsaved live edit) ROT read PASSED");
+                } finally {
+                    if (ketBomSh != null) { try { Marshal.ReleaseComObject(ketBomSh); } catch { } }
+                    if (ketSheets != null) { try { Marshal.ReleaseComObject(ketSheets); } catch { } }
+                    if (ketWb != null) { try { ketWb.GetType().InvokeMember("Close", BindingFlags.InvokeMethod, null, ketWb, new object[] { false }); } catch { } try { Marshal.ReleaseComObject(ketWb); } catch { } }
+                    if (ketWbs != null) { try { Marshal.ReleaseComObject(ketWbs); } catch { } }
+                    if (ket != null) {
+                        if (ketInitWbs == 0) { try { ketType.InvokeMember("Quit", BindingFlags.InvokeMethod, null, ket, null); } catch { } }
+                        try { Marshal.ReleaseComObject(ket); } catch { }
+                    }
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                }
             }
         }
 
@@ -695,13 +883,15 @@ namespace TianGongCadSuite {
                 }
             });
 
-            // 1. 打开目标工作簿到 Microsoft Excel（即使 WPS 同时运行并占据 Excel.Application ROT，也必须通过 ROT 文件 Moniker 直连！）
+            // 1. 打开目标工作簿（即使 WPS 劫持 Excel.Application，也必须经 ROT 文件 Moniker 直连并准确识别真实宿主进程，支持 8.3 短路径！）
             Type xlType = Type.GetTypeFromProgID("Excel.Application");
+            string expectedOpenEngine = "Excel";
             object xl = null, wbs = null, wb = null, sh1 = null, cadSh = null;
             try {
                 xl = Activator.CreateInstance(xlType);
                 xlType.InvokeMember("Visible", BindingFlags.SetProperty, null, xl, new object[] { false });
                 xlType.InvokeMember("DisplayAlerts", BindingFlags.SetProperty, null, xl, new object[] { false });
+                expectedOpenEngine = DetectTrueEngineNameForTest(xl);
                 wbs = xlType.InvokeMember("Workbooks", BindingFlags.GetProperty, null, xl, null);
                 wb = wbs.GetType().InvokeMember("Open", BindingFlags.InvokeMethod, null, wbs, new object[] { targetPath, 0, false });
                 object sheets = wb.GetType().InvokeMember("Worksheets", BindingFlags.GetProperty, null, wb, null);
@@ -720,13 +910,13 @@ namespace TianGongCadSuite {
                 Marshal.ReleaseComObject(sheets);
 
                 var res = LineupExcelComWriter.EmbedCadPages(new LineupEmbedRequest {
-                    WorkbookPath = targetPath,
+                    WorkbookPath = ToShortPathForTest(targetPath),
                     Project = proj,
                     SkipExistingNumbersInTarget = false
                 });
-                Assert(res.WasAlreadyOpen && !res.SavedToDisk, "open Excel workbook attaches via ROT (WasAlreadyOpen=true, SavedToDisk=false)");
-                Assert(res.EngineName == "Excel", "open Excel workbook reports EngineName=Excel (got " + res.EngineName + ")");
-                Assert(res.CalloutsWritten == 2 && res.ArrowsWritten == 2, "open Excel embed writes 2 callouts and 2 arrows");
+                Assert(res.WasAlreadyOpen && !res.SavedToDisk, "open workbook attaches via ROT even via 8.3 short path (WasAlreadyOpen=true, SavedToDisk=false)");
+                Assert(res.EngineName == expectedOpenEngine, "open workbook reports true EngineName=" + expectedOpenEngine + " (got " + res.EngineName + ")");
+                Assert(res.CalloutsWritten == 2 && res.ArrowsWritten == 2, "open embed writes 2 callouts and 2 arrows");
 
                 // 验证：未保存编辑完好、已知 BOM 编号用公式联动、非 BOM 自定义编号写静态描述/地址而非空白 VLOOKUP
                 object sCheck = sh1.GetType().InvokeMember("Range", BindingFlags.GetProperty, null, sh1, new object[] { "Z99" });
@@ -804,8 +994,8 @@ namespace TianGongCadSuite {
                     Project = proj,
                     SkipExistingNumbersInTarget = false
                 });
-                Assert(!closedRes.WasAlreadyOpen && closedRes.SavedToDisk && closedRes.EngineName == "Excel",
-                    "closed Microsoft Excel embed writes and saves via Excel.Application");
+                Assert(!closedRes.WasAlreadyOpen && closedRes.SavedToDisk && closedRes.EngineName == expectedOpenEngine,
+                    "closed embed writes and saves via Excel.Application reporting true engine=" + expectedOpenEngine + " (got " + closedRes.EngineName + ")");
                 Assert(closedRes.CalloutsWritten == 2 && closedRes.ArrowsWritten == 2, "closed Excel embed writes 2 callouts and 2 arrows");
                 if (usingV3) {
                     using (var z = ZipFile.OpenRead(closedCopy)) {

@@ -13,6 +13,11 @@ namespace TianGongCadSuite {
     internal static class LineupExcelComReader {
         internal static bool LastReadWasAlreadyOpenForTest = false;
         internal static string LastReadEngineNameForTest = "";
+        public static LineupImport TryReadOpenWorkbookIfDirty(string path, bool allowDuplicates) {
+            LastReadWasAlreadyOpenForTest = false;
+            LastReadEngineNameForTest = "";
+            return null;
+        }
         public static LineupImport Read(string path, bool allowDuplicates, bool isTsd) {
             throw new System.InvalidOperationException("tests/pure 环境不支持 Excel/WPS COM 兜底读取。");
         }

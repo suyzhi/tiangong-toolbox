@@ -408,29 +408,49 @@ static class LineupNativeTests {
                 && subCapZoomed.Points.Single(p => p.Number == "SUB-WHOLE").State == "unresolved",
                 "zoomed-in CapturePage marks off-screen part unresolved instead of clamping to edge");
 
-            // E) 大型子装配（72 个可见叶件 >= 64）：由对角分布的两簇共 72 个实体构成，其父级松散世界 AABB 完全包住 occCyl1，
-            //    验证：1) 全景下走 3d-mesh-projection 且高速精准；2) 特写放大到 occCyl1（正落在大子装松散 AABB 空白角内）时，
-            //    72 个真实叶件均被层次视口剪枝排除，绝不退回松散父 AABB 误报可见或画幽灵箭头！
+            // E) 45°旋转 + 2层嵌套大型子装配（72 个可见叶件 >= 64）：由两套 36 叶内层子装对角布置并整体旋转 45° 构成，
+            //    其旋转后的父级松散世界 AABB 完全包住 occCyl1（空白角）：
+            //    验证：1) 全景下走 3d-mesh-projection 且高速精准；2) 特写放大到 occCyl1 时 72 个真实叶件均被层次视口剪枝排除，
+            //    绝不退回松散父 AABB 误报可见或画幽灵箭头；3) 隐藏中间层子装配能正确排除 2 层嵌套叶件。
+            string innerAFile = Path.Combine(dir, "LargeInnerA36.asm");
+            string innerBFile = Path.Combine(dir, "LargeInnerB36.asm");
             string largeAsmFile = Path.Combine(dir, "LargeIsland72.asm");
             string smallLeafFile = Path.Combine(dir, "SmallLeaf.par");
             var leafSpec = new PanelSpec { Width = .022, Height = .022, Thickness = .022, Origin = new V3(), U = new V3(1, 0, 0), V = new V3(0, 1, 0), N = new V3(0, 0, 1) };
+            A.AssemblyDocument innerADoc = (A.AssemblyDocument)app.Documents.Add("SolidEdge.AssemblyDocument");
+            try {
+                innerADoc.SaveAs(innerAFile);
+                CadBuilder.Generate(app, innerADoc, leafSpec, smallLeafFile);
+                for (int k = 1; k < 36; k++) {
+                    var lf = innerADoc.Occurrences.AddByFilename(smallLeafFile);
+                    Array mlf = Transform.Frame(new V3((k % 6) * 0.026, (k / 6) * 0.026, 0.00), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
+                    lf.PutMatrix(ref mlf, true);
+                }
+                innerADoc.Save();
+            } finally {
+                innerADoc.Close(false);
+            }
+            A.AssemblyDocument innerBDoc = (A.AssemblyDocument)app.Documents.Add("SolidEdge.AssemblyDocument");
+            try {
+                innerBDoc.SaveAs(innerBFile);
+                for (int k = 0; k < 36; k++) {
+                    var lf = innerBDoc.Occurrences.AddByFilename(smallLeafFile);
+                    Array mlf = Transform.Frame(new V3((k % 6) * 0.026, (k / 6) * 0.026, 0.00), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
+                    lf.PutMatrix(ref mlf, true);
+                }
+                innerBDoc.Save();
+            } finally {
+                innerBDoc.Close(false);
+            }
             A.AssemblyDocument largeDoc = (A.AssemblyDocument)app.Documents.Add("SolidEdge.AssemblyDocument");
             try {
                 largeDoc.SaveAs(largeAsmFile);
-                var firstLeaf = CadBuilder.Generate(app, largeDoc, leafSpec, smallLeafFile);
-                Array mf0 = Transform.Frame(new V3(-0.48, -0.48, 0.00), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
-                firstLeaf.PutMatrix(ref mf0, true);
-                for (int k = 1; k < 72; k++) {
-                    bool clusterB = (k >= 36);
-                    int idxInCluster = clusterB ? (k - 36) : k;
-                    int gx = idxInCluster % 6;
-                    int gy = idxInCluster / 6;
-                    double bx = (clusterB ? 0.30 : -0.48) + gx * 0.028;
-                    double by = (clusterB ? 0.30 : -0.48) + gy * 0.028;
-                    var lf = largeDoc.Occurrences.AddByFilename(smallLeafFile);
-                    Array mlf = Transform.Frame(new V3(bx, by, 0.00), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
-                    lf.PutMatrix(ref mlf, true);
-                }
+                var oA = largeDoc.Occurrences.AddByFilename(innerAFile);
+                Array mA = Transform.Frame(new V3(-0.62, -0.12, 0.00), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
+                oA.PutMatrix(ref mA, true);
+                var oB = largeDoc.Occurrences.AddByFilename(innerBFile);
+                Array mB = Transform.Frame(new V3(0.46, 0.02, 0.00), new V3(1, 0, 0), new V3(0, 1, 0), new V3(0, 0, 1)).M;
+                oB.PutMatrix(ref mB, true);
                 largeDoc.Save();
             } finally {
                 largeDoc.Close(false);
@@ -438,25 +458,32 @@ static class LineupNativeTests {
             ((dynamic)doc).Activate();
             app.DoIdle();
             var occLarge = doc.Occurrences.AddByFilename(largeAsmFile);
+            double c45 = Math.Cos(Math.PI / 4.0), s45 = Math.Sin(Math.PI / 4.0);
+            Array mLargeRot = Transform.Frame(new V3(-0.05, 0.00, 0.00), new V3(c45, s45, 0), new V3(-s45, c45, 0), new V3(0, 0, 1)).M;
+            occLarge.PutMatrix(ref mLargeRot, true);
             doc.Save();
-            Check(occLarge.Subassembly && occLarge.SubOccurrences.Count == 72,
-                "built live 72-leaf large subassembly (>= 64 leaves) inside top assembly");
+            var subLargeInnerA = occLarge.SubOccurrences.Item(1);
+            var subLargeLeaf1 = subLargeInnerA.SubOccurrences.Item(1);
+            Check(occLarge.Subassembly && occLarge.SubOccurrences.Count == 2 && subLargeInnerA.SubOccurrences.Count == 36,
+                "built live 45-deg rotated 2-level nested 72-leaf large subassembly (>= 64 leaves) inside top assembly");
 
             double lx0, ly0, lz0, lx1, ly1, lz1;
             occLarge.Range(out lx0, out ly0, out lz0, out lx1, out ly1, out lz1);
             double cMidX = (cx0 + cx1) * 0.5, cMidY = (cy0 + cy1) * 0.5;
             Check(cMidX > lx0 && cMidX < lx1 && cMidY > ly0 && cMidY < ly1,
-                "occCyl1 sits strictly inside the empty corner of 72-leaf subassembly's loose world AABB");
+                "occCyl1 sits strictly inside the empty corner of rotated 72-leaf subassembly's loose world AABB");
 
             var largeProj = new LineupProject { AssemblyFile = asmFile };
-            var recLarge = new LineupRecord { Category = "阀片", Number = "LARGE-72", Description = "72件大型阀岛总成" };
+            var recLarge = new LineupRecord { Category = "阀片", Number = "LARGE-72", Description = "45度旋转2层72件大型阀岛总成" };
+            var recLargeLeaf = new LineupRecord { Category = "阀片", Number = "LARGE-LEAF1", Description = "2层嵌套叶件1" };
             var recTop2 = new LineupRecord { Category = "气缸", Number = "TOP-C1", Description = "顶层气缸" };
             LineupCad.CaptureOccurrence(occLarge, recLarge);
+            LineupCad.CaptureOccurrence(subLargeLeaf1, recLargeLeaf);
             LineupCad.CaptureOccurrence(occCyl1, recTop2);
-            largeProj.Records.AddRange(new[] { recLarge, recTop2 });
-            var largeIds = new[] { recLarge.Id, recTop2.Id };
+            largeProj.Records.AddRange(new[] { recLarge, recLargeLeaf, recTop2 });
+            var largeIds = new[] { recLarge.Id, recLargeLeaf.Id, recTop2.Id };
 
-            // E1) 全景等轴测：72 叶件大子装配可见并走 3d-mesh-projection（不再回退 3d-range-projection）
+            // E1) 全景等轴测：旋转 2 层 72 叶件大子装配及内层叶件均可见并走 3d-mesh-projection
             LineupLocation.SetIsometric(app);
             ((dynamic)app.ActiveWindow).View.RangeZoomCamera(
                 Math.Min(lx0, cx0) - 0.15, Math.Min(ly0, cy0) - 0.15, Math.Min(lz0, cz0) - 0.15,
@@ -465,35 +492,48 @@ static class LineupNativeTests {
             app.DoIdle();
             var swLarge = System.Diagnostics.Stopwatch.StartNew();
             var visLargeFull = LineupLocation.FindVisibleBoundRecordIds(app, doc, largeProj);
-            var capLargeFull = LineupLocation.CapturePage(app, doc, largeProj, largeIds, "72叶大子装全景", false, false, true, null);
+            var capLargeFull = LineupLocation.CapturePage(app, doc, largeProj, largeIds, "旋转72叶大子装全景", false, false, true, null);
             swLarge.Stop();
             var ptLargeFull = capLargeFull.Points.Single(p => p.Number == "LARGE-72");
+            var ptLeafFull = capLargeFull.Points.Single(p => p.Number == "LARGE-LEAF1");
             var ptTopFull = capLargeFull.Points.Single(p => p.Number == "TOP-C1");
             Console.WriteLine("LARGE-72 FULL: vis=[" + string.Join(",", largeProj.Records.Where(r => visLargeFull.Contains(r.Id)).Select(r => r.Number))
-                + "] LARGE-72=" + ptLargeFull.State + "/" + ptLargeFull.Method + "(" + ptLargeFull.X.ToString("0.000") + "," + ptLargeFull.Y.ToString("0.000") + ")[" + ptLargeFull.Reason + "]"
-                + " TOP-C1=" + ptTopFull.State + "/" + ptTopFull.Method + "(" + ptTopFull.X.ToString("0.000") + "," + ptTopFull.Y.ToString("0.000") + ")[" + ptTopFull.Reason + "] elapsed=" + swLarge.ElapsedMilliseconds + "ms");
-            Check(visLargeFull.Contains(recLarge.Id) && visLargeFull.Contains(recTop2.Id),
-                "72-leaf subassembly full view: FindVisibleBoundRecordIds includes both LARGE-72 and TOP-C1");
-            Check(ptLargeFull.State == "ok" && ptLargeFull.Method == "3d-mesh-projection",
-                "72-leaf subassembly full view uses 3d-mesh-projection instead of loose-AABB fallback (got " + ptLargeFull.Method + ")");
+                + "] LARGE-72=" + ptLargeFull.State + "/" + ptLargeFull.Method + "(" + ptLargeFull.X.ToString("0.000") + "," + ptLargeFull.Y.ToString("0.000") + ")"
+                + " LEAF1=" + ptLeafFull.State + "/" + ptLeafFull.Method + "(" + ptLeafFull.X.ToString("0.000") + "," + ptLeafFull.Y.ToString("0.000") + ")"
+                + " TOP-C1=" + ptTopFull.State + "/" + ptTopFull.Method + "(" + ptTopFull.X.ToString("0.000") + "," + ptTopFull.Y.ToString("0.000") + ") elapsed=" + swLarge.ElapsedMilliseconds + "ms");
+            Check(visLargeFull.Contains(recLarge.Id) && visLargeFull.Contains(recLargeLeaf.Id) && visLargeFull.Contains(recTop2.Id),
+                "rotated 2-level 72-leaf subassembly full view: FindVisibleBoundRecordIds includes LARGE-72, LARGE-LEAF1, TOP-C1");
+            Check(ptLargeFull.State == "ok" && ptLargeFull.Method == "3d-mesh-projection" && ptLeafFull.State == "ok" && ptLeafFull.Method == "3d-mesh-projection",
+                "rotated 2-level 72-leaf subassembly full view uses 3d-mesh-projection instead of loose-AABB fallback (got " + ptLargeFull.Method + ")");
 
-            // E2) 局部特写放大到 occCyl1（其正处于 72 叶大子装松散世界 AABB 的空白区域内，而 72 个真实叶件全在画外）
+            // E2) 局部特写放大到 occCyl1（其正处于旋转 72 叶大子装松散世界 AABB 的空白角内，而 72 个真实叶件全在画外）
             ((dynamic)app.ActiveWindow).View.RangeZoomCamera(cx0 - 0.01, cy0 - 0.01, cz0 - 0.01, cx1 + 0.01, cy1 + 0.01, cz1 + 0.01);
             ((dynamic)app.ActiveWindow).View.Update();
             app.DoIdle();
             var swLargeZoom = System.Diagnostics.Stopwatch.StartNew();
             var visLargeZoom = LineupLocation.FindVisibleBoundRecordIds(app, doc, largeProj);
-            var capLargeZoom = LineupLocation.CapturePage(app, doc, largeProj, largeIds, "72叶大子装松散盒空白角特写", false, false, true, null);
+            var capLargeZoom = LineupLocation.CapturePage(app, doc, largeProj, largeIds, "旋转72叶大子装松散盒空白角特写", false, false, true, null);
             swLargeZoom.Stop();
             var ptLargeZoom = capLargeZoom.Points.Single(p => p.Number == "LARGE-72");
+            var ptLeafZoom = capLargeZoom.Points.Single(p => p.Number == "LARGE-LEAF1");
             var ptTopZoom = capLargeZoom.Points.Single(p => p.Number == "TOP-C1");
             Console.WriteLine("LARGE-72 ZOOMED: vis=" + string.Join(",", largeProj.Records.Where(r => visLargeZoom.Contains(r.Id)).Select(r => r.Number))
-                + " LARGE-72=" + ptLargeZoom.State + "/" + ptLargeZoom.Method + " TOP-C1=" + ptTopZoom.State + "/" + ptTopZoom.Method
+                + " LARGE-72=" + ptLargeZoom.State + "/" + ptLargeZoom.Method + " LEAF1=" + ptLeafZoom.State + " TOP-C1=" + ptTopZoom.State + "/" + ptTopZoom.Method
                 + " elapsed=" + swLargeZoom.ElapsedMilliseconds + "ms");
-            Check(visLargeZoom.Contains(recTop2.Id) && !visLargeZoom.Contains(recLarge.Id),
-                "72-leaf subassembly zoomed into loose-AABB empty corner: FindVisibleBoundRecordIds strictly excludes LARGE-72");
-            Check(ptTopZoom.State == "ok" && ptLargeZoom.State == "unresolved",
-                "72-leaf subassembly zoomed into loose-AABB empty corner: CapturePage marks LARGE-72 unresolved (zero phantom arrow)");
+            Check(visLargeZoom.Contains(recTop2.Id) && !visLargeZoom.Contains(recLarge.Id) && !visLargeZoom.Contains(recLargeLeaf.Id),
+                "rotated 2-level 72-leaf subassembly zoomed into loose-AABB empty corner: FindVisibleBoundRecordIds strictly excludes LARGE-72 and LARGE-LEAF1");
+            Check(ptTopZoom.State == "ok" && ptLargeZoom.State == "unresolved" && ptLeafZoom.State == "unresolved",
+                "rotated 2-level 72-leaf subassembly zoomed into loose-AABB empty corner: CapturePage marks LARGE-72 unresolved (zero phantom arrow)");
+
+            // E3) 隐藏中间层子装 subLargeInnerA 时，2 层嵌套叶件 LARGE-LEAF1 必须被排除，而整体 LARGE-72 因另一簇 InnerB 仍可见保持可见
+            LineupLocation.SetIsometric(app);
+            subLargeInnerA.Visible = false;
+            ((dynamic)app.ActiveWindow).View.Update();
+            app.DoIdle();
+            var visMidHide = LineupLocation.FindVisibleBoundRecordIds(app, doc, largeProj);
+            Check(visMidHide.Contains(recLarge.Id) && !visMidHide.Contains(recLargeLeaf.Id) && visMidHide.Contains(recTop2.Id),
+                "hiding intermediate subassembly excludes 2-level nested leaf while keeping parent subassembly visible via remaining visible branch");
+            subLargeInnerA.Visible = true;
 
             ((dynamic)app.ActiveWindow).View.Fit();
             ((dynamic)app.ActiveWindow).View.Update();

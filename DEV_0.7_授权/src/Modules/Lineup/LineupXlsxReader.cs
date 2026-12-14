@@ -178,8 +178,14 @@ namespace TianGongCadSuite {
             bool isZip = IsZipHeader(head);
             string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
 
-            // 明文 OpenXML（.xlsx / .xlsm 且以 PK 开头）：走零依赖快速通道
+            // 明文 OpenXML（.xlsx / .xlsm 且以 PK 开头）：
+            // 若该工作簿当前已在 Excel / WPS 中打开且含有未保存实时编辑，优先经 ROT 读取内存最新内容，
+            // 避免同步原表时静默读回磁盘旧版本；未打开或已干净保存时仍走毫秒级 OpenXML 快通道。
             if (!isTsd && isZip && ext != ".xls") {
+                if (EnableComFallback) {
+                    var liveDirty = LineupExcelComReader.TryReadOpenWorkbookIfDirty(path, allowDuplicates);
+                    if (liveDirty != null) return liveDirty;
+                }
                 try {
                     return ReadOpenXml(path, allowDuplicates);
                 } catch (BomValidationException ex) {
