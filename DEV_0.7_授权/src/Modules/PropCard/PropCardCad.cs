@@ -31,12 +31,22 @@ namespace TianGongCadSuite {
         readonly F.Application app;
         object root;   // 收集时的当前文档（装配 / 工程图 / 零件），写入时用来找已加载的文档
         Dictionary<string, object> opened;   // 文件路径 → CAD 里打开着的文档（Documents + 工程图 ModelLinks）；每次写会话重建
+        HashSet<string> directOpenPaths;     // 直接在 app.Documents 顶层打开的文档路径（用于区分用户显式只读打开 vs 装配子件默认 COM ReadOnly=true）
         // 文件路径 → 装配里引用它的第一个实例。收集时顺手记下（只读文件名，便宜）；
         // 写到哪个文件才取它的 OccurrenceDocument —— 一次把全部实例的文档取一遍，105 个零件的装配要 9 秒（真机）
         readonly Dictionary<string, A.Occurrence> occurrences = new Dictionary<string, A.Occurrence>(StringComparer.OrdinalIgnoreCase);
         // 扫描 CAD 里所有已打开装配/装配图间接加载着的实例（弥补「扫描文件夹 / 添加文件」时 root 为空导致误写磁盘）
         Dictionary<string, A.Occurrence> openAsmOccurrences;
         int writeSessionDepth;
+        F.AddIn activeSuspendedHostAddIn;
+        object sessionOrigActiveDoc;
+        bool sessionOrigActiveCaptured;
+        bool sessionNeedsFocusRestore;
+        bool sessionAlertsChanged;
+        bool sessionOldAlerts = true;
+        bool sessionScreenChanged;
+        bool sessionOldScreen = true;
+        List<KeyValuePair<string, string>> cachedMaterialCatalog;
 
         public PropCardCad(F.Application application){ app = application; }
 
@@ -54,6 +64,7 @@ namespace TianGongCadSuite {
             root = doc;
             rootPath = doc == null ? "" : FullName(doc);
             opened = null;
+            directOpenPaths = null;
             openAsmOccurrences = null;
             occurrences.Clear(); skippedSubs.Clear();
             if (doc == null) return list;
@@ -124,6 +135,7 @@ namespace TianGongCadSuite {
         }
         public void InvalidateOpenCache(){
             opened = null;
+            directOpenPaths = null;
             openAsmOccurrences = null;
         }
         public string RootName { get { return Path.GetFileName(rootPath); } }
@@ -137,6 +149,7 @@ namespace TianGongCadSuite {
             root = null;
             rootPath = "";
             opened = null;
+            directOpenPaths = null;
             openAsmOccurrences = null;
             occurrences.Clear();
             skippedSubs.Clear();
@@ -180,9 +193,10 @@ namespace TianGongCadSuite {
                 Late.Call(sets, "Open", path, true);
                 object custom = Late.Get(sets, "Item", "Custom");
                 foreach (var pair in FileNames(custom)) row.Original[pair.Key] = Convert.ToString(Late.Get(Late.Get(custom, "Item", pair.Value), "Value"));
-                try { row.Material = Convert.ToString(Late.Get(Late.Get(Late.Get(sets, "Item", "MechanicalModeling"), "Item", "Material"), "Value")); } catch { }
-                if (string.IsNullOrEmpty(row.Material)) {
-                    try { row.Material = Convert.ToString(Late.Get(Late.Get(Late.Get(sets, "Item", "MechanicalModeling"), "Item", "材料"), "Value")); } catch { }
+                bool hasMmProp;
+                row.Material = ReadFileMaterialFromSets(sets, out hasMmProp);
+                if (!hasMmProp && string.IsNullOrEmpty(row.Material)) {
+                    row.Material = FindCustomMaterialValue(row.Original);
                 }
             } catch (Exception e) {
                 // 读不了文件（打开着的加密文件就读不了）：退回已打开的文档（含 Custom 与 Material）
@@ -218,9 +232,34 @@ namespace TianGongCadSuite {
                 row.Original.Clear();
                 var custom = DocCustom(doc);
                 foreach (var pair in DocNames(custom)) row.Original[pair.Key] = Convert.ToString(custom.Item(pair.Value).get_Value());
-                row.Material = DocMaterial(doc);
+                bool hasMmProp;
+                string mat = DocMaterial(doc, out hasMmProp);
+                if (!hasMmProp && string.IsNullOrEmpty(mat)) {
+                    mat = FindCustomMaterialValue(row.Original);
+                }
+                row.Material = mat;
                 return true;
             });
+        }
+
+        static bool IsCustomMaterialKey(string key){
+            return string.Equals(key, "材料", StringComparison.Ordinal)
+                || string.Equals(key, "Material", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static string FindCustomMaterialValue(IDictionary<string, string> custom){
+            if (custom == null || custom.Count == 0) return "";
+            string fallback = "";
+            foreach (var kv in custom) {
+                if (string.Equals(kv.Key, "材料", StringComparison.Ordinal)) {
+                    string v = PropCardRow.Clean(kv.Value);
+                    if (v.Length > 0) return v;
+                } else if (fallback.Length == 0 && string.Equals(kv.Key, "Material", StringComparison.OrdinalIgnoreCase)) {
+                    string v = PropCardRow.Clean(kv.Value);
+                    if (v.Length > 0) fallback = v;
+                }
+            }
+            return fallback;
         }
 
         // 下标起点写死，绝不"试一下"：属性组件的集合从 0 数；文档的 Properties 从 1 数，
@@ -314,15 +353,18 @@ namespace TianGongCadSuite {
 
         // 批量写属性会话：天工内置「智能工具（IntelligentTool）」的属性卡面板会缓存打开文档的旧界面值，
         // 并在文档 BeforeSave 时把旧缓存写回 Custom 属性覆盖插件刚写入的值。
-        // 当本批写入包含已在 CAD 中打开的文件时，整批只在首尾断开/重连一次 IntelligentTool：
-        //   1. 写入与静默保存期间不会触发属性卡的旧缓存覆盖；
+        // 整批只在首尾断开/重连一次 IntelligentTool、仅抑制一次屏幕刷新与弹窗，并在会话结束时统一恢复原活动文档焦点：
+        //   1. 写入与静默保存期间不会触发属性卡的旧缓存覆盖或反复闪断/重连与闪烁；
         //   2. 写入完成后重连 IntelligentTool，让天工右侧「属性卡」面板立即按新属性重建并刷新显示；
-        //   3. 全部都是未打开磁盘文件时完全不碰 IntelligentTool，零额外开销。
+        //   3. 空批次（未实际触发写文档）完全不碰 IntelligentTool 与屏幕刷新。
         public IDisposable BeginWriteSession(IEnumerable<string> targetPaths){
             writeSessionDepth++;
             if (writeSessionDepth > 1 || app == null) {
-                return new WriteSessionScope(this, null);
+                return new WriteSessionScope(this);
             }
+            sessionOrigActiveDoc = TryGetActiveDocument();
+            sessionOrigActiveCaptured = true;
+            sessionNeedsFocusRestore = false;
             bool anyLoaded = false;
             if (targetPaths != null) {
                 foreach (string p in targetPaths) {
@@ -332,17 +374,56 @@ namespace TianGongCadSuite {
                     }
                 }
             }
-            F.AddIn suspended = anyLoaded ? TryDisconnectHostPropertyCard() : null;
-            return new WriteSessionScope(this, suspended);
+            if (anyLoaded && activeSuspendedHostAddIn == null) {
+                activeSuspendedHostAddIn = TryDisconnectHostPropertyCard();
+            }
+            return new WriteSessionScope(this);
         }
 
         IDisposable BeginWriteSessionForOpenDoc(){
             writeSessionDepth++;
-            if (writeSessionDepth > 1 || app == null) {
-                return new WriteSessionScope(this, null);
+            if (app != null) {
+                if (!sessionOrigActiveCaptured) {
+                    sessionOrigActiveDoc = TryGetActiveDocument();
+                    sessionOrigActiveCaptured = true;
+                }
+                if (activeSuspendedHostAddIn == null) {
+                    activeSuspendedHostAddIn = TryDisconnectHostPropertyCard();
+                }
             }
-            F.AddIn suspended = TryDisconnectHostPropertyCard();
-            return new WriteSessionScope(this, suspended);
+            return new WriteSessionScope(this);
+        }
+
+        void EnsureSessionAlertsSuppressed(){
+            if (app == null || sessionAlertsChanged) return;
+            try { sessionOldAlerts = app.DisplayAlerts; app.DisplayAlerts = false; sessionAlertsChanged = true; } catch { }
+        }
+
+        void EnsureSessionUiSuppressed(){
+            EnsureSessionAlertsSuppressed();
+            if (app == null || sessionScreenChanged) return;
+            try { sessionOldScreen = app.ScreenUpdating; app.ScreenUpdating = false; sessionScreenChanged = true; } catch { }
+        }
+
+        object TryGetActiveDocument(){
+            if (app == null) return null;
+            try { return app.ActiveDocument; } catch { return null; }
+        }
+
+        void TryActivateDoc(object doc){
+            if (app == null || doc == null) return;
+            try {
+                object cur = TryGetActiveDocument();
+                string wantName = FullName(doc);
+                if (cur != null && wantName.Length > 0
+                    && string.Equals(FullName(cur), wantName, StringComparison.OrdinalIgnoreCase)) {
+                    return;
+                }
+                Attempt("恢复原活动文档焦点", () => { ((F.SolidEdgeDocument)doc).Activate(); return true; });
+                Idle();
+            } catch (Exception e) {
+                Log.Write("PropCardRestoreFocus", e);
+            }
         }
 
         F.AddIn TryDisconnectHostPropertyCard(){
@@ -451,21 +532,122 @@ namespace TianGongCadSuite {
 
         sealed class WriteSessionScope : IDisposable {
             readonly PropCardCad owner;
-            readonly F.AddIn suspendedAddIn;
             bool disposed;
-            public WriteSessionScope(PropCardCad owner, F.AddIn suspendedAddIn){
+            public WriteSessionScope(PropCardCad owner){
                 this.owner = owner;
-                this.suspendedAddIn = suspendedAddIn;
             }
             public void Dispose(){
                 if (disposed) return;
                 disposed = true;
-                try {
-                    if (suspendedAddIn != null) owner.RestoreHostPropertyCard(suspendedAddIn);
-                } finally {
-                    if (owner.writeSessionDepth > 0) owner.writeSessionDepth--;
+                F.AddIn toRestore = null;
+                object origDoc = null;
+                bool restoreFocus = false;
+                bool restoreAlerts = false, oldAlerts = true;
+                bool restoreScreen = false, oldScreen = true;
+                if (owner.writeSessionDepth > 0) owner.writeSessionDepth--;
+                if (owner.writeSessionDepth == 0) {
+                    toRestore = owner.activeSuspendedHostAddIn;
+                    origDoc = owner.sessionOrigActiveDoc;
+                    restoreFocus = owner.sessionNeedsFocusRestore;
+                    restoreAlerts = owner.sessionAlertsChanged;
+                    oldAlerts = owner.sessionOldAlerts;
+                    restoreScreen = owner.sessionScreenChanged;
+                    oldScreen = owner.sessionOldScreen;
+                    owner.activeSuspendedHostAddIn = null;
+                    owner.sessionOrigActiveDoc = null;
+                    owner.sessionOrigActiveCaptured = false;
+                    owner.sessionNeedsFocusRestore = false;
+                    owner.sessionAlertsChanged = false;
+                    owner.sessionOldAlerts = true;
+                    owner.sessionScreenChanged = false;
+                    owner.sessionOldScreen = true;
                 }
+                if (restoreFocus) {
+                    owner.InvalidateOpenCache();
+                    if (origDoc != null && IsDocAlive(origDoc)) {
+                        owner.TryActivateDoc(origDoc);
+                    }
+                }
+                if (restoreScreen && owner.app != null) { try { owner.app.ScreenUpdating = oldScreen; } catch { } }
+                if (restoreAlerts && owner.app != null) { try { owner.app.DisplayAlerts = oldAlerts; } catch { } }
+                if (toRestore != null) owner.RestoreHostPropertyCard(toRestore);
             }
+        }
+
+        // ---------- 天工材料库索引与名称查询 ----------
+
+        // 读取天工材料库中所有可用材料名（SK 企业材料库优先排前），供工作台材料列联想补全与精确套用材料库（自动同步密度与面样式）。
+        public List<string> LoadHostMaterialNames(){
+            var catalog = GetMaterialCatalog();
+            var list = new List<string>(catalog.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < catalog.Count; i++) {
+                string clean = PropCardRow.Clean(catalog[i].Value);
+                if (clean.Length > 0 && seen.Add(clean)) list.Add(clean);
+            }
+            return list;
+        }
+
+        List<KeyValuePair<string, string>> GetMaterialCatalog(){
+            if (cachedMaterialCatalog != null) return cachedMaterialCatalog;
+            var result = new List<KeyValuePair<string, string>>();
+            if (app == null) {
+                cachedMaterialCatalog = result;
+                return result;
+            }
+            bool ok = false;
+            try {
+                var mt = Attempt("获取天工材料表", () => (F.MatTable)app.GetMaterialTable());
+                if (mt == null) return result;
+                object libsObj = null;
+                int nLibs = 0;
+                Attempt("读取材料库列表", () => { mt.GetMaterialLibraryList(out libsObj, out nLibs); return true; });
+                var libNames = new List<string>();
+                var libArr = libsObj as Array;
+                if (libArr != null) {
+                    for (int i = 0; i < libArr.Length; i++) {
+                        string ln = Convert.ToString(libArr.GetValue(i)) ?? "";
+                        if (ln.Length > 0) libNames.Add(ln);
+                    }
+                }
+                // 企业定制库（SK）优先于国标库（GB），再是其他默认库，确保同名材料套用企业密度与样式
+                libNames.Sort((a, b) => MaterialLibraryRank(a).CompareTo(MaterialLibraryRank(b)));
+                for (int i = 0; i < libNames.Count; i++) {
+                    string lib = libNames[i];
+                    try {
+                        int nMats = 0;
+                        object matsObj = null;
+                        Attempt("读取材料库条目", () => { mt.GetMaterialListFromLibrary(lib, out nMats, out matsObj); return true; });
+                        var arr = matsObj as Array;
+                        if (arr == null) continue;
+                        for (int m = 0; m < arr.Length; m++) {
+                            string mn = Convert.ToString(arr.GetValue(m)) ?? "";
+                            if (mn.Trim().Length > 0) result.Add(new KeyValuePair<string, string>(lib, mn));
+                        }
+                    } catch (Exception exLib) {
+                        Log.Write("PropCardMatLib " + lib, exLib);
+                    }
+                }
+                ok = result.Count > 0;
+            } catch (Exception e) {
+                Log.Write("PropCardMatCatalog", e);
+            }
+            // 仅在真正读到材料库条目后缓存，避免 CAD 瞬时忙/初始化期间把空表永久缓存导致整次会话退化为无材料库模式
+            if (ok) cachedMaterialCatalog = result;
+            return result;
+        }
+
+        static int MaterialLibraryRank(string libName){
+            string s = (libName ?? "").Trim();
+            if (string.Equals(s, "SK", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (s.IndexOf("SK", StringComparison.OrdinalIgnoreCase) >= 0) return 1;
+            if (s.IndexOf("GB", StringComparison.OrdinalIgnoreCase) >= 0) return 2;
+            if (string.Equals(s, "Materials", StringComparison.OrdinalIgnoreCase)) return 3;
+            return 4;
+        }
+
+        bool TryResolveLibraryMaterial(string wanted, out string libName, out string exactMatName){
+            return PropCardFields.TryMatchMaterialCatalog(wanted, GetMaterialCatalog(), out libName, out exactMatName);
         }
 
         // ---------- 写 ----------
@@ -479,30 +661,62 @@ namespace TianGongCadSuite {
         }
 
         public string Write(PropCardRow row, List<KeyValuePair<string, string>> writes, ICollection<string> overwriteKeys){
-            if (writes == null || writes.Count == 0) return "";
+            string ignoredMat;
+            return Write(row, writes, overwriteKeys, false, null, out ignoredMat);
+        }
+
+        public string Write(
+            PropCardRow row,
+            List<KeyValuePair<string, string>> writes,
+            ICollection<string> overwriteKeys,
+            bool writeMaterial,
+            string materialValue,
+            out string actualMaterial){
+            actualMaterial = row != null ? (row.Material ?? "") : "";
+            bool hasCustomWrites = writes != null && writes.Count > 0;
+            if (!hasCustomWrites && !writeMaterial) return "";
+            if (row == null || string.IsNullOrEmpty(row.Path)) return "文件路径为空，无法写入属性。";
             var ow = NormalizeOverwriteSet(overwriteKeys);
-            object doc = LoadedDocument(row.Path);
+            string expectedMat = writeMaterial ? PropCardRow.Clean(materialValue) : "";
+            var effectiveWrites = hasCustomWrites ? new List<KeyValuePair<string, string>>(writes) : new List<KeyValuePair<string, string>>();
+
+            bool isDirectTopDoc;
+            object doc = LoadedDocument(row.Path, out isDirectTopDoc);
             if (doc != null) {
                 using (BeginWriteSessionForOpenDoc()) {
                     try {
-                        Attempt("写内存文档属性", () => {
-                            var sets = DocPropertySets(doc);
-                            var custom = sets.Item("Custom");
-                            PutDocCore(custom, writes, ow);
-                            // 必须显式调用 Properties.Save() 与 PropertySets.Save()，将改动冲刷进天工文档属性存储
-                            try { custom.Save(); } catch { }
-                            sets.Save();
-                            return true;
-                        });
-                        // 写后回读核验：确认所有改动字段已真正写入内存属性集合，防止静默丢值
-                        VerifyDocWritten(doc, writes, ow);
+                        string appliedMat = expectedMat;
+                        if (writeMaterial) {
+                            appliedMat = WriteDocMaterial(doc, expectedMat);
+                            SyncMaterialMirrorWrites(effectiveWrites, appliedMat);
+                        }
+                        if (effectiveWrites.Count > 0) {
+                            Attempt("写内存文档属性", () => {
+                                var sets = DocPropertySets(doc);
+                                var custom = sets.Item("Custom");
+                                PutDocCore(custom, effectiveWrites, ow);
+                                // 必须显式调用 Properties.Save() 与 PropertySets.Save()，将改动冲刷进天工文档属性存储
+                                try { custom.Save(); } catch { }
+                                sets.Save();
+                                return true;
+                            });
+                        }
+                        // 写后回读核验：确认所有改动字段与材料均已真正写入内存文档，防止静默丢值
+                        if (effectiveWrites.Count > 0) VerifyDocWritten(doc, effectiveWrites, ow);
+                        if (writeMaterial) VerifyDocMaterialWritten(doc, appliedMat);
                         // 已打开的零件 / 钣金 / 装配（含框架焊接件与装配子件）直接静默 Save 落盘，彻底解决“提示回天工保存但保存后属性卡未写入”；
-                        // 工程图本体不自动 Save（存在标题栏日期域刷新问题），只读或原位编辑中的文档也不强行保存，仍返回 SaveHint 提醒用户保存。
-                        if (TryAutoSaveOpenDoc(doc, row.Path)) {
-                            // 保存后再回读核验一次，确保 Save 过程没有任何宿主回调将属性回滚为旧值
-                            VerifyDocWritten(doc, writes, ow);
+                        // 工程图本体不自动 Save（存在标题栏日期域刷新问题），用户显式只读打开的顶层文档或原位编辑中的文档也不强行保存，仍返回 SaveHint 提醒用户保存。
+                        if (TryAutoSaveOpenDoc(doc, row.Path, isDirectTopDoc)) {
+                            // 保存后再回读核验一次，确保 Save 过程没有任何宿主回调将属性或材料回滚为旧值
+                            if (effectiveWrites.Count > 0) VerifyDocWritten(doc, effectiveWrites, ow);
+                            if (writeMaterial) VerifyDocMaterialWritten(doc, appliedMat);
+                            actualMaterial = appliedMat;
                             return "";
                         }
+                        // 未能自动落盘退回 SaveHint 前仍复核一次内存文档状态，防止降级流程丢失已写入的内存改动
+                        if (effectiveWrites.Count > 0) VerifyDocWritten(doc, effectiveWrites, ow);
+                        if (writeMaterial) VerifyDocMaterialWritten(doc, appliedMat);
+                        actualMaterial = appliedMat;
                         return SaveHint;
                     } catch (Exception e) {
                         // 文件已在 CAD 内存里加载：写内存失败时绝不穿透写磁盘，否则会触发天工「加载后已被其他用户修改」弹窗或造成磁盘与内存撕裂
@@ -511,19 +725,414 @@ namespace TianGongCadSuite {
                     }
                 }
             }
-            object setsFile = null;
+
             try {
-                setsFile = NewFileProperties();
-                Late.Call(setsFile, "Open", row.Path, false);
-                object customFile = Late.Get(setsFile, "Item", "Custom");
-                PutFile(customFile, writes, ow);
-                VerifyFileWritten(customFile, writes, ow);
-                Late.Call(setsFile, "Save");
+                if (!File.Exists(row.Path)) return "文件不存在：" + row.Path;
+                if ((File.GetAttributes(row.Path) & FileAttributes.ReadOnly) != 0) {
+                    return "文件是只读的，无法写入属性（请先取消文件只读属性）";
+                }
+
+                // 天工 2025 实测：
+                //   1. 任何曾被天工保存过自定义属性的文件（.par / .psm / SK装配.asm / GB 公制装配.asm），
+                //      天工会在文档内部流保存属性副本；仅用 SolidEdge.FileProperties 写盘只改 OLE 属性集，
+                //      在天工重开文件时会把全部 Custom 修改（含修改已有键与新增键）、非库材料与材料清空静默回滚；
+                //   2. MatTable.ApplyMaterialToFile 内部按文档旧内部流重存文件，不仅会把此前 FileProperties 刚写的 Custom
+                //      覆盖回旧值，还会导致已存盘 .par / .asm 的 OLE FileProperties 损坏（DISP_E_BADINDEX / MechanicalModeling 丢失）。
+                // 因此只要连着天工宿主（app != null），所有未打开磁盘文件的属性/材料写入一律经天工静默临时打开 →
+                // 写材料与 Custom 属性 → Save + !Dirty 核验 → Close(false) 落盘，同时保持 %TSD-Header-###% 透明加密头不变；
+                // 整批写入在 BeginWriteSession 内仅断开/重连一次 IntelligentTool、仅抑制一次屏幕刷新并统一恢复活动文档焦点。
+                if (app != null) {
+                    string appliedMat = WriteClosedFileViaTempOpen(row.Path, effectiveWrites, ow, writeMaterial, expectedMat);
+                    actualMaterial = writeMaterial ? appliedMat : (row.Material ?? "");
+                    return "";
+                }
+
+                // 无天工宿主（纯离线环境）：退回 FileProperties 写入并核验
+                if (!writeMaterial) {
+                    if (effectiveWrites.Count > 0) {
+                        WriteClosedFilePropsBatch(row.Path, effectiveWrites, ow, false, null);
+                    }
+                    VerifyClosedFilePersisted(row.Path, effectiveWrites, ow, false, "");
+                    actualMaterial = row.Material ?? "";
+                    return "";
+                }
+                string offlineMat = expectedMat;
+                SyncMaterialMirrorWrites(effectiveWrites, offlineMat);
+                WriteClosedFilePropsBatch(row.Path, effectiveWrites, ow, true, offlineMat);
+                VerifyClosedFilePersisted(row.Path, effectiveWrites, ow, true, offlineMat);
+                actualMaterial = offlineMat;
                 return "";
             } catch (Exception e) {
                 Log.Write("PropCardWrite " + row.Path, e);
                 return "写不进去：" + Message(e);
-            } finally { Close(setsFile); }
+            }
+        }
+
+        bool IsPathOpenInDocuments(string path){
+            if (app == null || string.IsNullOrEmpty(path)) return false;
+            string target = Key(path);
+            try {
+                var docs = app.Documents;
+                for (int i = 1; i <= docs.Count; i++) {
+                    object d = docs.Item(i);
+                    if (d != null && string.Equals(Key(FullName(d)), target, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            } catch { }
+            return false;
+        }
+
+        string WriteClosedFileViaTempOpen(
+            string path,
+            List<KeyValuePair<string, string>> effectiveWrites,
+            HashSet<string> ow,
+            bool writeMaterial,
+            string expectedMat){
+            string appliedMat = expectedMat;
+            bool wasAlreadyOpen = false;
+            using (BeginWriteSessionForOpenDoc()) {
+                sessionNeedsFocusRestore = true;
+                EnsureSessionUiSuppressed();
+                wasAlreadyOpen = IsPathOpenInDocuments(path);
+                object tempDoc = null;
+                try {
+                    tempDoc = Attempt("临时打开文件写入属性", () => app.Documents.Open(path));
+                    Idle();
+                    if (tempDoc == null) {
+                        throw new InvalidOperationException("天工未能打开文件以写入属性。");
+                    }
+                    if (SafeBoolProp(tempDoc, "ReadOnly")) {
+                        throw new InvalidOperationException("文件以只读方式打开，无法保存属性修改。");
+                    }
+
+                    if (writeMaterial) {
+                        appliedMat = WriteDocMaterial(tempDoc, expectedMat);
+                        SyncMaterialMirrorWrites(effectiveWrites, appliedMat);
+                    }
+                    if (effectiveWrites != null && effectiveWrites.Count > 0) {
+                        Attempt("写临时打开文档属性", () => {
+                            var sets = DocPropertySets(tempDoc);
+                            var custom = sets.Item("Custom");
+                            PutDocCore(custom, effectiveWrites, ow);
+                            try { custom.Save(); } catch { }
+                            sets.Save();
+                            return true;
+                        });
+                    }
+                    if (effectiveWrites != null && effectiveWrites.Count > 0) VerifyDocWritten(tempDoc, effectiveWrites, ow);
+                    if (writeMaterial) VerifyDocMaterialWritten(tempDoc, appliedMat);
+
+                    Attempt("保存临时打开文档", () => {
+                        tempDoc.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, tempDoc, null);
+                        return true;
+                    });
+                    Idle();
+                    if (SafeBoolProp(tempDoc, "Dirty")) {
+                        throw new InvalidOperationException("保存文档后仍显示未保存（Dirty=true），属性修改未落盘。");
+                    }
+
+                    if (effectiveWrites != null && effectiveWrites.Count > 0) VerifyDocWritten(tempDoc, effectiveWrites, ow);
+                    if (writeMaterial) VerifyDocMaterialWritten(tempDoc, appliedMat);
+                } finally {
+                    if (tempDoc != null && !wasAlreadyOpen) {
+                        try {
+                            Attempt("关闭临时打开文档", () => { ((F.SolidEdgeDocument)tempDoc).Close(false); return true; });
+                        } catch (Exception exClose) {
+                            Log.Write("PropCardCloseTemp " + path, exClose);
+                        }
+                        Idle();
+                    }
+                }
+            }
+            if (!wasAlreadyOpen) {
+                TryVerifyClosedFilePersistedIfReadable(path, effectiveWrites, ow, writeMaterial, appliedMat);
+            }
+            return appliedMat;
+        }
+
+        static void WriteClosedFilePropsBatch(
+            string path,
+            List<KeyValuePair<string, string>> writes,
+            HashSet<string> overwriteKeys,
+            bool writeMaterial,
+            string materialValue){
+            object setsFile = null;
+            try {
+                setsFile = NewFileProperties();
+                Late.Call(setsFile, "Open", path, false);
+                if (writeMaterial) {
+                    WriteClosedFileMaterialOnSets(setsFile, materialValue);
+                }
+                if (writes != null && writes.Count > 0) {
+                    object customFile = Late.Get(setsFile, "Item", "Custom");
+                    PutFile(customFile, writes, overwriteKeys);
+                    VerifyFileWritten(customFile, writes, overwriteKeys);
+                    try { Late.Call(customFile, "Save"); } catch { }
+                }
+                Late.Call(setsFile, "Save");
+            } finally {
+                Close(setsFile);
+            }
+        }
+
+        static bool SyncMaterialMirrorWrites(List<KeyValuePair<string, string>> writes, string appliedMat){
+            bool changed = false;
+            if (writes == null || writes.Count == 0) return false;
+            string cleanVal = appliedMat ?? "";
+            for (int i = 0; i < writes.Count; i++) {
+                string k = writes[i].Key;
+                if (IsCustomMaterialKey(k) && !string.Equals(writes[i].Value ?? "", cleanVal, StringComparison.Ordinal)) {
+                    writes[i] = new KeyValuePair<string, string>(k, cleanVal);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        string WriteDocMaterial(object doc, string expectedMat){
+            bool hasMmSlotBefore;
+            DocMechanicalMaterial(doc, out hasMmSlotBefore);
+            if (hasMmSlotBefore && expectedMat.Length > 0 && app != null) {
+                string libName, exactMatName;
+                if (TryResolveLibraryMaterial(expectedMat, out libName, out exactMatName)) {
+                    try {
+                        var mt = Attempt("获取天工材料表", () => (F.MatTable)app.GetMaterialTable());
+                        if (mt != null) {
+                            Attempt("套用内存文档材料库材质", () => {
+                                mt.ApplyMaterialToDoc(doc, exactMatName, libName);
+                                return true;
+                            });
+                            bool hasMmProp;
+                            string back = DocMechanicalMaterial(doc, out hasMmProp);
+                            string cleanExact = PropCardRow.Clean(exactMatName);
+                            if (hasMmProp && cleanExact.Length > 0 && string.Equals(back, cleanExact, StringComparison.Ordinal)) {
+                                return back;
+                            }
+                        }
+                    } catch (Exception ex) {
+                        Log.Write("PropCardApplyMatDoc", ex);
+                    }
+                }
+            }
+
+            // 材料库无同名条目、清空材料、或套用材料库失败时，直接写入 MechanicalModeling（缺失材料槽位时退回同步全部已有 Custom「材料」/「Material」键或新建「材料」）
+            Attempt("写内存文档材料属性", () => {
+                var sets = DocPropertySets(doc);
+                F.Properties mm = FindDocPropertySet(sets, "MechanicalModeling");
+                if (mm != null) {
+                    int idx = FindDocMaterialPropIndex(doc, mm);
+                    if (idx >= 1) {
+                        object val = expectedMat ?? "";
+                        mm.Item(idx).set_Value(ref val);
+                        try { mm.Save(); } catch { }
+                        sets.Save();
+                        return true;
+                    }
+                }
+                var custom = sets.Item("Custom");
+                var fallbackWrites = BuildFallbackCustomMaterialWrites(DocNames(custom).Keys, expectedMat ?? "");
+                var owMat = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < fallbackWrites.Count; i++) owMat.Add(fallbackWrites[i].Key);
+                PutDocCore(custom, fallbackWrites, owMat);
+                try { custom.Save(); } catch { }
+                sets.Save();
+                return true;
+            });
+            return expectedMat ?? "";
+        }
+
+        static List<KeyValuePair<string, string>> BuildFallbackCustomMaterialWrites(IEnumerable<string> existingCustomKeys, string value){
+            var list = new List<KeyValuePair<string, string>>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (existingCustomKeys != null) {
+                foreach (string k in existingCustomKeys) {
+                    if (IsCustomMaterialKey(k) && seen.Add(k)) {
+                        list.Add(new KeyValuePair<string, string>(k, value ?? ""));
+                    }
+                }
+            }
+            if (list.Count == 0) {
+                list.Add(new KeyValuePair<string, string>("材料", value ?? ""));
+            }
+            return list;
+        }
+
+        void VerifyDocMaterialWritten(object doc, string expectedMat){
+            string cleanExpected = PropCardRow.Clean(expectedMat);
+            string err = Attempt("回读核验内存文档材料", () => {
+                bool hasMmProp;
+                string mmMat = DocMechanicalMaterial(doc, out hasMmProp);
+                if (hasMmProp) {
+                    if (!string.Equals(mmMat ?? "", cleanExpected, StringComparison.Ordinal)) {
+                        return "材料(实际=" + (mmMat ?? "") + ", 期望=" + cleanExpected + ")";
+                    }
+                    if (app != null) {
+                        try {
+                            var mt = (F.MatTable)app.GetMaterialTable();
+                            if (mt != null) {
+                                string cur = "";
+                                mt.GetCurrentMaterialName(doc, out cur);
+                                cur = PropCardRow.Clean(cur);
+                                if (!string.Equals(cur, cleanExpected, StringComparison.Ordinal)) {
+                                    return "材料表(实际=" + cur + ", 期望=" + cleanExpected + ")";
+                                }
+                            }
+                        } catch { }
+                    }
+                    return "";
+                }
+                var custom = DocCustom(doc);
+                var at = DocNames(custom);
+                int matchedKeys = 0;
+                foreach (var kv in at) {
+                    if (!IsCustomMaterialKey(kv.Key)) continue;
+                    matchedKeys++;
+                    string val = PropCardRow.Clean(Convert.ToString(custom.Item(kv.Value).get_Value()));
+                    if (!string.Equals(val, cleanExpected, StringComparison.Ordinal)) {
+                        return kv.Key + "(实际=" + val + ", 期望=" + cleanExpected + ")";
+                    }
+                }
+                if (matchedKeys == 0) return "材料(缺失, 期望=" + cleanExpected + ")";
+                return "";
+            });
+            if (!string.IsNullOrEmpty(err)) {
+                throw new InvalidOperationException("内存材料回读不一致：" + err);
+            }
+        }
+
+        static object FindFilePropertySet(object sets, string setName){
+            int count = Convert.ToInt32(Late.Get(sets, "Count"));
+            for (int i = 0; i < count; i++) {
+                try {
+                    object set = Late.Get(sets, "Item", i);
+                    string name = Convert.ToString(Late.Get(set, "Name"));
+                    if (string.Equals(name, setName, StringComparison.OrdinalIgnoreCase)) return set;
+                } catch { }
+            }
+            return null;
+        }
+
+        static int FindFileMaterialPropIndex(object mm){
+            int count = Convert.ToInt32(Late.Get(mm, "Count"));
+            for (int i = 0; i < count; i++) {
+                try {
+                    string name = Convert.ToString(Late.Get(Late.Get(mm, "Item", i), "Name"));
+                    if (string.Equals(name, "Material", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(name, "材料", StringComparison.Ordinal)) {
+                        return i;
+                    }
+                } catch { }
+            }
+            return -1;
+        }
+
+        static string ReadFileMaterialFromSets(object sets, out bool hasMechanicalMaterialProp){
+            hasMechanicalMaterialProp = false;
+            object mm = FindFilePropertySet(sets, "MechanicalModeling");
+            if (mm != null) {
+                int idx = FindFileMaterialPropIndex(mm);
+                if (idx >= 0) {
+                    hasMechanicalMaterialProp = true;
+                    try { return PropCardRow.Clean(Convert.ToString(Late.Get(Late.Get(mm, "Item", idx), "Value"))); } catch { }
+                }
+            }
+            return "";
+        }
+
+        static void WriteClosedFileMaterialOnSets(object setsFile, string expectedMat){
+            object mm = FindFilePropertySet(setsFile, "MechanicalModeling");
+            if (mm != null) {
+                int idx = FindFileMaterialPropIndex(mm);
+                if (idx >= 0) {
+                    object prop = Late.Get(mm, "Item", idx);
+                    Late.Set(prop, "Value", expectedMat ?? "");
+                    try { Late.Call(mm, "Save"); } catch { }
+                    return;
+                }
+            }
+            // 无 MechanicalModeling 材料槽位的旧模板（如 GB 公制装配.asm）退回同步全部已有 Custom「材料」/「Material」键或新建「材料」
+            object customFile = Late.Get(setsFile, "Item", "Custom");
+            var fallbackWrites = BuildFallbackCustomMaterialWrites(FileNames(customFile).Keys, expectedMat ?? "");
+            var owMat = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < fallbackWrites.Count; i++) owMat.Add(fallbackWrites[i].Key);
+            PutFile(customFile, fallbackWrites, owMat);
+            try { Late.Call(customFile, "Save"); } catch { }
+        }
+
+        static void TryVerifyClosedFilePersistedIfReadable(
+            string path,
+            List<KeyValuePair<string, string>> writes,
+            HashSet<string> overwriteKeys,
+            bool writeMaterial,
+            string expectedMat){
+            object sets = null;
+            try {
+                sets = NewFileProperties();
+                try {
+                    Late.Call(sets, "Open", path, true);
+                } catch {
+                    // 外部进程遇 DLP 透明加密文件无法经 FileProperties 打开时跳过 OLE 回读核验（已通过天工进程内 Save + !Dirty + 保存后回读核验）
+                    return;
+                }
+                VerifyClosedFileSets(sets, writes, overwriteKeys, writeMaterial, expectedMat);
+            } finally {
+                Close(sets);
+            }
+        }
+
+        static void VerifyClosedFilePersisted(
+            string path,
+            List<KeyValuePair<string, string>> writes,
+            HashSet<string> overwriteKeys,
+            bool writeMaterial,
+            string expectedMat){
+            object sets = null;
+            try {
+                sets = NewFileProperties();
+                Late.Call(sets, "Open", path, true);
+                VerifyClosedFileSets(sets, writes, overwriteKeys, writeMaterial, expectedMat);
+            } finally {
+                Close(sets);
+            }
+        }
+
+        static void VerifyClosedFileSets(
+            object sets,
+            List<KeyValuePair<string, string>> writes,
+            HashSet<string> overwriteKeys,
+            bool writeMaterial,
+            string expectedMat){
+            if (writes != null && writes.Count > 0) {
+                object custom = Late.Get(sets, "Item", "Custom");
+                VerifyFileWritten(custom, writes, overwriteKeys);
+            }
+            if (writeMaterial) {
+                string cleanExp = PropCardRow.Clean(expectedMat);
+                bool hasMmProp;
+                string actual = ReadFileMaterialFromSets(sets, out hasMmProp);
+                if (hasMmProp) {
+                    if (!string.Equals(actual ?? "", cleanExp, StringComparison.Ordinal)) {
+                        throw new InvalidOperationException("磁盘材料存盘后回读不一致：材料(实际=" + (actual ?? "") + ", 期望=" + cleanExp + ")");
+                    }
+                } else {
+                    object custom = FindFilePropertySet(sets, "Custom");
+                    if (custom == null) {
+                        throw new InvalidOperationException("磁盘材料存盘后回读不一致：缺少 Custom 属性集(期望=" + cleanExp + ")");
+                    }
+                    var at = FileNames(custom);
+                    int matchedKeys = 0;
+                    foreach (var kv in at) {
+                        if (!IsCustomMaterialKey(kv.Key)) continue;
+                        matchedKeys++;
+                        string val = PropCardRow.Clean(Convert.ToString(Late.Get(Late.Get(custom, "Item", kv.Value), "Value")));
+                        if (!string.Equals(val, cleanExp, StringComparison.Ordinal)) {
+                            throw new InvalidOperationException("磁盘材料存盘后回读不一致：" + kv.Key + "(实际=" + val + ", 期望=" + cleanExp + ")");
+                        }
+                    }
+                    if (matchedKeys == 0) {
+                        throw new InvalidOperationException("磁盘材料存盘后回读不一致：材料(缺失, 期望=" + cleanExp + ")");
+                    }
+                }
+            }
         }
 
         static HashSet<string> NormalizeOverwriteSet(ICollection<string> overwriteKeys){
@@ -673,19 +1282,33 @@ namespace TianGongCadSuite {
             } catch { return false; }
         }
 
-        bool TryAutoSaveOpenDoc(object doc, string path){
+        bool TryAutoSaveOpenDoc(object doc, string path, bool isDirectTopDoc){
             if (!IsAutoSavableOpenDoc(doc)) return false;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
             try {
                 if ((File.GetAttributes(path) & FileAttributes.ReadOnly) != 0) return false;
             } catch { return false; }
-            if (SafeBoolProp(doc, "ReadOnly") || SafeBoolProp(doc, "InPlaceActivated")) return false;
-            bool oldAlerts = true, alertsChanged = false;
+            if (SafeBoolProp(doc, "InPlaceActivated")) return false;
+            // 天工对装配体下挂的 OccurrenceDocument / 工程图引用的 ModelDocument 默认返回 COM ReadOnly=true（即使磁盘文件可写），
+            // 仅对用户显式只读打开的顶层文档尊重 COM ReadOnly。
+            if (isDirectTopDoc && SafeBoolProp(doc, "ReadOnly")) return false;
+
+            if (TrySaveDocOnce(doc, path, "保存已打开文档")) return true;
+
+            // 天工 2025 实测：对装配子件（OccurrenceDocument）或工程图引用模型调用 MatTable.ApplyMaterialToDoc 后，
+            // 文档仍保持 COM ReadOnly=true，直接调 doc.Save() 会抛 E_FAIL（.par）/ E_POINTER（.psm）。
+            // 静默经 app.Documents.Open(path) 将同一内存实例提权为可写（ReadOnly=false）→ Save() → Close(false) 仅关掉临时视图，
+            // 既能真正落盘并保持 %TSD-Header-###% 加密头，又不关闭外层装配/工程图，会话结束时自动恢复原活动文档焦点。
+            if (!isDirectTopDoc && app != null) {
+                return TryPromoteAndSaveLoadedDoc(path);
+            }
+            return false;
+        }
+
+        bool TrySaveDocOnce(object doc, string path, string label){
+            EnsureSessionAlertsSuppressed();
             try {
-                if (app != null) {
-                    try { oldAlerts = app.DisplayAlerts; app.DisplayAlerts = false; alertsChanged = true; } catch { }
-                }
-                Attempt("保存已打开文档", () => {
+                Attempt(label, () => {
                     doc.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, doc, null);
                     return true;
                 });
@@ -696,8 +1319,43 @@ namespace TianGongCadSuite {
             } catch (Exception e) {
                 Log.Write("PropCardAutoSave " + path, e);
                 return false;
+            }
+        }
+
+        bool TryPromoteAndSaveLoadedDoc(string path){
+            if (app == null || string.IsNullOrEmpty(path)) return false;
+            bool wasAlreadyDirect = IsPathOpenInDocuments(path);
+            EnsureSessionUiSuppressed();
+            sessionNeedsFocusRestore = true;
+            object promoted = null;
+            try {
+                promoted = Attempt("提权打开装配子件以保存材料", () => app.Documents.Open(path));
+                Idle();
+                if (promoted == null) return false;
+                if (SafeBoolProp(promoted, "ReadOnly")) {
+                    Log.Write("PropCardPromoteReadOnly " + path, "提权打开后仍为 ReadOnly=true");
+                    return false;
+                }
+                Attempt("保存提权后的装配子件", () => {
+                    promoted.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, promoted, null);
+                    return true;
+                });
+                Idle();
+                bool stillDirty = SafeBoolProp(promoted, "Dirty");
+                if (stillDirty) Log.Write("PropCardPromoteDirty " + path, "提权 Save() 后仍为 Dirty=true");
+                return !stillDirty;
+            } catch (Exception e) {
+                Log.Write("PropCardPromoteSave " + path, e);
+                return false;
             } finally {
-                if (alertsChanged && app != null) { try { app.DisplayAlerts = oldAlerts; } catch { } }
+                if (promoted != null && !wasAlreadyDirect) {
+                    try {
+                        Attempt("关闭提权临时视图", () => { ((F.SolidEdgeDocument)promoted).Close(false); return true; });
+                    } catch (Exception exClose) {
+                        Log.Write("PropCardPromoteClose " + path, exClose);
+                    }
+                    Idle();
+                }
             }
         }
 
@@ -714,39 +1372,88 @@ namespace TianGongCadSuite {
             return DocPropertySets(doc).Item("Custom");
         }
 
-        // 从内存文档安全读取材料（1-based 枚举，避免按名取不存在属性导致原生异常）
-        static string DocMaterial(object doc){
-            try {
-                var sets = (F.PropertySets)doc.GetType().InvokeMember("Properties", BindingFlags.GetProperty, null, doc, null);
-                for (int s = 1; s <= sets.Count; s++) {
+        static F.Properties FindDocPropertySet(F.PropertySets sets, string setName){
+            if (sets == null) return null;
+            for (int s = 1; s <= sets.Count; s++) {
+                try {
                     var set = sets.Item(s);
-                    string sname = ""; try { sname = set.Name; } catch { }
-                    if (!string.Equals(sname, "MechanicalModeling", StringComparison.OrdinalIgnoreCase)) continue;
-                    for (int j = 1; j <= set.Count; j++) {
-                        try {
-                            var p = set.Item(j);
-                            if (string.Equals(p.Name, "Material", StringComparison.OrdinalIgnoreCase)
-                                || string.Equals(p.Name, "材料", StringComparison.Ordinal)) {
-                                string v = (Convert.ToString(p.get_Value()) ?? "").Trim();
-                                if (v.Length > 0) return v;
-                            }
-                        } catch { }
+                    if (string.Equals(set.Name, setName, StringComparison.OrdinalIgnoreCase)) return set;
+                } catch { }
+            }
+            return null;
+        }
+
+        static int FindDocMaterialPropIndex(object doc, F.Properties mm){
+            if (mm == null) return -1;
+            for (int j = 1; j <= mm.Count; j++) {
+                try {
+                    var p = mm.Item(j);
+                    if (string.Equals(p.Name, "Material", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(p.Name, "材料", StringComparison.Ordinal)) {
+                        return j;
+                    }
+                } catch { }
+            }
+            // 天工实测：已打开的 .asm 执行 ApplyMaterialToDoc 后，MechanicalModeling[1].Name 在内存中会变为空串，槽位仍对应材料
+            if (doc is A.AssemblyDocument && mm.Count >= 1) {
+                try {
+                    if (string.IsNullOrEmpty(mm.Item(1).Name)) return 1;
+                } catch { }
+            }
+            return -1;
+        }
+
+        string DocMechanicalMaterial(object doc, out bool hasMechanicalMaterialProp){
+            hasMechanicalMaterialProp = false;
+            try {
+                var sets = DocPropertySets(doc);
+                var mm = FindDocPropertySet(sets, "MechanicalModeling");
+                if (mm != null) {
+                    int idx = FindDocMaterialPropIndex(doc, mm);
+                    if (idx >= 1) {
+                        hasMechanicalMaterialProp = true;
+                        string v = PropCardRow.Clean(Convert.ToString(mm.Item(idx).get_Value()));
+                        if (v.Length > 0) return v;
                     }
                 }
             } catch { }
             return "";
         }
 
+        // 从内存文档安全读取材料（1-based 枚举，避免按名取不存在属性导致原生异常）
+        string DocMaterial(object doc, out bool hasMechanicalMaterialProp){
+            string v = DocMechanicalMaterial(doc, out hasMechanicalMaterialProp);
+            if (v.Length > 0) return v;
+            if (app != null && doc != null) {
+                try {
+                    var mt = (F.MatTable)app.GetMaterialTable();
+                    if (mt != null) {
+                        string cur = "";
+                        mt.GetCurrentMaterialName(doc, out cur);
+                        cur = PropCardRow.Clean(cur);
+                        if (cur.Length > 0) {
+                            hasMechanicalMaterialProp = true;
+                            return cur;
+                        }
+                    }
+                } catch { }
+            }
+            return "";
+        }
+
         void EnsureOpenedIndex(){
             if (opened != null) return;
             opened = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            directOpenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (app == null) return;
             try {
                 Attempt("枚举已打开文档", () => {
                     var docs = app.Documents;
                     for (int i = 1; i <= docs.Count; i++) {
                         object d = docs.Item(i);
-                        Remember(FullName(d), d);
+                        string fn = FullName(d);
+                        Remember(fn, d);
+                        if (!string.IsNullOrEmpty(fn)) directOpenPaths.Add(Key(fn));
                         var dft = d as SolidEdgeDraft.DraftDocument;
                         if (dft != null) RememberDraftLinks(dft);
                     }
@@ -817,11 +1524,20 @@ namespace TianGongCadSuite {
         // 文件在不在 CAD 内存里：打开着的文档、打开着的工程图引用的模型、当前装配及所有已打开装配里引用它的实例
         // （加密文件在内存里时属性组件写不进去，只能写内存里那份 —— 工程图引用的零件就是这样，0.8.0 现场）
         object LoadedDocument(string path){
+            bool ignored;
+            return LoadedDocument(path, out ignored);
+        }
+
+        object LoadedDocument(string path, out bool isDirectTopDoc){
+            isDirectTopDoc = false;
             if (app == null) return null;
             string k = Key(path);
             EnsureOpenedIndex();
             object hit;
-            if (opened.TryGetValue(k, out hit) && IsDocAlive(hit)) return hit;
+            if (opened.TryGetValue(k, out hit) && IsDocAlive(hit)) {
+                isDirectTopDoc = directOpenPaths != null && directOpenPaths.Contains(k);
+                return hit;
+            }
             A.Occurrence o;
             if (occurrences.TryGetValue(k, out o)) {
                 try { var oc = o; object d = Attempt("取当前装配实例文档", () => oc.OccurrenceDocument); if (d != null) return d; } catch { }

@@ -291,13 +291,19 @@ namespace TianGongCadSuite {
             var modelFiles = BomRules.ScanFolderModels(folder, recursive);
             string topProject = BomRules.PickTopProject(modelFiles);
 
+            var directOpenDocs = SnapshotDirectOpenDocs();
+            Dictionary<string, A.Occurrence> openAsmOccs = null;
             for (int i = 0; i < modelFiles.Count; i++) {
                 string f = modelFiles[i];
                 if (pulse != null) pulse("扫描文件夹 " + (i + 1) + "/" + modelFiles.Count + "：" + Path.GetFileName(f));
                 string dft = BomRules.PairDraftPath(f);
                 string why;
                 bool selected = BomRules.IsCustomBomPart(f, topProject, dft.Length > 0, out why);
-                var it = BuildItem(f, dft, 1, selected, why, null);
+                object loadedDoc;
+                directOpenDocs.TryGetValue(NormalizeFullPath(f), out loadedDoc);
+                string pathCopy = f;
+                Func<object> lazyDoc = app != null ? (Func<object>)(() => FindOpenAsmOccurrenceDoc(pathCopy, ref openAsmOccs)) : null;
+                var it = BuildItem(f, dft, 1, selected, why, loadedDoc, lazyDoc);
                 it.SubFolder = BomRules.RelativeSubFolder(folder, f);
                 ApplyAutoCategory(it);
                 items.Add(it);
@@ -315,6 +321,8 @@ namespace TianGongCadSuite {
             var items = new List<BomItem>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var list = (paths ?? new string[0]).ToList();
+            var directOpenDocs = SnapshotDirectOpenDocs();
+            Dictionary<string, A.Occurrence> openAsmOccs = null;
             for (int i = 0; i < list.Count; i++) {
                 string raw = list[i];
                 if (string.IsNullOrEmpty(raw) || !File.Exists(raw)) continue;
@@ -333,7 +341,11 @@ namespace TianGongCadSuite {
                 try { model = Path.GetFullPath(model); } catch { }
                 if (!seen.Add(model)) continue;
                 if (pulse != null) pulse("读取文件 " + (i + 1) + "/" + list.Count + "：" + Path.GetFileName(model));
-                var it = BuildItem(model, dft, 1, !draftOnly, draftOnly ? "独立工程图（仅改名）" : "", null);
+                object loadedDoc = null;
+                if (!draftOnly) directOpenDocs.TryGetValue(model, out loadedDoc);
+                string modelCopy = model;
+                Func<object> lazyDoc = (!draftOnly && app != null) ? (Func<object>)(() => FindOpenAsmOccurrenceDoc(modelCopy, ref openAsmOccs)) : null;
+                var it = BuildItem(model, dft, 1, !draftOnly, draftOnly ? "独立工程图（仅改名）" : "", loadedDoc, lazyDoc);
                 if (!draftOnly) ApplyAutoCategory(it);
                 items.Add(it);
             }
@@ -356,7 +368,10 @@ namespace TianGongCadSuite {
             if (string.IsNullOrWhiteSpace(item.DrawingNo)) item.DrawingNo = Path.GetFileNameWithoutExtension(modelPath ?? "");
             if (string.IsNullOrWhiteSpace(item.PartName)) item.PartName = item.DrawingNo;
             if (item.PropQuantity > 0) item.Quantity = item.PropQuantity;
-            item.BaselineMaterial = item.Material ?? "";
+            if (!item.BaselineMaterialLoaded) {
+                item.BaselineMaterial = item.Material ?? "";
+                item.BaselineMaterialLoaded = true;
+            }
             item.BaselineChangeReason = item.ChangeReason ?? "正常设计";
             item.BaselineRemark = item.Remark ?? "";
             item.BaselineCode = item.Code ?? "";
@@ -368,21 +383,25 @@ namespace TianGongCadSuite {
             if (item == null || string.IsNullOrEmpty(item.ModelPath)) return;
             var custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string material = "", summaryAuthor = "";
+            bool hasMmSlot = false;
 
             object sets = null;
             bool ok = false;
-            // 若该文件已作为打开文档或已加载子装配在 CAD 内存中，优先读内存实时属性，避免读到未 Ctrl+S 保存的旧磁盘值
-            object openDoc = loadedDoc ?? FindOpenDoc(item.ModelPath);
+            // 若该文件已作为打开文档、打开工程图引用的模型或已加载子装配在 CAD 内存中，优先读内存实时属性，避免读到未 Ctrl+S 保存的旧磁盘值
+            object openDoc = loadedDoc ?? FindDirectOrDraftOpenDoc(item.ModelPath);
             if (openDoc != null) {
                 try {
                     string m = "", auth = "";
-                    Attempt("读文档属性", () => { custom.Clear(); m = ""; auth = ""; ReadDocProps(openDoc, custom, ref m, ref auth); return true; });
+                    bool mmFlag = false;
+                    Attempt("读文档属性", () => { custom.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(openDoc, custom, ref m, out mmFlag, ref auth); return true; });
                     material = m;
+                    hasMmSlot = mmFlag;
                     summaryAuthor = auth;
                     ok = true;
                 } catch {
                     custom.Clear();
                     material = "";
+                    hasMmSlot = false;
                     summaryAuthor = "";
                 }
             }
@@ -391,19 +410,20 @@ namespace TianGongCadSuite {
                     sets = Activator.CreateInstance(Type.GetTypeFromProgID("SolidEdge.FileProperties"));
                     LateCall(sets, "Open", item.ModelPath, true);
                     ReadFilePropsSet(sets, "Custom", custom);
-                    material = ReadFilePropSingle(sets, "MechanicalModeling", "Material");
-                    if (material.Length == 0) material = ReadFilePropSingle(sets, "MechanicalModeling", "材料");
+                    material = ReadFileMechanicalMaterial(sets, out hasMmSlot);
                     summaryAuthor = ReadFilePropSingle(sets, "SummaryInformation", "作者");
                     if (summaryAuthor.Length == 0) summaryAuthor = ReadFilePropSingle(sets, "SummaryInformation", "Author");
                     ok = true;
                 } catch (Exception e) {
-                    // 文件被天工占用（如 STG_E_SHAREVIOLATION）时回退读装配内存实例文档，防止误标读取失败导致整行无法写属性
+                    // 文件被天工占用（如加密件在已打开装配里被加载导致共享违例 / 属性名称无效）时回退读装配内存实例文档，防止误标读取失败导致整行无法写属性
                     object fallbackDoc = lazyDocFallback != null ? lazyDocFallback() : null;
                     if (fallbackDoc != null) {
                         try {
                             string m = "", auth = "";
-                            Attempt("回退读文档属性", () => { custom.Clear(); m = ""; auth = ""; ReadDocProps(fallbackDoc, custom, ref m, ref auth); return true; });
+                            bool mmFlag = false;
+                            Attempt("回退读文档属性", () => { custom.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(fallbackDoc, custom, ref m, out mmFlag, ref auth); return true; });
                             material = m;
+                            hasMmSlot = mmFlag;
                             summaryAuthor = auth;
                             ok = true;
                         } catch (Exception e2) {
@@ -421,6 +441,12 @@ namespace TianGongCadSuite {
 
             if (!ok) return;
 
+            ApplyReadPropertiesToItem(item, custom, material, hasMmSlot, summaryAuthor);
+        }
+
+        void ApplyReadPropertiesToItem(BomItem item, Dictionary<string, string> custom, string material, bool hasMmSlot, string summaryAuthor) {
+            item.ReadProblem = "";
+            item.HasMechanicalMaterialSlot = hasMmSlot;
             item.RawCustomProps.Clear();
             foreach (var kv in custom) item.RawCustomProps[kv.Key] = kv.Value ?? "";
 
@@ -430,8 +456,17 @@ namespace TianGongCadSuite {
             string dno = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "图号", "零件图号", "代号" }, hostPropCardFields));
             if (dno.Length > 0) item.DrawingNo = dno;
 
-            string mat = material.Length > 0 ? material : FirstNonEmpty(custom, "材料", "Material");
-            if (mat.Length > 0) item.Material = mat;
+            // 当文件具备 MechanicalModeling 材料槽位（.par / .psm / SK装配.asm）且该槽位为空、仅 Custom「材料」非空时：
+            // 表格展示与清单导出可回退显示 Custom 材料，但 BaselineMaterial 保留真实空的 CAD 槽位基线，
+            // 使工作台标记 IsMaterialUnsynced=true，在「写入属性」或重填同名材料时能补写进天工零件材质。
+            // 真正缺少 MechanicalModeling 槽位的旧模板（如 GB 公制装配.asm）则仍以 Custom 作为权威材料。
+            string mmMat = (material ?? "").Trim();
+            string customMat = FirstNonEmpty(custom, "材料", "Material");
+            string displayMat = mmMat.Length > 0 ? mmMat : customMat;
+            string baselineMat = hasMmSlot ? mmMat : displayMat;
+            item.Material = displayMat;
+            item.BaselineMaterial = baselineMat;
+            item.BaselineMaterialLoaded = true;
 
             string qtyText = FirstNonEmpty(custom, "数量");
             int q;
@@ -505,20 +540,29 @@ namespace TianGongCadSuite {
         }
 
         public bool TryReadOpenDocRawProps(object doc, out Dictionary<string, string> custom, out string material, out string summaryAuthor) {
+            bool ignoredMm;
+            return TryReadOpenDocRawProps(doc, out custom, out material, out ignoredMm, out summaryAuthor);
+        }
+
+        public bool TryReadOpenDocRawProps(object doc, out Dictionary<string, string> custom, out string material, out bool hasMechanicalMaterialSlot, out string summaryAuthor) {
             custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             material = "";
+            hasMechanicalMaterialSlot = false;
             summaryAuthor = "";
             if (doc == null) return false;
             try {
                 var c = custom;
                 string m = "", auth = "";
-                Attempt("读打开文档最新属性", () => { c.Clear(); m = ""; auth = ""; ReadDocProps(doc, c, ref m, ref auth); return true; });
+                bool mmFlag = false;
+                Attempt("读打开文档最新属性", () => { c.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(doc, c, ref m, out mmFlag, ref auth); return true; });
                 material = m;
+                hasMechanicalMaterialSlot = mmFlag;
                 summaryAuthor = IsGenericUser(auth) ? "" : auth;
                 return true;
             } catch {
                 custom.Clear();
                 material = "";
+                hasMechanicalMaterialSlot = false;
                 summaryAuthor = "";
                 return false;
             }
@@ -527,8 +571,15 @@ namespace TianGongCadSuite {
         // 手动「刷新属性」：优先读内存文档（含直接打开文档及可选的装配实例内存文档），否则读磁盘 FileProperties
         public bool ReadFreshRawProps(string modelPath, IDictionary<string, object> directOpenDocs, Func<object> lazyDocFallback,
             out Dictionary<string, string> custom, out string material, out string summaryAuthor, out string readProblem) {
+            bool ignoredMm;
+            return ReadFreshRawProps(modelPath, directOpenDocs, lazyDocFallback, out custom, out material, out ignoredMm, out summaryAuthor, out readProblem);
+        }
+
+        public bool ReadFreshRawProps(string modelPath, IDictionary<string, object> directOpenDocs, Func<object> lazyDocFallback,
+            out Dictionary<string, string> custom, out string material, out bool hasMechanicalMaterialSlot, out string summaryAuthor, out string readProblem) {
             custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             material = "";
+            hasMechanicalMaterialSlot = false;
             summaryAuthor = "";
             readProblem = "";
             if (string.IsNullOrEmpty(modelPath)) return false;
@@ -537,8 +588,8 @@ namespace TianGongCadSuite {
             try { key = Path.GetFullPath(modelPath); } catch { }
             object openDoc = null;
             if (directOpenDocs != null) directOpenDocs.TryGetValue(key, out openDoc);
-            if (openDoc == null) openDoc = FindOpenDoc(key);
-            if (openDoc != null && TryReadOpenDocRawProps(openDoc, out custom, out material, out summaryAuthor)) {
+            if (openDoc == null) openDoc = FindDirectOrDraftOpenDoc(key);
+            if (openDoc != null && TryReadOpenDocRawProps(openDoc, out custom, out material, out hasMechanicalMaterialSlot, out summaryAuthor)) {
                 return true;
             }
 
@@ -547,15 +598,14 @@ namespace TianGongCadSuite {
                 sets = Activator.CreateInstance(Type.GetTypeFromProgID("SolidEdge.FileProperties"));
                 LateCall(sets, "Open", modelPath, true);
                 ReadFilePropsSet(sets, "Custom", custom);
-                material = ReadFilePropSingle(sets, "MechanicalModeling", "Material");
-                if (material.Length == 0) material = ReadFilePropSingle(sets, "MechanicalModeling", "材料");
+                material = ReadFileMechanicalMaterial(sets, out hasMechanicalMaterialSlot);
                 string auth = ReadFilePropSingle(sets, "SummaryInformation", "作者");
                 if (auth.Length == 0) auth = ReadFilePropSingle(sets, "SummaryInformation", "Author");
                 summaryAuthor = IsGenericUser(auth) ? "" : auth;
                 return true;
             } catch (Exception e) {
                 object fb = lazyDocFallback != null ? lazyDocFallback() : null;
-                if (fb != null && TryReadOpenDocRawProps(fb, out custom, out material, out summaryAuthor)) {
+                if (fb != null && TryReadOpenDocRawProps(fb, out custom, out material, out hasMechanicalMaterialSlot, out summaryAuthor)) {
                     return true;
                 }
                 readProblem = "读属性失败：" + UnwrapMsg(e);
@@ -567,6 +617,14 @@ namespace TianGongCadSuite {
 
         // 批量读取选中零件的真实外形尺寸和质量（用于八大类准确判别）
         public int LoadMetricsForItems(IList<BomItem> items, Action<string> pulse, Func<bool> shouldStop) {
+            return LoadMetricsForItems(items, pulse, shouldStop, null);
+        }
+
+        public int LoadMetricsForItems(
+            IList<BomItem> items,
+            Action<string> pulse,
+            Func<bool> shouldStop,
+            Action<BomItem, Dictionary<string, string>, string, bool, string> onPropsRead) {
             if (app == null || items == null) return 0;
             int loaded = 0;
             bool oldAlerts = true;
@@ -593,16 +651,23 @@ namespace TianGongCadSuite {
                             opened = doc != null;
                         }
                         if (doc != null) {
-                            // 顺便补读之前可能读不到的属性
+                            // 顺便补读之前可能读不到的属性（通过 onPropsRead 统一合并进 WorkbenchRow.Prop，避免只改 BomItem 造成 CanWriteProps/BaselineMaterial 脱节）
                             if (string.IsNullOrEmpty(item.Material) || item.ReadProblem.Length > 0) {
                                 var custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                                 string m = "", auth = "";
+                                bool hasMmSlot = false;
                                 try {
-                                    ReadDocProps(doc, custom, ref m, ref auth);
-                                    if (string.IsNullOrEmpty(item.Material) && m.Length > 0) item.Material = m;
-                                    string pn = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "零件名称", "零件名" }, hostPropCardFields));
-                                    if (pn.Length > 0 && item.PartName == item.DrawingNo) item.PartName = pn;
-                                    item.ReadProblem = "";
+                                    Attempt("补读打开文档属性", () => {
+                                        custom.Clear(); m = ""; auth = ""; hasMmSlot = false;
+                                        ReadDocPropsWithHost(doc, custom, ref m, out hasMmSlot, ref auth);
+                                        return true;
+                                    });
+                                    string cleanAuth = IsGenericUser(auth) ? "" : auth;
+                                    if (onPropsRead != null) {
+                                        onPropsRead(item, custom, m, hasMmSlot, cleanAuth);
+                                    } else {
+                                        ApplyMetricsFallbackProps(item, custom, m, hasMmSlot, cleanAuth);
+                                    }
                                 } catch { }
                             }
                             if (TryReadOpenMetrics(doc, item)) loaded++;
@@ -618,6 +683,33 @@ namespace TianGongCadSuite {
                 try { app.DisplayAlerts = oldAlerts; } catch { }
             }
             return loaded;
+        }
+
+        void ApplyMetricsFallbackProps(BomItem item, Dictionary<string, string> custom, string material, bool hasMmSlot, string summaryAuthor) {
+            if (item == null || custom == null) return;
+            if (item.ReadProblem.Length > 0) {
+                ApplyReadPropertiesToItem(item, custom, material, hasMmSlot, summaryAuthor);
+                if (string.IsNullOrWhiteSpace(item.DrawingNo)) item.DrawingNo = Path.GetFileNameWithoutExtension(item.ModelPath ?? "");
+                if (string.IsNullOrWhiteSpace(item.PartName)) item.PartName = item.DrawingNo;
+                if (item.PropQuantity > 0) item.Quantity = item.PropQuantity;
+                return;
+            }
+            item.HasMechanicalMaterialSlot = hasMmSlot;
+            if (item.RawCustomProps.Count == 0 && custom.Count > 0) {
+                foreach (var kv in custom) item.RawCustomProps[kv.Key] = kv.Value ?? "";
+            }
+            string mmMat = (material ?? "").Trim();
+            string customMat = FirstNonEmpty(custom, "材料", "Material");
+            string displayMat = mmMat.Length > 0 ? mmMat : customMat;
+            string baselineMat = hasMmSlot ? mmMat : displayMat;
+            bool userClearedPreviouslyLoadedMat = item.BaselineMaterialLoaded && !string.IsNullOrEmpty(item.BaselineMaterial);
+            if (!userClearedPreviouslyLoadedMat && string.IsNullOrEmpty(item.Material) && displayMat.Length > 0) {
+                item.Material = displayMat;
+            }
+            item.BaselineMaterial = baselineMat;
+            item.BaselineMaterialLoaded = true;
+            string pn = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "零件名称", "零件名" }, hostPropCardFields));
+            if (pn.Length > 0 && item.PartName == item.DrawingNo) item.PartName = pn;
         }
 
         static bool TryReadOpenMetrics(object doc, BomItem item) {
@@ -1240,16 +1332,134 @@ namespace TianGongCadSuite {
             }
         }
 
+        static string NormalizeFullPath(string path) {
+            if (string.IsNullOrEmpty(path)) return "";
+            try { return Path.GetFullPath(path); } catch { return path; }
+        }
+
+        object FindOpenAsmOccurrenceDoc(string path, ref Dictionary<string, A.Occurrence> occMap) {
+            if (app == null || string.IsNullOrEmpty(path)) return null;
+            if (occMap == null) {
+                occMap = new Dictionary<string, A.Occurrence>(StringComparer.OrdinalIgnoreCase);
+                var seenAsms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in SnapshotDirectOpenDocs()) {
+                    var asm = kv.Value as A.AssemblyDocument;
+                    if (asm != null && seenAsms.Add(kv.Key)) {
+                        WalkOpenAsmOccurrencesForFallback(asm, occMap, seenAsms, 0);
+                    }
+                }
+            }
+            A.Occurrence occ;
+            if (!occMap.TryGetValue(NormalizeFullPath(path), out occ) || occ == null) return null;
+            try { var oc = occ; return Attempt("回退读打开装配实例文档", () => oc.OccurrenceDocument); } catch { return null; }
+        }
+
+        void WalkOpenAsmOccurrencesForFallback(A.AssemblyDocument asm, Dictionary<string, A.Occurrence> target, HashSet<string> seenAsms, int depth) {
+            if (asm == null || depth > 8) return;
+            try {
+                foreach (A.Occurrence o in asm.Occurrences) {
+                    string file = null;
+                    try { file = o.OccurrenceFileName; } catch { }
+                    if (string.IsNullOrEmpty(file)) continue;
+                    string k = NormalizeFullPath(file);
+                    if (!target.ContainsKey(k)) target[k] = o;
+                    bool sub = false;
+                    try { sub = o.Subassembly; } catch { }
+                    if (sub && seenAsms.Add(k)) {
+                        try {
+                            var oc = o;
+                            var child = Attempt("读打开装配的子装配", () => oc.OccurrenceDocument) as A.AssemblyDocument;
+                            if (child != null) WalkOpenAsmOccurrencesForFallback(child, target, seenAsms, depth + 1);
+                        } catch { }
+                    }
+                }
+            } catch { }
+        }
+
         object FindOpenDoc(string path) {
             if (app == null || string.IsNullOrEmpty(path)) return null;
+            string target = NormalizeFullPath(path);
             try {
                 var docs = app.Documents;
                 for (int i = 1; i <= docs.Count; i++) {
                     object d = docs.Item(i);
-                    if (string.Equals(SafeFullName(d), path, StringComparison.OrdinalIgnoreCase)) return d;
+                    if (string.Equals(NormalizeFullPath(SafeFullName(d)), target, StringComparison.OrdinalIgnoreCase)) return d;
                 }
             } catch { }
             return null;
+        }
+
+        object FindDirectOrDraftOpenDoc(string path) {
+            if (app == null || string.IsNullOrEmpty(path)) return null;
+            string target = NormalizeFullPath(path);
+            try {
+                var docs = app.Documents;
+                for (int i = 1; i <= docs.Count; i++) {
+                    object d = docs.Item(i);
+                    if (string.Equals(NormalizeFullPath(SafeFullName(d)), target, StringComparison.OrdinalIgnoreCase)) return d;
+                    var dft = d as D.DraftDocument;
+                    if (dft != null) {
+                        try {
+                            var links = dft.ModelLinks;
+                            for (int k = 1; k <= links.Count; k++) {
+                                var lk = links.Item(k);
+                                string lf = ""; try { lf = lk.FileName; } catch { }
+                                if (string.IsNullOrEmpty(lf)) continue;
+                                if (string.Equals(NormalizeFullPath(lf), target, StringComparison.OrdinalIgnoreCase)) {
+                                    object md = null; try { md = lk.ModelDocument; } catch { }
+                                    if (md != null) return md;
+                                }
+                            }
+                        } catch { }
+                    }
+                }
+            } catch { }
+            return null;
+        }
+
+        void ReadDocPropsWithHost(object doc, Dictionary<string, string> custom, ref string material, out bool hasMechanicalMaterialSlot, ref string summaryAuthor) {
+            ReadDocProps(doc, custom, ref material, out hasMechanicalMaterialSlot, ref summaryAuthor);
+            if (string.IsNullOrEmpty(material) && app != null && doc != null) {
+                try {
+                    var mt = (F.MatTable)app.GetMaterialTable();
+                    if (mt != null) {
+                        string cur = "";
+                        mt.GetCurrentMaterialName(doc, out cur);
+                        cur = (cur ?? "").Trim();
+                        if (cur.Length > 0) {
+                            material = cur;
+                            hasMechanicalMaterialSlot = true;
+                        }
+                    }
+                } catch { }
+            }
+        }
+
+        static string ReadFileMechanicalMaterial(object sets, out bool hasMechanicalMaterialProp) {
+            hasMechanicalMaterialProp = false;
+            try {
+                int setCount = Convert.ToInt32(LateGet(sets, "Count"));
+                for (int s = 0; s < setCount; s++) {
+                    try {
+                        object set = LateGet(sets, "Item", s);
+                        string sname = Convert.ToString(LateGet(set, "Name"));
+                        if (!string.Equals(sname, "MechanicalModeling", StringComparison.OrdinalIgnoreCase)) continue;
+                        int count = Convert.ToInt32(LateGet(set, "Count"));
+                        for (int i = 0; i < count; i++) {
+                            try {
+                                object p = LateGet(set, "Item", i);
+                                string name = Convert.ToString(LateGet(p, "Name"));
+                                if (string.Equals(name, "Material", StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(name, "材料", StringComparison.Ordinal)) {
+                                    hasMechanicalMaterialProp = true;
+                                    return (Convert.ToString(LateGet(p, "Value")) ?? "").Trim();
+                                }
+                            } catch { }
+                        }
+                    } catch { }
+                }
+            } catch { }
+            return "";
         }
 
         static void ReadFilePropsSet(object sets, string setName, Dictionary<string, string> target) {
@@ -1286,6 +1496,12 @@ namespace TianGongCadSuite {
         }
 
         static void ReadDocProps(object doc, Dictionary<string, string> custom, ref string material, ref string summaryAuthor) {
+            bool ignoredMm;
+            ReadDocProps(doc, custom, ref material, out ignoredMm, ref summaryAuthor);
+        }
+
+        static void ReadDocProps(object doc, Dictionary<string, string> custom, ref string material, out bool hasMechanicalMaterialSlot, ref string summaryAuthor) {
+            hasMechanicalMaterialSlot = false;
             var sets = (F.PropertySets)doc.GetType().InvokeMember("Properties", BindingFlags.GetProperty, null, doc, null);
             for (int s = 1; s <= sets.Count; s++) {
                 var set = sets.Item(s);
@@ -1303,8 +1519,20 @@ namespace TianGongCadSuite {
                         try {
                             var p = set.Item(j);
                             if (string.Equals(p.Name, "Material", StringComparison.OrdinalIgnoreCase) || string.Equals(p.Name, "材料", StringComparison.Ordinal)) {
+                                hasMechanicalMaterialSlot = true;
                                 string val = (Convert.ToString(p.get_Value()) ?? "").Trim();
                                 if (val.Length > 0) material = val;
+                            }
+                        } catch { }
+                    }
+                    // 天工实测：对已打开的 .asm 调用 ApplyMaterialToDoc 后，MechanicalModeling[1].Name 在内存中会变为空串，值即为当前材料
+                    if (!hasMechanicalMaterialSlot && doc is A.AssemblyDocument && set.Count >= 1) {
+                        try {
+                            var p1 = set.Item(1);
+                            if (string.IsNullOrEmpty(p1.Name)) {
+                                hasMechanicalMaterialSlot = true;
+                                string val1 = (Convert.ToString(p1.get_Value()) ?? "").Trim();
+                                if (val1.Length > 0) material = val1;
                             }
                         } catch { }
                     }

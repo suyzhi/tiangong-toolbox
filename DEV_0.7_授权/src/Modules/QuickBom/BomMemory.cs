@@ -228,7 +228,8 @@ namespace TianGongCadSuite {
 
                 // 仅当 CAD 侧该字段与上次记录的基线一致时才恢复表格手动覆写，避免覆盖用户在天工里刚改过的新值
                 bool needReclassify = false;
-                if (rm.MaterialOverridden && string.Equals((it.Material ?? "").Trim(), rm.CadMaterial ?? "", StringComparison.Ordinal)) {
+                string cadBaseMat = it.BaselineMaterialLoaded ? (it.BaselineMaterial ?? "").Trim() : (it.Material ?? "").Trim();
+                if (rm.MaterialOverridden && string.Equals(cadBaseMat, rm.CadMaterial ?? "", StringComparison.Ordinal)) {
                     it.Material = rm.Material ?? "";
                     needReclassify = true;
                 }

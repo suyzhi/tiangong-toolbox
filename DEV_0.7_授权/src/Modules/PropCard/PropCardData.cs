@@ -12,7 +12,9 @@ namespace TianGongCadSuite {
     // 纯逻辑，不依赖 CAD / WinForms（tests/pure 里测）。
     public sealed class PropCardRow {
         public string Path = "";
-        public string Material = "";   // 只读显示（材料走材料库，不在这里改）
+        public string Material = "";   // 文件里原来的材料（MechanicalModeling / 自定义回退）
+        public bool MaterialEdited;    // 材料是否在表格里被修改、尚未写入文件
+        public string EditedMaterial = "";
         public string Problem = "";    // 读的时候出的问题，显示在材料列旁边
         public string Locked = "";     // 不该写的原因（标准件库 / 程序目录里的共用文件）：整列填值时跳过
         public readonly Dictionary<string, string> Original = new Dictionary<string, string>();
@@ -21,7 +23,30 @@ namespace TianGongCadSuite {
         public string FileName { get { return System.IO.Path.GetFileName(Path); } }
         public bool Has(string field){ return Original.ContainsKey(field); }
         public bool IsEdited(string field){ return Edited.ContainsKey(field); }
-        public bool Dirty { get { return Edited.Count > 0; } }
+        public bool Dirty { get { return Edited.Count > 0 || MaterialEdited; } }
+        public string EffectiveMaterial { get { return MaterialEdited ? (EditedMaterial ?? "") : (Material ?? ""); } }
+
+        public void SetMaterial(string value){
+            string clean = Clean(value);
+            if (string.Equals(Clean(Material), clean, StringComparison.Ordinal)) {
+                MaterialEdited = false;
+                EditedMaterial = "";
+            } else {
+                MaterialEdited = true;
+                EditedMaterial = clean;
+            }
+        }
+
+        public void ClearMaterialEdit(){
+            MaterialEdited = false;
+            EditedMaterial = "";
+        }
+
+        public void CommitMaterial(string writtenMaterial){
+            Material = Clean(writtenMaterial);
+            MaterialEdited = false;
+            EditedMaterial = "";
+        }
 
         public string Value(string field){
             string v;
@@ -87,6 +112,10 @@ namespace TianGongCadSuite {
             string cleanMat = Clean(freshMaterial);
             if (!string.Equals(Material ?? "", cleanMat, StringComparison.Ordinal)) {
                 Material = cleanMat;
+                changed = true;
+            }
+            if (MaterialEdited && string.Equals(Clean(Material), Clean(EditedMaterial), StringComparison.Ordinal)) {
+                ClearMaterialEdit();
                 changed = true;
             }
             if (!changed) return false;
@@ -188,6 +217,41 @@ namespace TianGongCadSuite {
                 }
             } catch { }
             return list;
+        }
+
+        // 在天工材料库目录（(库名, 库内原始材料名) 列表，SK 库优先排前）中匹配用户输入的材料名：
+        //   1. 精确匹配（Ordinal）；
+        //   2. 去首尾空白后精确匹配（兼容 SK.mtl 里「黑色POM 」「Cr12 」「 透明PMMA」这类带多余空格的条目）；
+        //   3. 去首尾空白后不区分大小写匹配（兼容 q235-b -> Q235-B）。
+        // 绝不做跨名称模糊替换（如绝不把用户填的 SUS304 擅自改成 SUS304不锈钢）。
+        public static bool TryMatchMaterialCatalog(string wanted, IList<KeyValuePair<string, string>> catalog, out string libraryName, out string exactMaterialName){
+            libraryName = "";
+            exactMaterialName = "";
+            string cleanWanted = PropCardRow.Clean(wanted);
+            if (cleanWanted.Length == 0 || catalog == null || catalog.Count == 0) return false;
+
+            for (int i = 0; i < catalog.Count; i++) {
+                if (string.Equals(catalog[i].Value, cleanWanted, StringComparison.Ordinal)) {
+                    libraryName = catalog[i].Key;
+                    exactMaterialName = catalog[i].Value;
+                    return true;
+                }
+            }
+            for (int i = 0; i < catalog.Count; i++) {
+                if (string.Equals(PropCardRow.Clean(catalog[i].Value), cleanWanted, StringComparison.Ordinal)) {
+                    libraryName = catalog[i].Key;
+                    exactMaterialName = catalog[i].Value;
+                    return true;
+                }
+            }
+            for (int i = 0; i < catalog.Count; i++) {
+                if (string.Equals(PropCardRow.Clean(catalog[i].Value), cleanWanted, StringComparison.OrdinalIgnoreCase)) {
+                    libraryName = catalog[i].Key;
+                    exactMaterialName = catalog[i].Value;
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

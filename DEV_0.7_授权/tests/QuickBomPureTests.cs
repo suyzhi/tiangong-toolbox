@@ -597,6 +597,267 @@ namespace TianGongCadSuite {
             freshFromCad["批次"] = "第三批";
             Check(rConflict.MergeExternalProps(freshFromCad, "AL6063", "苏英治", "") && !rConflict.IsPropEdited("批次") && !rConflict.PropDirty,
                 "MergeExternalProps clears dirty flag when CAD catches up to edited value");
+
+            // 场景 8：回归「材料字段修改后写入属性卡但零件材料不变」
+            // 8a. 标准 SK 零件仅修改材料（#45 -> SUS304不锈钢）：必须标脏、触发材料写入、不凭空造 Custom「材料」、支持撤销/恢复/清空与提交消脏
+            var matOnlyBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\阀片铭牌-Y1V06.par",
+                DrawingNo = "阀片铭牌-Y1V06", PartName = "阀片铭牌", Material = "#45",
+                BaselineMaterial = "#45", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            matOnlyBom.RawCustomProps["零件名"] = "阀片铭牌";
+            matOnlyBom.RawCustomProps["零件名称"] = "阀片铭牌";
+            matOnlyBom.RawCustomProps["图号"] = "阀片铭牌-Y1V06";
+            matOnlyBom.RawCustomProps["数量"] = "1";
+            matOnlyBom.RawCustomProps["批次"] = "第一批";
+            matOnlyBom.RawCustomProps["优先等级"] = "A";
+            matOnlyBom.RawCustomProps["加工优先等级"] = "A";
+            var rMat = WorkbenchRules.CreateRow(matOnlyBom, noExist, hostCardFields);
+            string matWrite;
+            Check(!rMat.PropDirty && !rMat.IsMaterialEdited && !WorkbenchRules.TryCollectMaterialWrite(rMat, true, out matWrite),
+                "unchanged material is not dirty and produces no material write");
+            var snapBeforeMat = rMat.CaptureSnapshot();
+            rMat.SetMaterial("SUS304不锈钢");
+            Check(rMat.IsMaterialEdited && rMat.PropDirty && rMat.Bom.Material == "SUS304不锈钢",
+                "editing Material marks IsMaterialEdited and PropDirty");
+            Check(WorkbenchRules.TryCollectMaterialWrite(rMat, false, out matWrite) && matWrite == "SUS304不锈钢",
+                "TryCollectMaterialWrite returns SUS304不锈钢 even when only Material changed");
+            HashSet<string> owMatStd;
+            var wMatStd = WorkbenchRules.CollectPropWrites(rMat, userFields, false, hostCardFields, true, out owMatStd);
+            Check(!wMatStd.Any(kv => kv.Key == "材料" || kv.Key == "Material"),
+                "standard SK part without Custom 材料 does not create spurious Custom 材料");
+            // Undo 快照恢复清除材料编辑态
+            rMat.RestoreSnapshot(snapBeforeMat);
+            Check(!rMat.IsMaterialEdited && !rMat.PropDirty && rMat.Bom.Material == "#45",
+                "RestoreSnapshot reverts Material and MaterialEdited");
+            // 外部刷新保留未写入材料修改，外部追平后消脏
+            rMat.SetMaterial("SUS304不锈钢");
+            Check(!rMat.MergeExternalProps(matOnlyBom.RawCustomProps, "#45", "", "") && rMat.IsMaterialEdited && rMat.Bom.Material == "SUS304不锈钢",
+                "MergeExternalProps preserves pending Material edit when CAD still has #45");
+            Check(rMat.MergeExternalProps(matOnlyBom.RawCustomProps, "SUS304不锈钢", "", "") && !rMat.IsMaterialEdited && !rMat.PropDirty,
+                "MergeExternalProps clears MaterialEdited once CAD catches up to SUS304不锈钢");
+            // 显式清空材料也会触发材料写入，RevertAllEdits 可撤销回原材料
+            rMat.SetMaterial("");
+            Check(rMat.IsMaterialEdited && WorkbenchRules.TryCollectMaterialWrite(rMat, false, out matWrite) && matWrite == "",
+                "explicitly clearing Material schedules empty material write");
+            rMat.RevertAllEdits();
+            Check(!rMat.IsMaterialEdited && !rMat.PropDirty && rMat.Bom.Material == "SUS304不锈钢",
+                "RevertAllEdits restores committed Material");
+            // CommitMaterial 同步更新 Prop.Material / Bom.Material / BaselineMaterial 并清脏
+            rMat.SetMaterial("Q235-B");
+            rMat.CommitMaterial("Q235-B");
+            Check(!rMat.IsMaterialEdited && !rMat.PropDirty && rMat.Prop.Material == "Q235-B" && rMat.Bom.BaselineMaterial == "Q235-B",
+                "CommitMaterial updates Prop.Material and BaselineMaterial and clears dirty");
+
+            // 8b. 文件原本带有 Custom「材料」键或配置列包含「材料」时：同步写入 Custom「材料」且 ExtraPropFields 不产生重复列
+            var customMatBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-MAT-001.asm",
+                DrawingNo = "SK26.01-MAT-001", PartName = "支架", Material = "#45",
+                BaselineMaterial = "#45", BaselineMaterialLoaded = true, Quantity = 1
+            };
+            customMatBom.RawCustomProps["材料"] = "#45";
+            var rCustMat = WorkbenchRules.CreateRow(customMatBom, noExist, hostCardFields);
+            rCustMat.SetMaterial("Q235-B");
+            HashSet<string> owCustMat;
+            var wCustMat = WorkbenchRules.CollectPropWrites(rCustMat, userFields, false, hostCardFields, true, out owCustMat);
+            Check(wCustMat.Any(kv => kv.Key == "材料" && kv.Value == "Q235-B") && owCustMat.Contains("材料"),
+                "part with existing Custom 材料 syncs Custom 材料 alongside MechanicalModeling");
+            var extrasWithMat = WorkbenchRules.ExtraPropFields(new[] { "材料", "Material", "零件名称", "项目名称" });
+            Check(extrasWithMat.Count == 1 && extrasWithMat[0] == "项目名称",
+                "ExtraPropFields deduplicates 材料/Material alongside core columns");
+
+            // 8c. 装配记忆恢复了上次表格修改的材料（Bom.Material=SUS304不锈钢，BaselineMaterial=#45）时：
+            //     不触发关闭确认（PropDirty=false），但 IsMaterialUnsynced=true，点「写入属性」时会自动补写到零件！
+            var memMatBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\阀片铭牌-Y1V07.par",
+                DrawingNo = "阀片铭牌-Y1V07", PartName = "阀片铭牌", Material = "SUS304不锈钢",
+                BaselineMaterial = "#45", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            memMatBom.RawCustomProps["零件名"] = "阀片铭牌";
+            memMatBom.RawCustomProps["图号"] = "阀片铭牌-Y1V07";
+            memMatBom.RawCustomProps["数量"] = "1";
+            memMatBom.RawCustomProps["批次"] = "第一批";
+            memMatBom.RawCustomProps["优先等级"] = "A";
+            var rMemMat = WorkbenchRules.CreateRow(memMatBom, noExist, hostCardFields);
+            Check(rMemMat.Prop.Material == "#45" && !rMemMat.PropDirty && WorkbenchRules.IsMaterialUnsynced(rMemMat),
+                "memory-restored Material override keeps true CAD baseline in Prop.Material and flags IsMaterialUnsynced");
+            Check(WorkbenchRules.HasUnsyncedCoreProps(rMemMat, userFields, hostCardFields),
+                "HasUnsyncedCoreProps detects memory-restored unsynced Material");
+            Check(WorkbenchRules.TryCollectMaterialWrite(rMemMat, true, out matWrite) && matWrite == "SUS304不锈钢",
+                "TryCollectMaterialWrite collects memory-restored Material SUS304不锈钢 for write");
+            // 锁定标准件即使修改材料也不标脏、不触发写入
+            rLocked.SetMaterial("SUS304不锈钢");
+            Check(!rLocked.IsMaterialEdited && !rLocked.PropDirty && !WorkbenchRules.TryCollectMaterialWrite(rLocked, true, out matWrite),
+                "locked standard part never marks Material dirty or schedules Material write");
+
+            // 8d. 已有大小写变体 Custom["MATERIAL"]（外部导入件常见）：改材与清空都必须同步覆盖该原键，杜绝清空后旧材料反弹
+            var upperMatBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\imported.par",
+                DrawingNo = "imported", PartName = "导入件", Material = "#45",
+                BaselineMaterial = "#45", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            upperMatBom.RawCustomProps["零件名"] = "导入件";
+            upperMatBom.RawCustomProps["图号"] = "imported";
+            upperMatBom.RawCustomProps["数量"] = "1";
+            upperMatBom.RawCustomProps["批次"] = "第一批";
+            upperMatBom.RawCustomProps["优先等级"] = "A";
+            upperMatBom.RawCustomProps["MATERIAL"] = "#45";
+            var rUpperMat = WorkbenchRules.CreateRow(upperMatBom, noExist, hostCardFields);
+            rUpperMat.SetMaterial("Q235-B");
+            HashSet<string> owUpper;
+            var wUpper = WorkbenchRules.CollectPropWrites(rUpperMat, userFields, false, hostCardFields, true, out owUpper);
+            Check(wUpper.Any(kv => kv.Key == "MATERIAL" && kv.Value == "Q235-B") && owUpper.Contains("MATERIAL"),
+                "part with uppercase Custom MATERIAL syncs MATERIAL key on material edit");
+            rUpperMat.SetMaterial("");
+            var wUpperClear = WorkbenchRules.CollectPropWrites(rUpperMat, userFields, false, hostCardFields, true, out owUpper);
+            Check(wUpperClear.Any(kv => kv.Key == "MATERIAL" && kv.Value == "") && owUpper.Contains("MATERIAL"),
+                "clearing material also clears uppercase Custom MATERIAL key to prevent resurrection");
+
+            // 8e. LockReason 不得把「非标准件」目录或文件名含「标准件」的定制件误锁，标准件库目录仍保持锁定
+            Check(WorkbenchRules.LockReason(@"D:\项目\非标准件\支架.par", false) == "",
+                "LockReason must not lock 非标准件 folder");
+            Check(WorkbenchRules.LockReason(@"D:\项目\非标准件加工\阀片.par", false) == "",
+                "LockReason must not lock 非标准件加工 folder");
+            Check(WorkbenchRules.LockReason(@"D:\项目\定制件\标准件改造垫块.par", false) == "",
+                "LockReason must not lock custom part whose filename contains 标准件");
+            Check(WorkbenchRules.LockReason(@"D:\公司库\标准件\GB70_M8.par", false).Length > 0,
+                "LockReason locks 标准件 library directory");
+            Check(WorkbenchRules.LockReason(@"D:\公司库\标准件库\GB70_M8.par", false).Length > 0,
+                "LockReason locks 标准件库 directory");
+            Check(WorkbenchRules.LockReason(@"C:\Standard Parts\M8.par", false).Length > 0,
+                "LockReason locks Standard Parts directory");
+
+            // 8f. 零件具备 MechanicalModeling 材料槽位但槽位为空，仅 Custom["材料"]/"Material" 有值（如 Q235-B）：
+            //     BaselineMaterial/Prop.Material 必须保持 ""，表格显示 Q235-B 且标为 IsMaterialUnsynced=true；
+            //     点「写入属性」或重填 Q235-B 都能真正写入 MechanicalModeling；而无槽位旧模板（GB 公制装配.asm）则保持已同步。
+            var mmEmptyCustomMatBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\mm_empty_custom_mat.par",
+                DrawingNo = "mm_empty_custom_mat", PartName = "垫板",
+                Material = "Q235-B", BaselineMaterial = "", BaselineMaterialLoaded = true,
+                HasMechanicalMaterialSlot = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            mmEmptyCustomMatBom.RawCustomProps["零件名"] = "垫板";
+            mmEmptyCustomMatBom.RawCustomProps["图号"] = "mm_empty_custom_mat";
+            mmEmptyCustomMatBom.RawCustomProps["数量"] = "1";
+            mmEmptyCustomMatBom.RawCustomProps["批次"] = "第一批";
+            mmEmptyCustomMatBom.RawCustomProps["优先等级"] = "A";
+            mmEmptyCustomMatBom.RawCustomProps["材料"] = "Q235-B";
+            var rMmEmpty = WorkbenchRules.CreateRow(mmEmptyCustomMatBom, noExist, hostCardFields);
+            Check(rMmEmpty.Prop.Material == "" && rMmEmpty.Bom.Material == "Q235-B" && !rMmEmpty.PropDirty,
+                "empty MM + Custom 材料 keeps Prop.Material='' while displaying Q235-B without false PropDirty");
+            Check(WorkbenchRules.IsMaterialUnsynced(rMmEmpty) && WorkbenchRules.HasUnsyncedCoreProps(rMmEmpty, userFields, hostCardFields),
+                "empty MM + Custom 材料 flags IsMaterialUnsynced=true");
+            Check(WorkbenchRules.TryCollectMaterialWrite(rMmEmpty, true, out matWrite) && matWrite == "Q235-B",
+                "TryCollectMaterialWrite schedules Q235-B for empty MM + Custom 材料");
+            // 外部刷新（仍为空 MM + Custom["材料"]=Q235-B）绝不能把 Prop.Material 误覆盖成 Q235-B
+            Check(!rMmEmpty.MergeExternalProps(mmEmptyCustomMatBom.RawCustomProps, "", true, "", "")
+                && rMmEmpty.Prop.Material == "" && WorkbenchRules.IsMaterialUnsynced(rMmEmpty),
+                "MergeExternalProps with hasMechanicalMaterialSlot=true keeps Prop.Material='' and IsMaterialUnsynced=true");
+            // 重填相同名称 Q235-B 也必须标脏 MaterialEdited=true
+            rMmEmpty.SetMaterial("Q235-B");
+            Check(rMmEmpty.IsMaterialEdited && rMmEmpty.PropDirty && WorkbenchRules.TryCollectMaterialWrite(rMmEmpty, false, out matWrite) && matWrite == "Q235-B",
+                "re-entering Q235-B when MM is empty marks MaterialEdited=true");
+            // 撤销修改后回到初始显示 Q235-B（而非把 Custom 回退清空）且仍保持未同步提示
+            rMmEmpty.RevertAllEdits();
+            Check(!rMmEmpty.IsMaterialEdited && rMmEmpty.Prop.Material == "" && rMmEmpty.Bom.Material == "Q235-B" && WorkbenchRules.IsMaterialUnsynced(rMmEmpty),
+                "RevertAllEdits preserves Custom fallback display Q235-B while keeping Prop.Material=''");
+            // 显式清空空 MM + 非空 Custom["材料"] 行：必须标脏并同步清空 Custom["材料"]，外部未清空前刷新不得吞掉待写清空
+            rMmEmpty.SetMaterial("");
+            HashSet<string> owMmClear;
+            var wMmClear = WorkbenchRules.CollectPropWrites(rMmEmpty, userFields, false, hostCardFields, true, out owMmClear);
+            Check(rMmEmpty.IsMaterialEdited && rMmEmpty.PropDirty && WorkbenchRules.TryCollectMaterialWrite(rMmEmpty, false, out matWrite) && matWrite == "",
+                "clearing empty-MM + Custom 材料 marks MaterialEdited=true and schedules empty material write");
+            Check(wMmClear.Any(kv => kv.Key == "材料" && kv.Value == "") && owMmClear.Contains("材料"),
+                "clearing empty-MM + Custom 材料 schedules Custom 材料='' overwrite to prevent resurrection");
+            Check(!rMmEmpty.MergeExternalProps(mmEmptyCustomMatBom.RawCustomProps, "", true, "", "")
+                && rMmEmpty.IsMaterialEdited && rMmEmpty.Bom.Material == "",
+                "MergeExternalProps preserves pending material clear while Custom 材料 is still non-empty in CAD");
+            var clearedCustomMap = new Dictionary<string, string>(mmEmptyCustomMatBom.RawCustomProps, StringComparer.OrdinalIgnoreCase);
+            clearedCustomMap["材料"] = "";
+            Check(rMmEmpty.MergeExternalProps(clearedCustomMap, "", true, "", "")
+                && !rMmEmpty.IsMaterialEdited && !rMmEmpty.PropDirty && rMmEmpty.Bom.Material == "",
+                "MergeExternalProps clears MaterialEdited once both MM and Custom 材料 are cleared in CAD");
+            // 外部修改或清空 Custom["材料"]（MM 仍为空）时同步更新展示材料；但记忆覆写（Bom.Material != oldDisplayMat）保持不被吞掉
+            var extChangedCustom = new Dictionary<string, string>(mmEmptyCustomMatBom.RawCustomProps, StringComparer.OrdinalIgnoreCase);
+            extChangedCustom["材料"] = "45#";
+            Check(rMmEmpty.MergeExternalProps(extChangedCustom, "", true, "", "")
+                && rMmEmpty.Prop.Material == "" && rMmEmpty.Bom.Material == "45#" && WorkbenchRules.IsMaterialUnsynced(rMmEmpty),
+                "MergeExternalProps updates fallback display material when external Custom 材料 changes");
+            extChangedCustom["材料"] = "Q235-B";
+            Check(rMmEmpty.MergeExternalProps(extChangedCustom, "", true, "", "")
+                && rMmEmpty.Bom.Material == "Q235-B" && rMmEmpty.Prop.Material == "",
+                "MergeExternalProps tracks subsequent external Custom 材料 change");
+            Check(rMmEmpty.MergeExternalProps(clearedCustomMap, "", true, "", "")
+                && rMmEmpty.Bom.Material == "" && !WorkbenchRules.IsMaterialUnsynced(rMmEmpty),
+                "MergeExternalProps clears fallback display material when external Custom 材料 is cleared");
+            // 恢复回 Q235-B 后再验证记忆覆写保护
+            rMmEmpty.MergeExternalProps(mmEmptyCustomMatBom.RawCustomProps, "", true, "", "");
+            rMmEmpty.Bom.Material = "6063-T5"; // 模拟装配记忆覆写（MaterialEdited=false）
+            Check(!rMmEmpty.MergeExternalProps(mmEmptyCustomMatBom.RawCustomProps, "", true, "", "")
+                && rMmEmpty.Bom.Material == "6063-T5" && WorkbenchRules.IsMaterialUnsynced(rMmEmpty),
+                "MergeExternalProps preserves memory-restored material override when CAD MM and Custom are unchanged");
+            rMmEmpty.Bom.Material = "Q235-B";
+            // 外部 CAD 真正写入 Q235-B 到 MechanicalModeling 后刷新自动消未同步
+            Check(rMmEmpty.MergeExternalProps(mmEmptyCustomMatBom.RawCustomProps, "Q235-B", true, "", "")
+                && rMmEmpty.Prop.Material == "Q235-B" && !WorkbenchRules.IsMaterialUnsynced(rMmEmpty),
+                "MergeExternalProps clears IsMaterialUnsynced once MM receives Q235-B");
+
+            // 对比：真正缺少 MechanicalModeling 材料槽位的模板（GB 公制装配.asm）以 Custom["材料"] 为权威材料，已同步且不误报未同步
+            var noMmSlotBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\gb_asm.asm",
+                DrawingNo = "gb_asm", PartName = "公制总装",
+                Material = "Q235-B", BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                HasMechanicalMaterialSlot = false,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            noMmSlotBom.RawCustomProps["零件名"] = "公制总装";
+            noMmSlotBom.RawCustomProps["图号"] = "gb_asm";
+            noMmSlotBom.RawCustomProps["数量"] = "1";
+            noMmSlotBom.RawCustomProps["批次"] = "第一批";
+            noMmSlotBom.RawCustomProps["优先等级"] = "A";
+            noMmSlotBom.RawCustomProps["材料"] = "Q235-B";
+            var rNoMmSlot = WorkbenchRules.CreateRow(noMmSlotBom, noExist, hostCardFields);
+            Check(!WorkbenchRules.IsMaterialUnsynced(rNoMmSlot) && !WorkbenchRules.TryCollectMaterialWrite(rNoMmSlot, true, out matWrite),
+                "template without MM slot treats Custom 材料 as authoritative and synced");
+            Check(!rNoMmSlot.MergeExternalProps(noMmSlotBom.RawCustomProps, "", false, "", "")
+                && rNoMmSlot.Prop.Material == "Q235-B" && !WorkbenchRules.IsMaterialUnsynced(rNoMmSlot),
+                "MergeExternalProps with hasMechanicalMaterialSlot=false keeps Custom 材料 authoritative");
+
+            // 8g. LoadMetrics / 外部重读恢复读取失败行（ReadProblem -> ""）并同步 Prop / BaselineMaterial，且不破坏待写清空材料
+            var errBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\recover_part.par",
+                DrawingNo = "recover_part", PartName = "recover_part",
+                Material = "", BaselineMaterial = "", BaselineMaterialLoaded = true,
+                ReadProblem = "读属性失败：共享违例",
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            var rErr = WorkbenchRules.CreateRow(errBom, noExist, hostCardFields);
+            Check(!rErr.CanWriteProps && rErr.Prop.Problem.Length > 0, "errored row starts with CanWriteProps=false");
+            var recoveredCustom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { "零件名", "支撑块" },
+                { "图号", "recover_part" },
+                { "数量", "1" },
+                { "批次", "第一批" },
+                { "优先等级", "A" }
+            };
+            Check(rErr.MergeExternalProps(recoveredCustom, "Q235-B", true, "苏英治", ""),
+                "MergeExternalProps recovers errored row after metrics open");
+            Check(rErr.CanWriteProps && rErr.Prop.Problem == "" && rErr.Bom.ReadProblem == "",
+                "recovered row clears both Prop.Problem and Bom.ReadProblem and restores CanWriteProps=true");
+            Check(rErr.Prop.Original.ContainsKey("零件名") && rErr.Prop.Material == "Q235-B"
+                && rErr.Bom.Material == "Q235-B" && rErr.Bom.BaselineMaterial == "Q235-B"
+                && !WorkbenchRules.IsMaterialUnsynced(rErr),
+                "recovered row syncs Prop.Original, Prop.Material, Bom.Material, BaselineMaterial without false unsynced state");
+            // 若用户已主动清空材料（MaterialEdited=true，Bom.Material=""），读取尺寸补读属性时不得把待写清空覆盖回原 CAD 材料
+            rErr.SetMaterial("");
+            Check(rErr.IsMaterialEdited && rErr.Bom.Material == "", "user cleared material pending write");
+            Check(!rErr.MergeExternalProps(recoveredCustom, "Q235-B", true, "苏英治", "")
+                && rErr.IsMaterialEdited && rErr.Bom.Material == "" && rErr.Prop.Material == "Q235-B",
+                "MergeExternalProps during metrics load preserves user pending material clear");
         }
 
         static void TestWorkbenchSortFilterAndUndo() {
@@ -976,6 +1237,17 @@ namespace TianGongCadSuite {
                 Check(fresh2.Selected && !fresh2.IncludeInCodeRequest && fresh2.QuantityBlank && fresh2.Material == "SUS304",
                     "ApplyRows preserves fresh CAD material SUS304 while restoring IncludeInCodeRequest=false and QuantityBlank=true");
                 Check(!fresh3.Selected && !fresh3.IncludeInCodeRequest, "ApplyRows restores unchecked Selected=false");
+
+                // 当文件有空 MM 槽位 + Custom["材料"]="Q235-B"（BaselineMaterial=""，Material="Q235-B"）时，
+                // ApplyRows 按真实 CAD 基线（BaselineMaterial=""）比对，仍能恢复上次表格手动改过的材料 "6063-T5"
+                var freshMmEmptyCustom = new BomItem {
+                    ModelPath = item1.ModelPath, Selected = true,
+                    Material = "Q235-B", BaselineMaterial = "", BaselineMaterialLoaded = true,
+                    HasMechanicalMaterialSlot = true, OccCount = 2, Quantity = 2
+                };
+                BomMemoryStore.ApplyRows(loadedA, new[] { freshMmEmptyCustom });
+                Check(freshMmEmptyCustom.Material == "6063-T5" && freshMmEmptyCustom.BaselineMaterial == "",
+                    "ApplyRows compares against BaselineMaterial when BaselineMaterialLoaded=true");
 
                 // 装配 B 相互独立，且支持手填完整输出目录恢复
                 var loadedB = BomMemoryStore.Load(storePath, asmB);

@@ -377,8 +377,9 @@ namespace TianGongCadSuite {
                 if (!openDocs.TryGetValue(key, out openDoc)) continue;
                 Dictionary<string, string> custom;
                 string mat, auth;
-                if (!bomCad.TryReadOpenDocRawProps(openDoc, out custom, out mat, out auth)) continue;
-                if (r.MergeExternalProps(custom, mat, auth, "")) updated++;
+                bool hasMmSlot;
+                if (!bomCad.TryReadOpenDocRawProps(openDoc, out custom, out mat, out hasMmSlot, out auth)) continue;
+                if (r.MergeExternalProps(custom, mat, hasMmSlot, auth, "")) updated++;
             }
             if (updated > 0) {
                 acCache.Clear();
@@ -410,18 +411,19 @@ namespace TianGongCadSuite {
                     Pulse("刷新属性 " + (i + 1) + "/" + rows.Count + "：" + r.Rename.FileName);
                     Dictionary<string, string> custom = null;
                     string mat = "", auth = "", prob = "";
+                    bool hasMmSlot = r.Bom.HasMechanicalMaterialSlot;
                     bool readOk = false;
                     if (preferLoadedOcc) {
                         object loadedDoc = propCad.FindLoadedDocument(r.Rename.Path);
-                        if (loadedDoc != null && bomCad.TryReadOpenDocRawProps(loadedDoc, out custom, out mat, out auth)) {
+                        if (loadedDoc != null && bomCad.TryReadOpenDocRawProps(loadedDoc, out custom, out mat, out hasMmSlot, out auth)) {
                             readOk = true;
                         }
                     }
                     if (!readOk) {
                         readOk = bomCad.ReadFreshRawProps(r.Rename.Path, openDocs, () => propCad.FindLoadedDocument(r.Rename.Path),
-                            out custom, out mat, out auth, out prob);
+                            out custom, out mat, out hasMmSlot, out auth, out prob);
                     }
-                    if (r.MergeExternalProps(readOk ? custom : null, mat, auth, readOk ? "" : prob)) updated++;
+                    if (r.MergeExternalProps(readOk ? custom : null, mat, hasMmSlot, auth, readOk ? "" : prob)) updated++;
                 }
             } catch (Exception ex) {
                 Log.Write("QuickBomRefreshProps", ex);
@@ -1160,12 +1162,20 @@ namespace TianGongCadSuite {
 
         List<string> erpMaterials;
         List<string> erpSurfaces;
+        List<string> hostMaterials;
         bool erpDictLoaded;
+        bool hostMatLoaded;
 
         void EnsureErpDictionaries() {
             if (erpDictLoaded) return;
             erpDictLoaded = true;
             try { BomXlsxWriter.ReadErpDictionaries(customCodeTemplate, out erpMaterials, out erpSurfaces); } catch { }
+        }
+
+        void EnsureHostMaterials() {
+            if (hostMatLoaded) return;
+            try { hostMaterials = propCad.LoadHostMaterialNames(); } catch { hostMaterials = new List<string>(); }
+            if (app == null || (hostMaterials != null && hostMaterials.Count > 0)) hostMatLoaded = true;
         }
 
         void OnGridEditingControlShowing(object sender, DataGridViewEditingControlShowingEventArgs e) {
@@ -1187,7 +1197,11 @@ namespace TianGongCadSuite {
                 IEnumerable<string> existing = null;
                 if (keyCol == ColMat) {
                     EnsureErpDictionaries();
-                    presets = erpMaterials != null && erpMaterials.Count > 0 ? WorkbenchRules.SuggestedMaterials.Concat(erpMaterials) : (IEnumerable<string>)WorkbenchRules.SuggestedMaterials;
+                    EnsureHostMaterials();
+                    IEnumerable<string> matPresets = WorkbenchRules.SuggestedMaterials;
+                    if (hostMaterials != null && hostMaterials.Count > 0) matPresets = hostMaterials.Concat(matPresets);
+                    if (erpMaterials != null && erpMaterials.Count > 0) matPresets = matPresets.Concat(erpMaterials);
+                    presets = matPresets;
                     existing = rows.Select(r => r.Bom.Material);
                 } else if (keyCol == ColSurf) {
                     EnsureErpDictionaries();
@@ -1803,12 +1817,25 @@ namespace TianGongCadSuite {
 
         void LoadMetricsForSelected() {
             if (busy) return;
-            var todo = rows.Where(r => r.Bom.Selected && !r.IsDraftOnly).Select(r => r.Bom).ToList();
+            var targetRows = rows.Where(r => r.Bom.Selected && !r.IsDraftOnly).ToList();
+            var todo = targetRows.Select(r => r.Bom).ToList();
             if (todo.Count == 0) { SetStatus("没有勾选的零件。", Ui.Muted); return; }
+            var rowByBom = new Dictionary<BomItem, WorkbenchRow>();
+            for (int i = 0; i < targetRows.Count; i++) rowByBom[targetRows[i].Bom] = targetRows[i];
             BeginBusy("读取尺寸与重量", true);
             runBtn.Text = "停止";
+            bool propsMerged = false;
             try {
-                int n = bomCad.LoadMetricsForItems(todo, Pulse, () => stopRequested);
+                int n = bomCad.LoadMetricsForItems(todo, Pulse, () => stopRequested, (bom, custom, mat, hasMmSlot, auth) => {
+                    WorkbenchRow row;
+                    if (rowByBom.TryGetValue(bom, out row)) {
+                        if (row.MergeExternalProps(custom, mat, hasMmSlot, auth, "")) propsMerged = true;
+                    }
+                });
+                if (propsMerged) {
+                    acCache.Clear();
+                    lastAcCol = -1;
+                }
                 RebuildGrid();
                 SetStatus("已读取 " + n + " 个零件的尺寸与重量，并按规则重算八大类。", Ui.Ok);
             } catch (Exception ex) {
@@ -2397,6 +2424,9 @@ namespace TianGongCadSuite {
                 if (r.IsPropEdited(pf)) { e.CellStyle.BackColor = Ui.WarnSoft; e.CellStyle.ForeColor = Ui.Text; }
                 else if (WorkbenchRules.IsFieldUnsynced(r, pf, propFields, hostPropCardFields)) { e.CellStyle.BackColor = Ui.Subtle; }
                 else if (r.IsPropMissing(pf)) { e.CellStyle.BackColor = Ui.Subtle; }
+            } else if (col == ColMat) {
+                if (r.IsMaterialEdited) { e.CellStyle.BackColor = Ui.WarnSoft; e.CellStyle.ForeColor = Ui.Text; }
+                else if (WorkbenchRules.IsMaterialUnsynced(r)) { e.CellStyle.BackColor = Ui.Subtle; }
             }
 
             if (it.Selected) {
@@ -2406,7 +2436,7 @@ namespace TianGongCadSuite {
                 } else if (col == ColDno) {
                     if (string.IsNullOrWhiteSpace(it.DrawingNo) || dupDnoRows.Contains(r)) { e.CellStyle.BackColor = Ui.BadSoft; e.CellStyle.ForeColor = Ui.Bad; }
                 } else if (col == ColMat) {
-                    if (string.IsNullOrWhiteSpace(it.Material)) e.CellStyle.BackColor = Ui.WarnSoft;
+                    if (!r.IsMaterialEdited && string.IsNullOrWhiteSpace(it.Material)) e.CellStyle.BackColor = Ui.WarnSoft;
                 } else if (col == ColQty) {
                     if (HasInvalidQuantity(it)) { e.CellStyle.BackColor = Ui.BadSoft; e.CellStyle.ForeColor = Ui.Bad; }
                 }
@@ -2444,6 +2474,30 @@ namespace TianGongCadSuite {
                 if (string.IsNullOrWhiteSpace(it.DrawingNo)) { e.ToolTipText = "图号为空"; return; }
                 if (dupDnoRows.Contains(r)) { e.ToolTipText = "勾选行里存在重复图号，导出会互相覆盖"; return; }
             }
+            if (col == ColMat) {
+                if (!r.CanWriteProps) {
+                    e.ToolTipText = "不会写入零件属性卡（" + PropNoWriteReason(r) + "），此处修改仅用于导出清单";
+                    return;
+                }
+                if (r.IsMaterialEdited) {
+                    string orig = r.Prop.Material ?? "";
+                    e.ToolTipText = orig.Length > 0
+                        ? ("已修改材料（原：「" + orig + "」→ 新：「" + (it.Material ?? "") + "」），待点「写入属性」落盘")
+                        : ("已填写材料「" + (it.Material ?? "") + "」，待点「写入属性」落盘");
+                    return;
+                }
+                if (WorkbenchRules.IsMaterialUnsynced(r)) {
+                    string curFileMat = r.Prop.Material ?? "";
+                    e.ToolTipText = curFileMat.Length > 0
+                        ? ("表格材料「" + (it.Material ?? "") + "」尚未写入零件（文件当前：「" + curFileMat + "」），点「写入属性」时将一并写入")
+                        : ("表格材料「" + (it.Material ?? "") + "」尚未写入零件材料（文件当前材料为空），点「写入属性」时将一并写入");
+                    return;
+                }
+                if (it.Selected && string.IsNullOrWhiteSpace(it.Material)) {
+                    e.ToolTipText = "材料为空";
+                    return;
+                }
+            }
             if (col == ColQty && it.Selected && HasInvalidQuantity(it)) {
                 e.ToolTipText = !string.IsNullOrEmpty(it.QuantityInvalid)
                     ? "数量「" + it.QuantityInvalid + "」无效（请填大于 0 的整数，或直接留空）"
@@ -2452,7 +2506,9 @@ namespace TianGongCadSuite {
             }
             string pf = PropFieldOfColumn(col);
             if (pf.Length > 0) {
-                if (r.IsPropEdited(pf)) {
+                if (!r.CanWriteProps) {
+                    e.ToolTipText = "不会写入零件属性卡（" + PropNoWriteReason(r) + "），此处修改仅用于导出清单";
+                } else if (r.IsPropEdited(pf)) {
                     var tKeys = WorkbenchRules.TargetPropKeysFor(r, pf, propFields, hostPropCardFields);
                     e.ToolTipText = "已修改「" + string.Join(" / ", tKeys.ToArray()) + "」，待点「写入属性」落盘";
                 } else {
@@ -2464,6 +2520,14 @@ namespace TianGongCadSuite {
                     }
                 }
             }
+        }
+
+        static string PropNoWriteReason(WorkbenchRow r) {
+            if (r == null) return "不可写入";
+            if (r.IsDraftOnly) return "独立工程图无零件属性卡";
+            if (r.Prop.Locked.Length > 0) return r.Prop.Locked;
+            if (r.Prop.Problem.Length > 0) return r.Prop.Problem;
+            return "不可写入";
         }
 
         void UpdateActionButtons() {
@@ -2514,6 +2578,9 @@ namespace TianGongCadSuite {
                 return;
             }
             RefreshSingleRow(e.RowIndex, e.ColumnIndex == ColDno);
+            if (!r.CanWriteProps && (e.ColumnIndex == ColMat || IsPropertyColumn(e.ColumnIndex))) {
+                SetStatus(r.Rename.FileName + "：" + PropNoWriteReason(r) + "（本次修改仅用于导出清单，不会写入零件属性卡）。", Ui.Warn);
+            }
         }
 
         void ApplyCellText(WorkbenchRow r, int col, string text) {
@@ -3631,7 +3698,7 @@ namespace TianGongCadSuite {
                 return false;
             }
 
-            int ok = 0;
+            int ok = 0, attempted = 0;
             var problems = new List<string>();
             BeginBusy("写入属性卡");
             try {
@@ -3639,13 +3706,45 @@ namespace TianGongCadSuite {
                     for (int i = 0; i < targetRows.Count; i++) {
                         var r = targetRows[i];
                         Pulse("写入属性 " + (i + 1) + "/" + targetRows.Count + "：" + r.Rename.FileName);
+                        bool includeUnsynced = r.Bom.Selected || r.PropDirty;
+                        string matVal;
+                        bool writeMat = WorkbenchRules.TryCollectMaterialWrite(r, includeUnsynced, out matVal);
                         HashSet<string> overwriteKeys;
-                        var writes = WorkbenchRules.CollectPropWrites(r, propFields, chkFillMissing.Checked, hostPropCardFields, r.Bom.Selected || r.PropDirty, out overwriteKeys);
-                        if (writes.Count == 0) continue;
-                        string result = propCad.Write(r.Prop, writes, overwriteKeys);
-                        if (result == PropCardCad.SaveHint) { r.Prop.Committed(writes); ok++; unsavedNames.Add(r.Rename.FileName); }
-                        else if (result.Length == 0) { r.Prop.Committed(writes); ok++; }
-                        else problems.Add(r.Rename.FileName + "：" + result);
+                        var writes = WorkbenchRules.CollectPropWrites(r, propFields, chkFillMissing.Checked, hostPropCardFields, includeUnsynced, out overwriteKeys);
+                        if (writes.Count == 0 && !writeMat) continue;
+                        attempted++;
+                        string actualMat;
+                        string result = propCad.Write(r.Prop, writes, overwriteKeys, writeMat, matVal, out actualMat);
+                        if (result == PropCardCad.SaveHint || result.Length == 0) {
+                            if (writes.Count > 0) {
+                                if (writeMat) {
+                                    for (int wi = 0; wi < writes.Count; wi++) {
+                                        if (WorkbenchRules.IsMaterialField(writes[wi].Key)) {
+                                            writes[wi] = new KeyValuePair<string, string>(writes[wi].Key, actualMat ?? "");
+                                        }
+                                    }
+                                }
+                                r.Prop.Committed(writes);
+                                foreach (var kv in writes) r.Bom.RawCustomProps[kv.Key] = kv.Value ?? "";
+                            }
+                            if (writeMat) {
+                                r.CommitMaterial(actualMat);
+                                if (!r.Bom.HasMechanicalMaterialSlot) {
+                                    bool hasCustomMatKey = false;
+                                    foreach (var k in r.Prop.Original.Keys) {
+                                        if (WorkbenchRules.IsMaterialField(k)) { hasCustomMatKey = true; break; }
+                                    }
+                                    if (!hasCustomMatKey) {
+                                        r.Prop.Original["材料"] = actualMat ?? "";
+                                        r.Bom.RawCustomProps["材料"] = actualMat ?? "";
+                                    }
+                                }
+                            }
+                            ok++;
+                            if (result == PropCardCad.SaveHint) unsavedNames.Add(r.Rename.FileName);
+                        } else {
+                            problems.Add(r.Rename.FileName + "：" + result);
+                        }
                     }
                 }
             } finally {
@@ -3653,15 +3752,22 @@ namespace TianGongCadSuite {
                 EndBusy();
             }
 
+            if (ok > 0) SaveCurrentSourceMemory();
             if (ok > 0 && problems.Count == 0) { undoStack.Clear(); redoStack.Clear(); }
             RebuildGrid();
+            int denom = attempted > 0 ? attempted : targetRows.Count;
+            int skippedProblem = rows.Count(r => r.Bom.Selected && !r.IsDraftOnly && r.Prop.Problem.Length > 0);
             string unsavedBrief = unsavedNames.Count > 0
                 ? "；其中 " + unsavedNames.Count + " 个在天工里开着（" + string.Join("、", unsavedNames.Take(3).ToArray()) + (unsavedNames.Count > 3 ? " 等" : "") + "），请回天工按 Ctrl+S 保存"
                 : "";
-            string summary = "属性卡写好 " + ok + " / " + targetRows.Count + " 个文件"
+            string skippedBrief = skippedProblem > 0
+                ? "；另有 " + skippedProblem + " 个读取失败的勾选文件未写入（请点「刷新属性」重试）"
+                : "";
+            string summary = "属性卡写好 " + ok + " / " + denom + " 个文件"
                 + unsavedBrief
-                + (problems.Count > 0 ? "；" + problems.Count + " 个失败" : "");
-            SetStatus(summary, problems.Count > 0 || unsavedNames.Count > 0 ? Ui.Warn : Ui.Ok);
+                + (problems.Count > 0 ? "；" + problems.Count + " 个失败" : "")
+                + skippedBrief;
+            SetStatus(summary, problems.Count > 0 || unsavedNames.Count > 0 || skippedProblem > 0 ? Ui.Warn : Ui.Ok);
 
             if (problems.Count > 0) {
                 var show = problems.Count > 15 ? problems.GetRange(0, 15) : problems;
@@ -3690,7 +3796,7 @@ namespace TianGongCadSuite {
                         + "• 点「是」：先执行改名并写入属性卡，再出清单（推荐）\r\n"
                         + "• 点「否」：直接按当前表格内容出清单（不改源文件名和源文件属性）\r\n"
                         + "• 点「取消」：返回检查")
-                    : ("勾选的 " + pendingProp + " 个零件有尚未写入属性卡的字段（如图号 / 零件名 / 数量 / 批次 / 优先等级）：\r\n\r\n"
+                    : ("勾选的 " + pendingProp + " 个零件有尚未写入属性卡的字段（如材料 / 图号 / 零件名 / 数量 / 批次 / 优先等级）：\r\n\r\n"
                         + "• 点「是」：先同步写入零件属性卡，再出清单（推荐）\r\n"
                         + "• 点「否」：直接按当前表格内容出清单（不改源文件属性）\r\n"
                         + "• 点「取消」：返回检查");

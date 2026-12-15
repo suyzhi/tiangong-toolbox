@@ -89,6 +89,36 @@ namespace TianGongCadSuite {
             Check(rMerge.IsEdited("设计") && rMerge.Value("设计") == "王五", "MergeOriginal 保留尚未落盘的用户编辑");
             var caughtUpDict = new Dictionary<string, string> { { "零件名称", "支架" }, { "设计", "王五" }, { "零件名", "213" } };
             Check(rMerge.MergeOriginal(caughtUpDict, "AL6061", "") && !rMerge.IsEdited("设计") && !rMerge.Dirty, "MergeOriginal 外部值追平后自动消脏");
+
+            // 材料编辑跟踪、提交与外部同步消脏
+            var rMat = Row();
+            rMat.Material = "#45";
+            Check(!rMat.Dirty && !rMat.MaterialEdited && rMat.EffectiveMaterial == "#45", "初始材料未标脏");
+            rMat.SetMaterial("  #45 \r\n");
+            Check(!rMat.Dirty && !rMat.MaterialEdited, "改成与原材料相同的值不标脏");
+            rMat.SetMaterial("  SUS304不锈钢 \r\n");
+            Check(rMat.Dirty && rMat.MaterialEdited && rMat.EffectiveMaterial == "SUS304不锈钢", "修改材料标脏并去除空白换行");
+            Check(!rMat.MergeOriginal(new Dictionary<string, string>(rMat.Original), "#45", "") && rMat.MaterialEdited, "外部材料未变时保留待写入材料修改");
+            Check(rMat.MergeOriginal(new Dictionary<string, string>(rMat.Original), "SUS304不锈钢", "") && !rMat.MaterialEdited && !rMat.Dirty, "外部材料追平后自动消脏");
+            rMat.SetMaterial("Q235-B");
+            rMat.CommitMaterial("Q235-B");
+            Check(!rMat.Dirty && !rMat.MaterialEdited && rMat.Material == "Q235-B", "CommitMaterial 更新原材料并清脏");
+
+            // 天工材料库名称匹配（SK 优先、容忍库内多余空格、大小写不敏感，绝不跨名误配）
+            var catalog = new List<KeyValuePair<string, string>> {
+                new KeyValuePair<string, string>("SK", "Q235-B"),
+                new KeyValuePair<string, string>("SK", "SUS304不锈钢"),
+                new KeyValuePair<string, string>("SK", "黑色POM "),
+                new KeyValuePair<string, string>("SK", " 透明PMMA"),
+                new KeyValuePair<string, string>("Materials-GB", "Q235-B")
+            };
+            string mLib, mName;
+            Check(PropCardFields.TryMatchMaterialCatalog("Q235-B", catalog, out mLib, out mName) && mLib == "SK" && mName == "Q235-B", "材料库精确匹配优先命中 SK");
+            Check(PropCardFields.TryMatchMaterialCatalog("黑色POM", catalog, out mLib, out mName) && mLib == "SK" && mName == "黑色POM ", "材料库去尾空格匹配 SK 黑色POM");
+            Check(PropCardFields.TryMatchMaterialCatalog("透明PMMA", catalog, out mLib, out mName) && mLib == "SK" && mName == " 透明PMMA", "材料库去首空格匹配 SK 透明PMMA");
+            Check(PropCardFields.TryMatchMaterialCatalog("q235-b", catalog, out mLib, out mName) && mLib == "SK" && mName == "Q235-B", "材料库不区分大小写匹配 Q235-B");
+            Check(!PropCardFields.TryMatchMaterialCatalog("SUS304", catalog, out mLib, out mName), "绝不把 SUS304 误匹配为 SUS304不锈钢");
+            Check(!PropCardFields.TryMatchMaterialCatalog("   ", catalog, out mLib, out mName), "空材料不匹配任何库条目");
             Console.WriteLine("PROPCARD ASSERTIONS OK");
         }
     }

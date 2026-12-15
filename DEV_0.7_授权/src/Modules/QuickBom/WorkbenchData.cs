@@ -37,6 +37,10 @@ namespace TianGongCadSuite {
             get { return CanWriteProps && Prop.Dirty; }
         }
 
+        public bool IsMaterialEdited {
+            get { return CanWriteProps && Prop.MaterialEdited; }
+        }
+
         public string RenameProblem {
             get {
                 if (Rename.Problem.Length > 0) return Rename.Problem;
@@ -171,7 +175,29 @@ namespace TianGongCadSuite {
         }
 
         public void SetMaterial(string value) {
-            Bom.Material = PropCardRow.Clean(value);
+            string clean = PropCardRow.Clean(value);
+            Bom.Material = clean;
+            if (CanWriteProps) {
+                Prop.SetMaterial(clean);
+                // 若文件 MechanicalModeling 为空、但 Custom「材料」/「Material」仍有旧值且用户显式清空为 ""，
+                // 必须保留 MaterialEdited=true，确保写入时一并清空 Custom「材料」防止重载后旧材料反弹。
+                if (!Prop.MaterialEdited && clean.Length == 0 && OrigCustomMaterial().Length > 0) {
+                    Prop.MaterialEdited = true;
+                    Prop.EditedMaterial = "";
+                }
+                foreach (var ek in Prop.Edited.Keys.ToList()) {
+                    if (WorkbenchRules.IsMaterialField(ek)) Prop.Edited.Remove(ek);
+                }
+            }
+            ReclassifyIfAuto();
+        }
+
+        public void CommitMaterial(string writtenMaterial) {
+            string clean = PropCardRow.Clean(writtenMaterial);
+            Prop.CommitMaterial(clean);
+            Bom.Material = clean;
+            Bom.BaselineMaterial = clean;
+            Bom.BaselineMaterialLoaded = true;
             ReclassifyIfAuto();
         }
 
@@ -210,6 +236,7 @@ namespace TianGongCadSuite {
             CompanionProblem = "";
             if (Prop.Dirty) {
                 Prop.Edited.Clear();
+                Prop.ClearMaterialEdit();
                 SyncBomFromPropOriginal();
             }
         }
@@ -228,6 +255,20 @@ namespace TianGongCadSuite {
             return "";
         }
 
+        string OrigCustomMaterial() {
+            string fallback = "";
+            foreach (var kv in Prop.Original) {
+                if (string.Equals(kv.Key, "材料", StringComparison.Ordinal)) {
+                    string v = PropCardRow.Clean(kv.Value);
+                    if (v.Length > 0) return v;
+                } else if (fallback.Length == 0 && string.Equals(kv.Key, "Material", StringComparison.OrdinalIgnoreCase)) {
+                    string v = PropCardRow.Clean(kv.Value);
+                    if (v.Length > 0) fallback = v;
+                }
+            }
+            return fallback;
+        }
+
         public void SyncBomFromPropOriginal() {
             string dno = OrigPropValue("图号");
             Bom.DrawingNo = dno.Length > 0 ? dno : Path.GetFileNameWithoutExtension(Bom.ModelPath ?? "");
@@ -244,6 +285,8 @@ namespace TianGongCadSuite {
             Bom.Batch = batch.Length > 0 ? batch : "第一批";
             string prio = OrigPropValue("优先等级");
             Bom.Priority = prio.Length > 0 ? prio : "A";
+            string propMat = PropCardRow.Clean(Prop.Material);
+            Bom.Material = propMat.Length > 0 ? propMat : OrigCustomMaterial();
             ReclassifyIfAuto();
         }
 
@@ -252,16 +295,22 @@ namespace TianGongCadSuite {
         //   · 保留工作台里用户尚未落盘的 Edited 修改（若外部新值已与待写入值一致则自动消脏）；
         //   · 仅更新未被用户编辑的 Bom 核心字段，返回是否有可见内容变化。
         public bool MergeExternalProps(IDictionary<string, string> freshCustom, string freshMaterial, string freshSummaryAuthor, string readProblem) {
+            return MergeExternalProps(freshCustom, freshMaterial, Bom.HasMechanicalMaterialSlot, freshSummaryAuthor, readProblem);
+        }
+
+        public bool MergeExternalProps(IDictionary<string, string> freshCustom, string freshMaterial, bool hasMechanicalMaterialSlot, string freshSummaryAuthor, string readProblem) {
             if (IsDraftOnly) return false;
             bool changed = false;
+            bool hadProblem = Prop.Problem.Length > 0 || Bom.ReadProblem.Length > 0;
             string nextProb = readProblem ?? "";
-            if (!string.Equals(Prop.Problem, nextProb, StringComparison.Ordinal)) {
+            if (!string.Equals(Prop.Problem, nextProb, StringComparison.Ordinal) || !string.Equals(Bom.ReadProblem, nextProb, StringComparison.Ordinal)) {
                 Prop.Problem = nextProb;
                 Bom.ReadProblem = nextProb;
                 changed = true;
             }
             if (nextProb.Length > 0 || freshCustom == null) return changed;
 
+            Bom.HasMechanicalMaterialSlot = hasMechanicalMaterialSlot;
             var normalized = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in freshCustom) {
                 if (!string.IsNullOrEmpty(kv.Key) && !normalized.ContainsKey(kv.Key)) {
@@ -281,18 +330,48 @@ namespace TianGongCadSuite {
                 }
             }
 
-            string cleanMat = PropCardRow.Clean(freshMaterial);
-            if (cleanMat.Length == 0) {
-                string cm;
-                if (normalized.TryGetValue("材料", out cm) && cm.Length > 0) cleanMat = cm;
-                else if (normalized.TryGetValue("Material", out cm) && cm.Length > 0) cleanMat = cm;
-            }
-            if (!string.Equals(Prop.Material ?? "", cleanMat, StringComparison.Ordinal)) {
-                Prop.Material = cleanMat;
-                if (cleanMat.Length > 0 || !string.IsNullOrEmpty(Bom.Material)) {
-                    Bom.Material = cleanMat;
+            string oldPropMat = PropCardRow.Clean(Prop.Material);
+            string oldDisplayMat = oldPropMat.Length > 0 ? oldPropMat : OrigCustomMaterial();
+            string mmMat = PropCardRow.Clean(freshMaterial);
+            string customMat = "";
+            string cm;
+            if (normalized.TryGetValue("材料", out cm) && cm.Length > 0) customMat = cm;
+            else if (normalized.TryGetValue("Material", out cm) && cm.Length > 0) customMat = cm;
+
+            // 有 MechanicalModeling 材料槽位时以该槽位为真实 CAD 基线材料（槽位空而 Custom 非空时保持 Prop.Material="" 以便识别未同步）；
+            // 真正缺少该槽位的模板（如 GB 公制装配.asm）则以 Custom「材料」为权威材料。
+            string cadMat = hasMechanicalMaterialSlot ? mmMat : (mmMat.Length > 0 ? mmMat : customMat);
+            string displayMat = mmMat.Length > 0 ? mmMat : customMat;
+            string cleanEditedMat = PropCardRow.Clean(Prop.EditedMaterial);
+            // 若用户待写入的是清空材料（""），需等 CAD 的 MechanicalModeling 与 Custom「材料」均已清空才消脏，防止未写清空被外部刷新吞掉
+            bool editedMatCaughtUp = Prop.MaterialEdited
+                && string.Equals(cadMat, cleanEditedMat, StringComparison.Ordinal)
+                && (cleanEditedMat.Length > 0 || customMat.Length == 0);
+            Bom.BaselineMaterial = cadMat;
+            Bom.BaselineMaterialLoaded = true;
+            if (!string.Equals(Prop.Material ?? "", cadMat, StringComparison.Ordinal)) {
+                Prop.Material = cadMat;
+                if (Prop.MaterialEdited) {
+                    if (editedMatCaughtUp) {
+                        Prop.ClearMaterialEdit();
+                        Bom.Material = cadMat;
+                    }
+                } else if (displayMat.Length > 0 || !string.IsNullOrEmpty(Bom.Material)) {
+                    Bom.Material = displayMat;
                 }
                 changed = true;
+            } else if (editedMatCaughtUp) {
+                Prop.ClearMaterialEdit();
+                Bom.Material = cadMat;
+                changed = true;
+            } else if (!Prop.MaterialEdited && !string.Equals(PropCardRow.Clean(Bom.Material), displayMat, StringComparison.Ordinal)) {
+                bool shouldAdoptDisplay = (hadProblem && displayMat.Length > 0)
+                    || (string.IsNullOrEmpty(Bom.Material) && displayMat.Length > 0)
+                    || (!hadProblem && string.Equals(PropCardRow.Clean(Bom.Material), oldDisplayMat, StringComparison.Ordinal));
+                if (shouldAdoptDisplay) {
+                    Bom.Material = displayMat;
+                    changed = true;
+                }
             }
 
             if (!changed) return false;
@@ -394,6 +473,8 @@ namespace TianGongCadSuite {
                 IncludeInCodeRequest = Bom.IncludeInCodeRequest,
                 NewBase = Rename.NewBase,
                 EditedProps = new Dictionary<string, string>(Prop.Edited, StringComparer.Ordinal),
+                MaterialEdited = Prop.MaterialEdited,
+                EditedMaterial = Prop.EditedMaterial ?? "",
                 PartName = Bom.PartName,
                 DrawingNo = Bom.DrawingNo,
                 Material = Bom.Material,
@@ -425,6 +506,8 @@ namespace TianGongCadSuite {
             if (s.EditedProps != null) {
                 foreach (var kv in s.EditedProps) Prop.Edited[kv.Key] = kv.Value;
             }
+            Prop.MaterialEdited = s.MaterialEdited;
+            Prop.EditedMaterial = s.EditedMaterial ?? "";
             Bom.PartName = s.PartName;
             Bom.DrawingNo = s.DrawingNo;
             Bom.Material = s.Material;
@@ -452,6 +535,8 @@ namespace TianGongCadSuite {
         public bool IncludeInCodeRequest = true;
         public string NewBase = "";
         public Dictionary<string, string> EditedProps;
+        public bool MaterialEdited;
+        public string EditedMaterial = "";
         public string PartName = "";
         public string DrawingNo = "";
         public string Material = "";
@@ -582,12 +667,17 @@ namespace TianGongCadSuite {
             return false;
         }
 
+        public static bool IsMaterialField(string field) {
+            return string.Equals(field, "材料", StringComparison.Ordinal)
+                || string.Equals(field, "Material", StringComparison.OrdinalIgnoreCase);
+        }
+
         public static List<string> ExtraPropFields(IEnumerable<string> configuredFields) {
             var list = new List<string>();
             if (configuredFields == null) return list;
             foreach (string raw in configuredFields) {
                 string f = (raw ?? "").Trim();
-                if (f.Length == 0 || IsCoreSharedField(f) || list.Contains(f)) continue;
+                if (f.Length == 0 || IsCoreSharedField(f) || IsMaterialField(f) || list.Contains(f)) continue;
                 list.Add(f);
             }
             return list;
@@ -600,9 +690,10 @@ namespace TianGongCadSuite {
         public static WorkbenchRow CreateRow(BomItem bom, Func<string, bool> exists, ICollection<string> preferredPropKeys) {
             if (exists == null) exists = File.Exists;
             string path = bom.ModelPath ?? "";
+            string origMat = bom.BaselineMaterialLoaded ? (bom.BaselineMaterial ?? "") : (bom.Material ?? "");
             var prop = new PropCardRow {
                 Path = path,
-                Material = bom.Material ?? "",
+                Material = PropCardRow.Clean(origMat),
                 Problem = bom.ReadProblem ?? "",
                 Locked = LockReason(path, false)
             };
@@ -623,7 +714,7 @@ namespace TianGongCadSuite {
             try {
                 string full = Path.GetFullPath(path);
                 if (full.IndexOf("Standard Parts", StringComparison.OrdinalIgnoreCase) >= 0
-                    || full.IndexOf("标准件", StringComparison.Ordinal) >= 0) {
+                    || IsStandardPartsFolderPath(full)) {
                     return "标准件库里的共用文件，不修改";
                 }
                 foreach (var root in new[] {
@@ -642,6 +733,24 @@ namespace TianGongCadSuite {
                 }
             } catch { }
             return "";
+        }
+
+        // 仅锁定目录段命中标准件库（如 \标准件\、\标准件库\）的共用文件，
+        // 绝不把「非标准件」目录或文件名里含「标准件」字样的定制加工件误判为只读标准件库。
+        static bool IsStandardPartsFolderPath(string fullPath) {
+            if (string.IsNullOrEmpty(fullPath)) return false;
+            string dir = "";
+            try { dir = Path.GetDirectoryName(fullPath) ?? ""; } catch { }
+            if (dir.Length == 0) return false;
+            string[] segs = dir.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < segs.Length; i++) {
+                string seg = segs[i];
+                if (seg.IndexOf("标准件", StringComparison.Ordinal) >= 0
+                    && seg.IndexOf("非标准件", StringComparison.Ordinal) < 0) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // 构造完整的批量改名批次（主文件 + 可选跟随的同名 .dft / .cfg）并做重名与冲突校验
@@ -832,8 +941,33 @@ namespace TianGongCadSuite {
             return UnsyncedKeysForField(row, field, configuredFields, hostPropCardFields).Count > 0;
         }
 
+        // 表格里展示的材料与文件当前实际材料不一致（如装配记忆恢复了上次手动改过的材料但尚未写入零件）
+        public static bool IsMaterialUnsynced(WorkbenchRow row) {
+            if (row == null || !row.CanWriteProps || row.IsMaterialEdited) return false;
+            string disp = PropCardRow.Clean(row.Bom.Material);
+            if (disp.Length == 0) return false;
+            string orig = PropCardRow.Clean(row.Prop.Material);
+            return !string.Equals(disp, orig, StringComparison.Ordinal);
+        }
+
+        // 计算某一行写入属性卡时是否需要同步写入「材料」字段（含 MechanicalModeling / 材料库与已有 Custom 同步）
+        public static bool TryCollectMaterialWrite(WorkbenchRow row, bool includeUnsynced, out string materialValue) {
+            materialValue = null;
+            if (row == null || !row.CanWriteProps) return false;
+            if (row.IsMaterialEdited) {
+                materialValue = PropCardRow.Clean(row.Bom.Material);
+                return true;
+            }
+            if (includeUnsynced && IsMaterialUnsynced(row)) {
+                materialValue = PropCardRow.Clean(row.Bom.Material);
+                return true;
+            }
+            return false;
+        }
+
         public static bool HasUnsyncedCoreProps(WorkbenchRow row, IList<string> configuredFields, ICollection<string> hostPropCardFields) {
             if (row == null || !row.CanWriteProps) return false;
+            if (IsMaterialUnsynced(row)) return true;
             for (int i = 0; i < CoreSharedPropFields.Length; i++) {
                 if (IsFieldUnsynced(row, CoreSharedPropFields[i], configuredFields, hostPropCardFields)) return true;
             }
@@ -849,6 +983,7 @@ namespace TianGongCadSuite {
         // 完整写入集合计算：
         //   · 覆盖用户显式编辑的所有字段；
         //   · 同步核心 6 列的所有目标别名键（如同时写「零件名称」与「零件名」、「优先等级」与「加工优先等级」）；
+        //   · 材料发生变更且文件已有 Custom「材料」/「Material」（或配置/属性卡显式包含）时一并同步更新，避免与 MechanicalModeling 脱节；
         //   · 把表格已展示但文件里尚为空/缺失的核心默认值（图号 / 数量 / 批次 / 优先等级等）一并落盘，绝不用 fillMissing 写成空串；
         //   · overwriteKeys 明确列出允许覆盖已有键的集合（区别于 fillMissing 补齐的纯空占位键）。
         public static List<KeyValuePair<string, string>> CollectPropWrites(
@@ -861,8 +996,10 @@ namespace TianGongCadSuite {
             overwriteKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var list = new List<KeyValuePair<string, string>>();
             if (row == null || !row.CanWriteProps) return list;
+            string matWriteVal;
+            bool hasMatWrite = TryCollectMaterialWrite(row, includeUnsyncedCore, out matWriteVal);
             bool hasUnsynced = includeUnsyncedCore && HasUnsyncedCoreProps(row, configuredFields, hostPropCardFields);
-            if (!row.PropDirty && !hasUnsynced) return list;
+            if (!row.PropDirty && !hasUnsynced && !hasMatWrite) return list;
 
             var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -903,11 +1040,38 @@ namespace TianGongCadSuite {
                 }
             }
 
+            // 1b. 材料自定义属性镜像同步：仅当文件本身已有 Custom「材料」/「Material」（含任意大小写如 MATERIAL）键、
+            //     或属性卡/配置显式指定时才写 Custom，不给标准 SK 零件凭空制造冗余 Custom 键（标准零件材料主写入 MechanicalModeling / 天工材料表）。
+            if (hasMatWrite) {
+                foreach (var origKey in row.Prop.Original.Keys) {
+                    if (IsMaterialField(origKey) && added.Add(origKey)) {
+                        list.Add(new KeyValuePair<string, string>(origKey, matWriteVal ?? ""));
+                        overwriteKeys.Add(origKey);
+                    }
+                }
+                foreach (var editKey in row.Prop.Edited.Keys) {
+                    if (IsMaterialField(editKey) && added.Add(editKey)) {
+                        list.Add(new KeyValuePair<string, string>(editKey, matWriteVal ?? ""));
+                        overwriteKeys.Add(editKey);
+                    }
+                }
+                string[] matKeys = new[] { "材料", "Material" };
+                for (int i = 0; i < matKeys.Length; i++) {
+                    string mk = matKeys[i];
+                    bool inHost = hostPropCardFields != null && hostPropCardFields.Contains(mk);
+                    bool inConfig = ContainsExact(configuredFields, mk);
+                    if ((inHost || inConfig) && added.Add(mk)) {
+                        list.Add(new KeyValuePair<string, string>(mk, matWriteVal ?? ""));
+                        overwriteKeys.Add(mk);
+                    }
+                }
+            }
+
             // 2. 非核心扩展列（按 configuredFields 顺序写入编辑值或补齐空值）
             if (configuredFields != null) {
                 for (int i = 0; i < configuredFields.Count; i++) {
                     string f = (configuredFields[i] ?? "").Trim();
-                    if (f.Length == 0 || IsCoreSharedField(f) || added.Contains(f)) continue;
+                    if (f.Length == 0 || IsCoreSharedField(f) || IsMaterialField(f) || added.Contains(f)) continue;
                     string ev;
                     if (row.Prop.Edited.TryGetValue(f, out ev)) {
                         added.Add(f);

@@ -374,6 +374,59 @@ namespace TianGongCadSuite {
                 Check(!(bool)hasPending.Invoke(qb, new object[] { target }), "QuickBomForm clears pending prop state after Committed");
                 Check(!writeBtn.Enabled, "QuickBomForm disables writePropsBtn once all properties are synced");
 
+                // 仅修改「材料」列时必须启用「写入属性」按钮并标记行待写入；CommitMaterial 后恢复禁用
+                target.Prop.Material = "#45";
+                target.Bom.Material = "#45";
+                target.Bom.BaselineMaterial = "#45";
+                target.Bom.BaselineMaterialLoaded = true;
+                target.SetMaterial("SUS304不锈钢");
+                updateBtns.Invoke(qb, null);
+                Check((bool)hasPending.Invoke(qb, new object[] { target }), "QuickBomForm detects Material-only edit as pending prop write");
+                Check(writeBtn.Enabled && writeBtn.Text.Contains("(1)"), "QuickBomForm enables writePropsBtn for Material-only edit (text=" + writeBtn.Text + ")");
+                target.CommitMaterial("SUS304不锈钢");
+                updateBtns.Invoke(qb, null);
+                Check(!(bool)hasPending.Invoke(qb, new object[] { target }), "QuickBomForm clears pending prop state after CommitMaterial");
+                Check(!writeBtn.Enabled, "QuickBomForm disables writePropsBtn once Material is committed");
+
+                // 零件有 MechanicalModeling 材料槽位但槽位为空、仅 Custom["材料"] 非空时，必须启用「写入属性」按钮；显式清空也必须保持启用
+                target.Prop.Material = "";
+                target.Prop.Original["材料"] = "Q235-B";
+                target.Bom.Material = "Q235-B";
+                target.Bom.BaselineMaterial = "";
+                target.Bom.BaselineMaterialLoaded = true;
+                target.Bom.HasMechanicalMaterialSlot = true;
+                updateBtns.Invoke(qb, null);
+                Check((bool)hasPending.Invoke(qb, new object[] { target }), "QuickBomForm flags empty-MM + Custom 材料 as pending prop write");
+                Check(writeBtn.Enabled && writeBtn.Text.Contains("(1)"), "QuickBomForm enables writePropsBtn for empty-MM + Custom 材料");
+                target.SetMaterial("");
+                updateBtns.Invoke(qb, null);
+                Check(target.IsMaterialEdited && (bool)hasPending.Invoke(qb, new object[] { target }) && writeBtn.Enabled,
+                    "QuickBomForm keeps writePropsBtn enabled when clearing empty-MM + Custom 材料");
+                target.Prop.Original["材料"] = "";
+                target.CommitMaterial("");
+                updateBtns.Invoke(qb, null);
+                Check(!(bool)hasPending.Invoke(qb, new object[] { target }) && !writeBtn.Enabled, "QuickBomForm clears pending state once cleared empty-MM material is committed");
+                target.Prop.Material = "";
+                target.Prop.Original["材料"] = "Q235-B";
+                target.Bom.Material = "Q235-B";
+                target.CommitMaterial("Q235-B");
+                updateBtns.Invoke(qb, null);
+                Check(!(bool)hasPending.Invoke(qb, new object[] { target }) && !writeBtn.Enabled, "QuickBomForm clears pending state once empty-MM material is committed");
+
+                // 读取失败行在补读属性合并后恢复 CanWriteProps 且不产生虚假待写入状态
+                target.Prop.Problem = "读属性失败：共享违例";
+                target.Bom.ReadProblem = target.Prop.Problem;
+                target.Prop.Material = "";
+                target.Bom.Material = "";
+                target.Bom.BaselineMaterial = "";
+                updateBtns.Invoke(qb, null);
+                Check(!target.CanWriteProps && !writeBtn.Enabled, "QuickBomForm disables writePropsBtn when row has ReadProblem");
+                Check(target.MergeExternalProps(new Dictionary<string, string>(target.Prop.Original, StringComparer.OrdinalIgnoreCase), "Q235-B", true, "", ""),
+                    "QuickBomForm row recovers cleanly via MergeExternalProps");
+                updateBtns.Invoke(qb, null);
+                Check(target.CanWriteProps && target.Prop.Problem == "" && target.Bom.ReadProblem == "" && !writeBtn.Enabled,
+                    "QuickBomForm restores CanWriteProps after recovery without false pending write");
+
                 // 验证「刷新属性」右上角按钮存在，且外部修改 零件名 后 MergeExternalProps 优先显示新值
                 Control refreshBtn = FindControlByText(qb, "刷新属性", "刷新属性");
                 Check(refreshBtn != null, "QuickBomForm exposes 刷新属性 header button");

@@ -66,6 +66,8 @@ namespace TianGongCadSuite {
 
         // 首次从 CAD 读出的基线值（供装配记忆区分「表格手动改过」与「CAD 模型本身改过」）
         public string BaselineMaterial = "";
+        public bool BaselineMaterialLoaded;
+        public bool HasMechanicalMaterialSlot;  // 文件是否具备 MechanicalModeling 材料槽位（.par/.psm/SK装配.asm 为 true；无槽位模板如 GB 公制装配.asm 为 false）
         public string BaselineChangeReason = "正常设计";
         public string BaselineRemark = "";
         public string BaselineCode = "";
