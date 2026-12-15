@@ -110,10 +110,7 @@ namespace TianGongCadSuite {
                 TianGongCadSuite.Licensing.LicenseTestHooks.GateOverride = 0;
                 try {
                     using (var fc = new FormatConvertForm()) {
-                        fc.ShowInTaskbar = false;
-                        fc.StartPosition = FormStartPosition.Manual;
-                        fc.Location = new System.Drawing.Point(-20000, -20000);
-                        fc.Show();
+                        SilentUiTestHost.ShowSilent(fc);
                         Check(fc.TestOutputMode == ConvertOutputMode.InPlace, "FormatConvertForm defaults to InPlace (Scheme B)");
                         fc.TestAddSources(new[] { stA, stB });
                         fc.GoPageForTest(1);
@@ -289,7 +286,7 @@ namespace TianGongCadSuite {
                     Check(!previewCtrl.Visible && toggleBtn.Text == "显示预览",
                         "QuickBomForm preview defaults to OFF before Show() even when choices.tsv has quickbom.preview=1");
 
-                    qb.Show();
+                    SilentUiTestHost.ShowSilent(qb);
                     Application.DoEvents();
                     Check(!previewCtrl.Visible && toggleBtn.Text == "显示预览",
                         "QuickBomForm preview stays OFF after Show() even when choices.tsv has quickbom.preview=1");
@@ -628,10 +625,10 @@ namespace TianGongCadSuite {
                     Check(lbl != null && lbl.Text.Contains(Path.GetFileName(tmp)),
                         "LineupExportPanel populates sourceLabel even while parent panel is hidden");
                     // Show in a dummy container to verify btnRollbackSource was actually toggled visible
-                    using (var host = new Form { Width = 900, Height = 650, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Left = -3000, Top = -3000 }) {
+                    using (var host = new Form { Width = 900, Height = 650 }) {
                         host.Controls.Add(panel);
                         panel.Visible = true;
-                        host.Show();
+                        SilentUiTestHost.ShowSilent(host);
                         Check(rb != null && rb.Visible, "LineupExportPanel shows btnRollbackSource after hidden-parent refresh");
                         host.Close();
                     }

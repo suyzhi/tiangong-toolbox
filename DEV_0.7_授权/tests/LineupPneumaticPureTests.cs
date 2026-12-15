@@ -133,7 +133,7 @@ static class LineupPneumaticPureTests {
             p.Save(Path.ChangeExtension(asm, ".lineup.xml"));
 
             using (var form = new LineupTableForm(asm, Path.Combine(tmpDir, "models.xml"))) {
-                form.Show();
+                SilentUiTestHost.ShowSilent(form);
                 Application.DoEvents();
                 Check(form.ActiveViewMode == 0 && form.PneumaticView.Visible, "opens in Mode 0 (Pneumatic Island workspace) by default");
                 Check(form.Grid.Columns["原位"].Visible && form.Grid.Columns["安装方式"].Visible, "underlying Grid retains home & mounting visibility in Mode 0");
@@ -382,7 +382,7 @@ static class LineupPneumaticPureTests {
         cat.Save(libPath);
         bool persisted = false;
         using (var libForm = new LineupModelLibraryForm(cat, libPath, false, "", 0, null, c => { c.Save(libPath); persisted = true; }, null, () => LineupModelCatalog.LoadSeed(null))) {
-            libForm.Show();
+            SilentUiTestHost.ShowSilent(libForm);
             Application.DoEvents();
             libForm.SelectCategoryForTest("气缸");
             Check(libForm.VisibleEntriesForTest.Count > 0 && libForm.VisibleEntriesForTest.All(e => e.Category == "气缸"), "Manage mode filters cleanly to 气缸");
@@ -714,7 +714,7 @@ static class LineupPneumaticPureTests {
         uiProj.Save(Path.ChangeExtension(asm, ".lineup.xml"));
 
         using (var form = new LineupTableForm(asm, Path.Combine(tmpDir, "move-lib.xml"))) {
-            form.Show();
+            SilentUiTestHost.ShowSilent(form);
             Application.DoEvents();
             Check(form.ActiveViewMode == 0, "form opens in pneumatic mode (0)");
             var pgGrid = form.PneumaticView.Grid;
@@ -795,7 +795,7 @@ static class LineupPneumaticPureTests {
         // 2. 空表 MinimumSize (860x520) 无顶部卡片负坐标裁切 + 顶栏 StepPill 不重叠
         string emptyAsm = Path.Combine(tmpDir, "empty-min.asm");
         using (var ef = new LineupTableForm(emptyAsm, Path.Combine(tmpDir, "empty-models.xml"))) {
-            ef.Show();
+            SilentUiTestHost.ShowSilent(ef);
             ef.Size = ef.MinimumSize;
             Application.DoEvents();
             var emptyHostField = typeof(LineupTableForm).GetField("emptyHost", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
@@ -817,7 +817,7 @@ static class LineupPneumaticPureTests {
         proj.Save(Path.ChangeExtension(asm, ".lineup.xml"));
 
         using (var form = new LineupTableForm(asm, lib)) {
-            form.Show();
+            SilentUiTestHost.ShowSilent(form);
             form.Size = form.MinimumSize;
             Application.DoEvents();
 
@@ -880,7 +880,7 @@ static class LineupPneumaticPureTests {
         string pickLib = Path.Combine(tmpDir, "pick-lib.xml");
         cat.Save(pickLib);
         using (var libPick = new LineupModelLibraryForm(cat, pickLib, true, "气缸", 0, "OP10-Y1C01", c => c.Save(pickLib), null, () => LineupModelCatalog.LoadSeed(null))) {
-            libPick.Show();
+            SilentUiTestHost.ShowSilent(libPick);
             libPick.Size = libPick.MinimumSize;
             Application.DoEvents();
             var btnExport = (Button)typeof(LineupModelLibraryForm).GetField("btnExport", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(libPick);
@@ -960,7 +960,7 @@ static class LineupPneumaticPureTests {
 
         // 4. 真实窗体验证四步导航、步骤②机构/状态/搜索筛选、贴边模式、悬浮截图条、步骤④导出置顶
         using (var form = new LineupTableForm(asm, Path.Combine(tmpDir, "wf4-models.xml"))) {
-            form.Show();
+            SilentUiTestHost.ShowSilent(form);
             Application.DoEvents();
             Check(form.CurrentStepIndex == 0, "form opens on Step 0 (导入清单)");
 
@@ -1050,7 +1050,7 @@ static class LineupPneumaticPureTests {
         vProj.Records.AddRange(new[] { v1, v2, v3 });
         vProj.Save(Path.ChangeExtension(asmValve, ".lineup.xml"));
         using (var form = new LineupTableForm(asmValve, Path.Combine(tmpDir, "wf4-valve-models.xml"))) {
-            form.Show();
+            SilentUiTestHost.ShowSilent(form);
             form.GoStep(1);
             Application.DoEvents();
             Check(form.ModelMarkView.VisibleItemCount == 3, "ModelMarkPanel Primary view includes all 3 valves on Y2");
@@ -1095,7 +1095,7 @@ static class LineupPneumaticPureTests {
 
         // 重开验证步骤③防抖窗口内 Undo 与悬浮截图条模式切换
         using (var form = new LineupTableForm(asmValve, Path.Combine(tmpDir, "wf4-valve-models.xml"))) {
-            form.Show();
+            SilentUiTestHost.ShowSilent(form);
             form.GoStep(2);
             Application.DoEvents();
             Check(form.CadStudioView.HasPages, "Step 3 reloads saved page for debounce undo test");

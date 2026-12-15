@@ -206,10 +206,7 @@ namespace TianGongCadSuite {
         static void ResponsiveLayoutUiState(){
             // 1. AutoHoleForm：12 组参考孔 + 沉孔/盲孔/倒角，在默认尺寸、最小尺寸与极窄/极矮尺寸下零遮挡零裁切
             using (var form = new AutoHoleForm(null, null)) {
-                form.ShowInTaskbar = false;
-                form.StartPosition = W.FormStartPosition.Manual;
-                form.Location = new System.Drawing.Point(-20000, -20000);
-                form.Show();
+                SilentUiTestHost.ShowSilent(form);
                 W.Application.DoEvents();
                 double[] dias = { 2.5, 3.2, 4.2, 5.0, 6.6, 8.5, 10.2, 11.0, 13.5, 16.0, 17.5, 22.0 };
                 for (int i = 0; i < dias.Length; i++) form.AddReferenceForTest(dias[i], i + 2);
@@ -249,10 +246,7 @@ namespace TianGongCadSuite {
 
             // 2. AutoHolePatternForm：排布页与孔规格页在最小尺寸与窄窗下零裁切零遮挡
             using (var form = new AutoHolePatternForm(null, (SolidEdgeAssembly.AssemblyDocument)null)) {
-                form.ShowInTaskbar = false;
-                form.StartPosition = W.FormStartPosition.Manual;
-                form.Location = new System.Drawing.Point(-20000, -20000);
-                form.Show();
+                SilentUiTestHost.ShowSilent(form);
                 form.GoPageForTest(1);
                 form.Size = form.MinimumSize;
                 W.Application.DoEvents();
@@ -270,20 +264,17 @@ namespace TianGongCadSuite {
 
             // 3. HoleEditForm / AutoHoleCheckForm / HoleRulesForm / HoleCheckOptionsForm
             using (var form = new HoleEditForm(null, (SolidEdgeAssembly.AssemblyDocument)null)) {
-                form.ShowInTaskbar = false; form.StartPosition = W.FormStartPosition.Manual; form.Location = new System.Drawing.Point(-20000, -20000);
-                form.Show(); form.GoPageForTest(1); form.Size = form.MinimumSize; W.Application.DoEvents();
+                SilentUiTestHost.ShowSilent(form); form.GoPageForTest(1); form.Size = form.MinimumSize; W.Application.DoEvents();
                 AssertNoOverlapOrGridClip("HoleEdit p1 minsize", form);
                 form.Close();
             }
             using (var form = new AutoHoleCheckForm(null, null)) {
-                form.ShowInTaskbar = false; form.StartPosition = W.FormStartPosition.Manual; form.Location = new System.Drawing.Point(-20000, -20000);
-                form.Show(); form.MinimumSize = new System.Drawing.Size(100, 100); form.Size = new System.Drawing.Size(Ui.S(760), Ui.S(440)); W.Application.DoEvents();
+                SilentUiTestHost.ShowSilent(form); form.MinimumSize = new System.Drawing.Size(100, 100); form.Size = new System.Drawing.Size(Ui.S(760), Ui.S(440)); W.Application.DoEvents();
                 AssertNoOverlapOrGridClip("HoleCheck short", form);
                 form.Close();
             }
             using (var form = new HoleRulesForm(HoleRuleBook.Current)) {
-                form.ShowInTaskbar = false; form.StartPosition = W.FormStartPosition.Manual; form.Location = new System.Drawing.Point(-20000, -20000);
-                form.Show(); W.Application.DoEvents();
+                SilentUiTestHost.ShowSilent(form); W.Application.DoEvents();
                 AssertNoOverlapOrGridClip("HoleRules default", form);
                 form.Size = form.MinimumSize; W.Application.DoEvents();
                 AssertNoOverlapOrGridClip("HoleRules min", form);
@@ -293,19 +284,18 @@ namespace TianGongCadSuite {
                 form.Close();
             }
             using (var form = new HoleCheckOptionsForm(new HoleCheckOptions())) {
-                form.ShowInTaskbar = false; form.StartPosition = W.FormStartPosition.Manual; form.Location = new System.Drawing.Point(-20000, -20000);
-                form.Show(); W.Application.DoEvents();
+                SilentUiTestHost.ShowSilent(form); W.Application.DoEvents();
                 AssertNoOverlapOrGridClip("HoleCheckOptions default", form);
                 form.Close();
             }
 
             // 4. VerticalStack 溢出时自动出现垂直滚动条（无水平滚动条），且滚动后重排必须保持 AutoScrollPosition 偏移，不跳回顶部也不发生重叠
-            using (var host = new W.Form { ShowInTaskbar = false, StartPosition = W.FormStartPosition.Manual, Location = new System.Drawing.Point(-20000, -20000), ClientSize = new System.Drawing.Size(300, 160) }) {
+            using (var host = new W.Form { ClientSize = new System.Drawing.Size(300, 160) }) {
                 var vs = new VerticalStack { Dock = W.DockStyle.Fill, Padding = new W.Padding(0), Gap = 10, AutoScroll = true };
                 var p1 = new W.Panel { Height = 100 }; var p2 = new W.Panel { Height = 100 }; var p3 = new W.Panel { Height = 100 };
                 vs.Add(p1); vs.Add(p2); vs.Add(p3);
                 host.Controls.Add(vs);
-                host.Show(); W.Application.DoEvents();
+                SilentUiTestHost.ShowSilent(host); W.Application.DoEvents();
                 Assert(vs.VerticalScroll.Visible && !vs.HorizontalScroll.Visible,
                     "VerticalStack 内容超限时自动出现垂直滚动条且无水平滚动条：V=" + vs.VerticalScroll.Visible + " H=" + vs.HorizontalScroll.Visible);
                 vs.AutoScrollPosition = new System.Drawing.Point(0, 60);

@@ -107,10 +107,7 @@ namespace PanelTests {
         static void UiLayoutChecks(UpdateManifest m, Action<string, bool> check){
             // 1. UpdateForm 最小尺寸与按钮无重叠/无截断
             using (var f = new UpdateForm(m)) {
-                f.ShowInTaskbar = false;
-                f.StartPosition = FormStartPosition.Manual;
-                f.Location = new Point(-20000, -20000);
-                f.Show();
+                SilentUiTestHost.ShowSilent(f);
                 f.Size = f.MinimumSize;
                 Application.DoEvents();
                 f.FinishForTest(null, "超时测试");
