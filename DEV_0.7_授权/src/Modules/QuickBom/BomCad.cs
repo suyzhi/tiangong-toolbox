@@ -25,6 +25,7 @@ namespace TianGongCadSuite {
     //      · .jpg 经工程图 SheetWindow.SaveAsImage 导出（实测 DraftDocument.SaveCopyAs(".jpg") 写出的是 OLE 复合文档而非真 JPEG）。
     //   4. 可选离屏渲染三维等轴测缩略图 PNG（复用 PreviewMesh + MeshView），写进《加工件清单.xlsx》。
     public sealed class BomCad {
+        const string IntelligentToolAddInGuid = "{B4EC3F0C-E110-4578-84B5-4DF733BD79D4}";
         readonly F.Application app;
         readonly HashSet<string> hostPropCardFields;
         public readonly List<string> SkippedSubs = new List<string>();
@@ -382,6 +383,7 @@ namespace TianGongCadSuite {
         public void ReadProperties(BomItem item, object loadedDoc, Func<object> lazyDocFallback = null) {
             if (item == null || string.IsNullOrEmpty(item.ModelPath)) return;
             var custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var standard = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string material = "", summaryAuthor = "";
             bool hasMmSlot = false;
 
@@ -393,13 +395,14 @@ namespace TianGongCadSuite {
                 try {
                     string m = "", auth = "";
                     bool mmFlag = false;
-                    Attempt("读文档属性", () => { custom.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(openDoc, custom, ref m, out mmFlag, ref auth); return true; });
+                    Attempt("读文档属性", () => { custom.Clear(); standard.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(openDoc, custom, standard, ref m, out mmFlag, ref auth); return true; });
                     material = m;
                     hasMmSlot = mmFlag;
                     summaryAuthor = auth;
                     ok = true;
                 } catch {
                     custom.Clear();
+                    standard.Clear();
                     material = "";
                     hasMmSlot = false;
                     summaryAuthor = "";
@@ -410,9 +413,12 @@ namespace TianGongCadSuite {
                     sets = Activator.CreateInstance(Type.GetTypeFromProgID("SolidEdge.FileProperties"));
                     LateCall(sets, "Open", item.ModelPath, true);
                     ReadFilePropsSet(sets, "Custom", custom);
+                    PropCardCad.ReadFileStandardProps(sets, standard);
                     material = ReadFileMechanicalMaterial(sets, out hasMmSlot);
-                    summaryAuthor = ReadFilePropSingle(sets, "SummaryInformation", "作者");
-                    if (summaryAuthor.Length == 0) summaryAuthor = ReadFilePropSingle(sets, "SummaryInformation", "Author");
+                    if (!standard.TryGetValue("作者", out summaryAuthor) || summaryAuthor.Length == 0) {
+                        summaryAuthor = ReadFilePropSingle(sets, "SummaryInformation", "作者");
+                        if (summaryAuthor.Length == 0) summaryAuthor = ReadFilePropSingle(sets, "SummaryInformation", "Author");
+                    }
                     ok = true;
                 } catch (Exception e) {
                     // 文件被天工占用（如加密件在已打开装配里被加载导致共享违例 / 属性名称无效）时回退读装配内存实例文档，防止误标读取失败导致整行无法写属性
@@ -421,7 +427,7 @@ namespace TianGongCadSuite {
                         try {
                             string m = "", auth = "";
                             bool mmFlag = false;
-                            Attempt("回退读文档属性", () => { custom.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(fallbackDoc, custom, ref m, out mmFlag, ref auth); return true; });
+                            Attempt("回退读文档属性", () => { custom.Clear(); standard.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(fallbackDoc, custom, standard, ref m, out mmFlag, ref auth); return true; });
                             material = m;
                             hasMmSlot = mmFlag;
                             summaryAuthor = auth;
@@ -441,20 +447,28 @@ namespace TianGongCadSuite {
 
             if (!ok) return;
 
-            ApplyReadPropertiesToItem(item, custom, material, hasMmSlot, summaryAuthor);
+            ApplyReadPropertiesToItem(item, custom, standard, material, hasMmSlot, summaryAuthor);
         }
 
-        void ApplyReadPropertiesToItem(BomItem item, Dictionary<string, string> custom, string material, bool hasMmSlot, string summaryAuthor) {
+        void ApplyReadPropertiesToItem(BomItem item, Dictionary<string, string> custom, Dictionary<string, string> standard, string material, bool hasMmSlot, string summaryAuthor) {
             item.ReadProblem = "";
             item.HasMechanicalMaterialSlot = hasMmSlot;
             item.RawCustomProps.Clear();
             foreach (var kv in custom) item.RawCustomProps[kv.Key] = kv.Value ?? "";
+            item.RawStandardProps.Clear();
+            if (standard != null) {
+                foreach (var kv in standard) item.RawStandardProps[kv.Key] = kv.Value ?? "";
+            }
 
             string partName = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "零件名称", "零件名", "名称", "标题", "Title" }, hostPropCardFields));
             if (partName.Length > 0) item.PartName = partName;
 
             string dno = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "图号", "零件图号", "代号" }, hostPropCardFields));
-            if (dno.Length > 0) item.DrawingNo = dno;
+            if (dno.Length > 0) {
+                item.DrawingNo = WorkbenchRules.ShouldPreferFileNameDrawingNo(item.ModelPath, dno)
+                    ? WorkbenchRules.PreferredFileNameDrawingNo(item.ModelPath)
+                    : dno;
+            }
 
             // 当文件具备 MechanicalModeling 材料槽位（.par / .psm / SK装配.asm）且该槽位为空、仅 Custom「材料」非空时：
             // 表格展示与清单导出可回退显示 Custom 材料，但 BaselineMaterial 保留真实空的 CAD 槽位基线，
@@ -490,7 +504,7 @@ namespace TianGongCadSuite {
             string code = FirstNonEmpty(custom, "编码", "物料编码", "ERP编码");
             if (code.Length > 0) item.Code = code;
 
-            string catText = FirstNonEmpty(custom, "八大类类别", "零件八大类", "八大类");
+            string catText = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "零件八大类", "八大类类别", "八大类" }, hostPropCardFields));
             int cat = BomRules.ParseCategory(catText);
             if (cat >= 1 && cat <= 8) {
                 item.Category = cat;
@@ -498,8 +512,37 @@ namespace TianGongCadSuite {
                 item.CategoryReason = "来自属性卡";
             }
 
-            item.ProjectNameHint = FirstNonEmpty(custom, "项目名称");
-            string designer = FirstNonEmpty(custom, WorkbenchRules.OrderedKeys(new[] { "设计", "作者", "设计者" }, hostPropCardFields));
+            string projHint = FirstNonEmpty(custom, "项目名称");
+            if (projHint.Length == 0 && standard != null) {
+                string stdProj;
+                if (standard.TryGetValue("项目名", out stdProj) && !string.IsNullOrWhiteSpace(stdProj)) projHint = stdProj.Trim();
+            }
+            item.ProjectNameHint = projHint;
+
+            string designer = "";
+            var designerKeys = WorkbenchRules.OrderedKeys(new[] { "设计", "作者", "Author", "设计者" }, hostPropCardFields);
+            for (int i = 0; i < designerKeys.Length; i++) {
+                string dk = designerKeys[i];
+                var dkSpec = PropCardStandardProps.Find(dk);
+                if (dkSpec != null && string.Equals(dkSpec.CanonicalKey, "作者", StringComparison.Ordinal) && standard != null) {
+                    string stdAuth;
+                    if (standard.TryGetValue("作者", out stdAuth) && !string.IsNullOrWhiteSpace(stdAuth) && !IsGenericUser(stdAuth)) {
+                        designer = stdAuth.Trim();
+                        break;
+                    }
+                }
+                string dv;
+                if (custom.TryGetValue(dk, out dv) && !string.IsNullOrWhiteSpace(dv) && !IsGenericUser(dv)) {
+                    designer = dv.Trim();
+                    break;
+                }
+            }
+            if (designer.Length == 0 && standard != null) {
+                string stdAuth;
+                if (standard.TryGetValue("作者", out stdAuth) && !string.IsNullOrWhiteSpace(stdAuth) && !IsGenericUser(stdAuth)) {
+                    designer = stdAuth.Trim();
+                }
+            }
             if (designer.Length == 0 && summaryAuthor.Length > 0 && !IsGenericUser(summaryAuthor)) designer = summaryAuthor;
             item.DesignerHint = designer;
         }
@@ -540,27 +583,36 @@ namespace TianGongCadSuite {
         }
 
         public bool TryReadOpenDocRawProps(object doc, out Dictionary<string, string> custom, out string material, out string summaryAuthor) {
+            Dictionary<string, string> ignoredStd;
             bool ignoredMm;
-            return TryReadOpenDocRawProps(doc, out custom, out material, out ignoredMm, out summaryAuthor);
+            return TryReadOpenDocRawProps(doc, out custom, out ignoredStd, out material, out ignoredMm, out summaryAuthor);
         }
 
         public bool TryReadOpenDocRawProps(object doc, out Dictionary<string, string> custom, out string material, out bool hasMechanicalMaterialSlot, out string summaryAuthor) {
+            Dictionary<string, string> ignoredStd;
+            return TryReadOpenDocRawProps(doc, out custom, out ignoredStd, out material, out hasMechanicalMaterialSlot, out summaryAuthor);
+        }
+
+        public bool TryReadOpenDocRawProps(object doc, out Dictionary<string, string> custom, out Dictionary<string, string> standard, out string material, out bool hasMechanicalMaterialSlot, out string summaryAuthor) {
             custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            standard = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             material = "";
             hasMechanicalMaterialSlot = false;
             summaryAuthor = "";
             if (doc == null) return false;
             try {
                 var c = custom;
+                var std = standard;
                 string m = "", auth = "";
                 bool mmFlag = false;
-                Attempt("读打开文档最新属性", () => { c.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(doc, c, ref m, out mmFlag, ref auth); return true; });
+                Attempt("读打开文档最新属性", () => { c.Clear(); std.Clear(); m = ""; auth = ""; mmFlag = false; ReadDocPropsWithHost(doc, c, std, ref m, out mmFlag, ref auth); return true; });
                 material = m;
                 hasMechanicalMaterialSlot = mmFlag;
                 summaryAuthor = IsGenericUser(auth) ? "" : auth;
                 return true;
             } catch {
                 custom.Clear();
+                standard.Clear();
                 material = "";
                 hasMechanicalMaterialSlot = false;
                 summaryAuthor = "";
@@ -571,13 +623,21 @@ namespace TianGongCadSuite {
         // 手动「刷新属性」：优先读内存文档（含直接打开文档及可选的装配实例内存文档），否则读磁盘 FileProperties
         public bool ReadFreshRawProps(string modelPath, IDictionary<string, object> directOpenDocs, Func<object> lazyDocFallback,
             out Dictionary<string, string> custom, out string material, out string summaryAuthor, out string readProblem) {
+            Dictionary<string, string> ignoredStd;
             bool ignoredMm;
-            return ReadFreshRawProps(modelPath, directOpenDocs, lazyDocFallback, out custom, out material, out ignoredMm, out summaryAuthor, out readProblem);
+            return ReadFreshRawProps(modelPath, directOpenDocs, lazyDocFallback, out custom, out ignoredStd, out material, out ignoredMm, out summaryAuthor, out readProblem);
         }
 
         public bool ReadFreshRawProps(string modelPath, IDictionary<string, object> directOpenDocs, Func<object> lazyDocFallback,
             out Dictionary<string, string> custom, out string material, out bool hasMechanicalMaterialSlot, out string summaryAuthor, out string readProblem) {
+            Dictionary<string, string> ignoredStd;
+            return ReadFreshRawProps(modelPath, directOpenDocs, lazyDocFallback, out custom, out ignoredStd, out material, out hasMechanicalMaterialSlot, out summaryAuthor, out readProblem);
+        }
+
+        public bool ReadFreshRawProps(string modelPath, IDictionary<string, object> directOpenDocs, Func<object> lazyDocFallback,
+            out Dictionary<string, string> custom, out Dictionary<string, string> standard, out string material, out bool hasMechanicalMaterialSlot, out string summaryAuthor, out string readProblem) {
             custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            standard = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             material = "";
             hasMechanicalMaterialSlot = false;
             summaryAuthor = "";
@@ -589,7 +649,7 @@ namespace TianGongCadSuite {
             object openDoc = null;
             if (directOpenDocs != null) directOpenDocs.TryGetValue(key, out openDoc);
             if (openDoc == null) openDoc = FindDirectOrDraftOpenDoc(key);
-            if (openDoc != null && TryReadOpenDocRawProps(openDoc, out custom, out material, out hasMechanicalMaterialSlot, out summaryAuthor)) {
+            if (openDoc != null && TryReadOpenDocRawProps(openDoc, out custom, out standard, out material, out hasMechanicalMaterialSlot, out summaryAuthor)) {
                 return true;
             }
 
@@ -598,14 +658,18 @@ namespace TianGongCadSuite {
                 sets = Activator.CreateInstance(Type.GetTypeFromProgID("SolidEdge.FileProperties"));
                 LateCall(sets, "Open", modelPath, true);
                 ReadFilePropsSet(sets, "Custom", custom);
+                PropCardCad.ReadFileStandardProps(sets, standard);
                 material = ReadFileMechanicalMaterial(sets, out hasMechanicalMaterialSlot);
-                string auth = ReadFilePropSingle(sets, "SummaryInformation", "作者");
-                if (auth.Length == 0) auth = ReadFilePropSingle(sets, "SummaryInformation", "Author");
+                string auth;
+                if (!standard.TryGetValue("作者", out auth) || auth.Length == 0) {
+                    auth = ReadFilePropSingle(sets, "SummaryInformation", "作者");
+                    if (auth.Length == 0) auth = ReadFilePropSingle(sets, "SummaryInformation", "Author");
+                }
                 summaryAuthor = IsGenericUser(auth) ? "" : auth;
                 return true;
             } catch (Exception e) {
                 object fb = lazyDocFallback != null ? lazyDocFallback() : null;
-                if (fb != null && TryReadOpenDocRawProps(fb, out custom, out material, out hasMechanicalMaterialSlot, out summaryAuthor)) {
+                if (fb != null && TryReadOpenDocRawProps(fb, out custom, out standard, out material, out hasMechanicalMaterialSlot, out summaryAuthor)) {
                     return true;
                 }
                 readProblem = "读属性失败：" + UnwrapMsg(e);
@@ -617,7 +681,7 @@ namespace TianGongCadSuite {
 
         // 批量读取选中零件的真实外形尺寸和质量（用于八大类准确判别）
         public int LoadMetricsForItems(IList<BomItem> items, Action<string> pulse, Func<bool> shouldStop) {
-            return LoadMetricsForItems(items, pulse, shouldStop, null);
+            return LoadMetricsForItems(items, pulse, shouldStop, (Action<BomItem, Dictionary<string, string>, Dictionary<string, string>, string, bool, string>)null);
         }
 
         public int LoadMetricsForItems(
@@ -625,6 +689,16 @@ namespace TianGongCadSuite {
             Action<string> pulse,
             Func<bool> shouldStop,
             Action<BomItem, Dictionary<string, string>, string, bool, string> onPropsRead) {
+            return LoadMetricsForItems(items, pulse, shouldStop, onPropsRead == null
+                ? (Action<BomItem, Dictionary<string, string>, Dictionary<string, string>, string, bool, string>)null
+                : (bom, custom, std, mat, hasMm, auth) => onPropsRead(bom, custom, mat, hasMm, auth));
+        }
+
+        public int LoadMetricsForItems(
+            IList<BomItem> items,
+            Action<string> pulse,
+            Func<bool> shouldStop,
+            Action<BomItem, Dictionary<string, string>, Dictionary<string, string>, string, bool, string> onPropsRead) {
             if (app == null || items == null) return 0;
             int loaded = 0;
             bool oldAlerts = true;
@@ -654,19 +728,20 @@ namespace TianGongCadSuite {
                             // 顺便补读之前可能读不到的属性（通过 onPropsRead 统一合并进 WorkbenchRow.Prop，避免只改 BomItem 造成 CanWriteProps/BaselineMaterial 脱节）
                             if (string.IsNullOrEmpty(item.Material) || item.ReadProblem.Length > 0) {
                                 var custom = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                var standard = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                                 string m = "", auth = "";
                                 bool hasMmSlot = false;
                                 try {
                                     Attempt("补读打开文档属性", () => {
-                                        custom.Clear(); m = ""; auth = ""; hasMmSlot = false;
-                                        ReadDocPropsWithHost(doc, custom, ref m, out hasMmSlot, ref auth);
+                                        custom.Clear(); standard.Clear(); m = ""; auth = ""; hasMmSlot = false;
+                                        ReadDocPropsWithHost(doc, custom, standard, ref m, out hasMmSlot, ref auth);
                                         return true;
                                     });
                                     string cleanAuth = IsGenericUser(auth) ? "" : auth;
                                     if (onPropsRead != null) {
-                                        onPropsRead(item, custom, m, hasMmSlot, cleanAuth);
+                                        onPropsRead(item, custom, standard, m, hasMmSlot, cleanAuth);
                                     } else {
-                                        ApplyMetricsFallbackProps(item, custom, m, hasMmSlot, cleanAuth);
+                                        ApplyMetricsFallbackProps(item, custom, standard, m, hasMmSlot, cleanAuth);
                                     }
                                 } catch { }
                             }
@@ -685,10 +760,10 @@ namespace TianGongCadSuite {
             return loaded;
         }
 
-        void ApplyMetricsFallbackProps(BomItem item, Dictionary<string, string> custom, string material, bool hasMmSlot, string summaryAuthor) {
+        void ApplyMetricsFallbackProps(BomItem item, Dictionary<string, string> custom, Dictionary<string, string> standard, string material, bool hasMmSlot, string summaryAuthor) {
             if (item == null || custom == null) return;
             if (item.ReadProblem.Length > 0) {
-                ApplyReadPropertiesToItem(item, custom, material, hasMmSlot, summaryAuthor);
+                ApplyReadPropertiesToItem(item, custom, standard, material, hasMmSlot, summaryAuthor);
                 if (string.IsNullOrWhiteSpace(item.DrawingNo)) item.DrawingNo = Path.GetFileNameWithoutExtension(item.ModelPath ?? "");
                 if (string.IsNullOrWhiteSpace(item.PartName)) item.PartName = item.DrawingNo;
                 if (item.PropQuantity > 0) item.Quantity = item.PropQuantity;
@@ -697,6 +772,9 @@ namespace TianGongCadSuite {
             item.HasMechanicalMaterialSlot = hasMmSlot;
             if (item.RawCustomProps.Count == 0 && custom.Count > 0) {
                 foreach (var kv in custom) item.RawCustomProps[kv.Key] = kv.Value ?? "";
+            }
+            if (item.RawStandardProps.Count == 0 && standard != null && standard.Count > 0) {
+                foreach (var kv in standard) item.RawStandardProps[kv.Key] = kv.Value ?? "";
             }
             string mmMat = (material ?? "").Trim();
             string customMat = FirstNonEmpty(custom, "材料", "Material");
@@ -880,6 +958,11 @@ namespace TianGongCadSuite {
             try { originalActive = app != null ? app.ActiveDocument : null; } catch { }
             bool oldAlerts = true;
             try { if (app != null) oldAlerts = app.DisplayAlerts; } catch { }
+            bool oldScreen = true;
+            bool screenCaptured = false;
+            F.AddIn suspendedHostAddIn = null;
+            bool hostSuspendTried = false;
+            Dictionary<string, A.Occurrence> openAsmOccMap = null;
 
             try {
                 if (app != null) { try { app.DisplayAlerts = false; } catch { } }
@@ -892,7 +975,11 @@ namespace TianGongCadSuite {
                     string safeBase = BomRules.SanitizeFileName(item.DrawingNo);
                     if (options.IncludeNative3d && File.Exists(item.ModelPath)) {
                         string dst3d = Path.Combine(options.OutputFolder, safeBase + item.ModelExt);
-                        if (options.OverwriteExisting || !File.Exists(dst3d)) {
+                        if (string.Equals(NormalizeFullPath(item.ModelPath), NormalizeFullPath(dst3d), StringComparison.OrdinalIgnoreCase)) {
+                            skippedExisting.Add(dst3d);
+                            summary.FilesSkipped++;
+                            summary.Warnings.Add(safeBase + item.ModelExt + "：输出目录与源文件相同，已跳过自复制以防覆盖源文件");
+                        } else if (options.OverwriteExisting || !File.Exists(dst3d)) {
                             copyPairs.Add(new KeyValuePair<string, string>(item.ModelPath, dst3d));
                             copyItemMap[dst3d] = item;
                         } else {
@@ -902,7 +989,11 @@ namespace TianGongCadSuite {
                     }
                     if (options.IncludeDraft && item.HasDraft) {
                         string dstDft = Path.Combine(options.OutputFolder, safeBase + ".dft");
-                        if (options.OverwriteExisting || !File.Exists(dstDft)) {
+                        if (string.Equals(NormalizeFullPath(item.DraftPath), NormalizeFullPath(dstDft), StringComparison.OrdinalIgnoreCase)) {
+                            skippedExisting.Add(dstDft);
+                            summary.FilesSkipped++;
+                            summary.Warnings.Add(safeBase + ".dft：输出目录与源工程图相同，已跳过自复制以防覆盖源文件");
+                        } else if (options.OverwriteExisting || !File.Exists(dstDft)) {
                             copyPairs.Add(new KeyValuePair<string, string>(item.DraftPath, dstDft));
                             copyItemMap[dstDft] = item;
                         } else {
@@ -968,6 +1059,8 @@ namespace TianGongCadSuite {
                         bool opened = false;
                         try {
                             if (doc == null) {
+                                EnsureHostAddInSuspended(ref suspendedHostAddIn, ref hostSuspendTried);
+                                SetScreenUpdating(false, ref oldScreen, ref screenCaptured);
                                 doc = Attempt("打开三维模型", () => app.Documents.Open(item.ModelPath));
                                 Idle();
                                 opened = doc != null;
@@ -1034,19 +1127,48 @@ namespace TianGongCadSuite {
                     if (options.IncludePdf) { expectCount++; if (!needPdf && item.HasDraft && File.Exists(dstPdf)) { okCount++; summary.FilesSkipped++; } }
                     if (options.IncludeJpg) { expectCount++; if (!needJpg && item.HasDraft && File.Exists(dstJpg)) { okCount++; summary.FilesSkipped++; } }
 
+                    string exportedDft = Path.Combine(options.OutputFolder, safeBase + ".dft");
+                    bool exportedDftRefreshed = false;
+                    // 单零件导出且原 .dft 未打开、对应三维模型无未保存内存改动时，直接打开新复制的 exportedDft 一次完成刷新保存与 DWG/PDF/JPG，
+                    // 避免同一零件的 .dft 被打开两次；装配图与已打开/脏文档仍从源 .dft 出二维，再独立刷新 exportedDft 缓存。
+                    bool canUseExportedDraft = options.IncludeDraft
+                        && !item.IsAssembly
+                        && copiedOk.Contains(exportedDft)
+                        && File.Exists(exportedDft)
+                        && app != null
+                        && FindOpenDoc(item.DraftPath) == null
+                        && FindOpenDoc(exportedDft) == null
+                        && !IsModelOpenAndDirty(item.ModelPath, ref openAsmOccMap);
+
                     if ((needDwg || needPdf || needJpg) && item.HasDraft && app != null) {
                         if (onProgress != null) onProgress(i, selectedItems.Count, "(" + (i + 1) + "/" + selectedItems.Count + ") 导出工程图：" + safeBase + " (DWG/PDF/JPG)");
-                        object existing = FindOpenDoc(item.DraftPath);
+                        string draftToOpen = canUseExportedDraft ? exportedDft : item.DraftPath;
+                        object existing = canUseExportedDraft ? null : FindOpenDoc(item.DraftPath);
                         object doc = existing;
                         bool opened = false;
                         try {
                             if (doc == null) {
-                                doc = Attempt("打开工程图", () => app.Documents.Open(item.DraftPath));
+                                EnsureHostAddInSuspended(ref suspendedHostAddIn, ref hostSuspendTried);
+                                SetScreenUpdating(false, ref oldScreen, ref screenCaptured);
+                                if (canUseExportedDraft) ClearReadOnlySafe(exportedDft);
+                                doc = Attempt("打开工程图", () => app.Documents.Open(draftToOpen));
                                 Idle();
                                 opened = doc != null;
                             }
                             var dft = doc as D.DraftDocument;
                             if (dft != null) {
+                                RefreshDraftPropertyText(dft);
+                                if (canUseExportedDraft) {
+                                    // 在 ExportDraftJpg 切页/缩放前、且 IntelligentTool 已暂停且 ScreenUpdating=false 时直接落盘缓存
+                                    try {
+                                        Attempt("保存导出工程图缓存", () => { dft.Save(); return true; });
+                                        Idle();
+                                    } catch (Exception saveEx) {
+                                        summary.Warnings.Add(safeBase + ".dft 标题栏缓存刷新失败（文件已导出）：" + UnwrapMsg(saveEx));
+                                        Log.Write("BomRefreshExportDft " + exportedDft, saveEx);
+                                    }
+                                    exportedDftRefreshed = true;
+                                }
                                 if (needDwg) {
                                     try {
                                         DateTime prevUtc;
@@ -1057,7 +1179,7 @@ namespace TianGongCadSuite {
                                     } catch (Exception e) {
                                         summary.FilesFailed++; itemNotes.Add("DWG 失败");
                                         summary.Errors.Add(safeBase + ".dwg：" + UnwrapMsg(e));
-                                        Log.Write("BomDwg " + item.DraftPath, e);
+                                        Log.Write("BomDwg " + draftToOpen, e);
                                     }
                                 }
                                 if (needPdf) {
@@ -1070,28 +1192,35 @@ namespace TianGongCadSuite {
                                     } catch (Exception e) {
                                         summary.FilesFailed++; itemNotes.Add("PDF 失败");
                                         summary.Errors.Add(safeBase + ".pdf：" + UnwrapMsg(e));
-                                        Log.Write("BomPdf " + item.DraftPath, e);
+                                        Log.Write("BomPdf " + draftToOpen, e);
                                     }
                                 }
                                 if (needJpg) {
                                     try {
                                         DateTime prevUtc;
                                         bool hadOld = PrepareOverwriteTarget(dstJpg, out prevUtc);
-                                        if (ExportDraftJpg(dft, dstJpg) && VerifyExportWritten(dstJpg, hadOld, prevUtc)) { okCount++; summary.FilesExported++; }
-                                        else { summary.FilesFailed++; itemNotes.Add("JPG 未写出"); }
+                                        // SheetWindow.SaveAsImage 需要开启窗口重绘才能渲染完整图像（避免白图），导出后立刻恢复隐藏刷新
+                                        SetScreenUpdating(true, ref oldScreen, ref screenCaptured);
+                                        try {
+                                            if (ExportDraftJpg(dft, dstJpg) && VerifyExportWritten(dstJpg, hadOld, prevUtc)) { okCount++; summary.FilesExported++; }
+                                            else { summary.FilesFailed++; itemNotes.Add("JPG 未写出"); }
+                                        } finally {
+                                            if (opened) SetScreenUpdating(false, ref oldScreen, ref screenCaptured);
+                                        }
                                     } catch (Exception e) {
                                         summary.FilesFailed++; itemNotes.Add("JPG 失败");
                                         summary.Errors.Add(safeBase + ".jpg：" + UnwrapMsg(e));
-                                        Log.Write("BomJpg " + item.DraftPath, e);
+                                        Log.Write("BomJpg " + draftToOpen, e);
                                     }
                                 }
                             }
                         } catch (Exception e) {
+                            if (canUseExportedDraft) exportedDftRefreshed = true;
                             int missed = (needDwg ? 1 : 0) + (needPdf ? 1 : 0) + (needJpg ? 1 : 0);
                             summary.FilesFailed += missed;
                             itemNotes.Add("打开 .dft 失败");
                             summary.Errors.Add(safeBase + ".dft 打开失败：" + UnwrapMsg(e));
-                            Log.Write("BomOpenDft " + item.DraftPath, e);
+                            Log.Write("BomOpenDft " + draftToOpen, e);
                         } finally {
                             if (opened && doc != null) {
                                 CloseDocSafe(doc);
@@ -1101,6 +1230,16 @@ namespace TianGongCadSuite {
                     } else if (!item.HasDraft && (options.IncludeDwg || options.IncludePdf || options.IncludeJpg)) {
                         if (!itemNotes.Contains("无 .dft")) itemNotes.Add("无 .dft（已跳过二维导出）");
                         summary.Warnings.Add(safeBase + " 缺少同名 .dft，跳过二维格式导出");
+                    }
+
+                    // 2c. 若前面未在 2b 合并完成，则单独刷新并保存本次新复制出来的 .dft 副本属性文本缓存，确保离线打开时标题栏显示最新属性，且绝不改动源 .dft
+                    if (!exportedDftRefreshed && options.IncludeDraft && item.HasDraft && app != null && copiedOk.Contains(exportedDft)) {
+                        if (!(needDwg || needPdf || needJpg) && onProgress != null) {
+                            onProgress(i, selectedItems.Count, "(" + (i + 1) + "/" + selectedItems.Count + ") 刷新导出工程图：" + safeBase + ".dft");
+                        }
+                        EnsureHostAddInSuspended(ref suspendedHostAddIn, ref hostSuspendTried);
+                        SetScreenUpdating(false, ref oldScreen, ref screenCaptured);
+                        RefreshAndSaveExportedDraft(exportedDft, safeBase, summary);
                     }
 
                     if (okCount == expectCount && expectCount > 0) summary.ItemsComplete++;
@@ -1156,9 +1295,12 @@ namespace TianGongCadSuite {
                 }
             } finally {
                 if (app != null) {
+                    if (screenCaptured) { try { app.ScreenUpdating = oldScreen; } catch { } }
                     try { app.DisplayAlerts = oldAlerts; } catch { }
-                    if (originalActive != null) {
-                        try { ((dynamic)originalActive).Activate(); } catch { }
+                    if (suspendedHostAddIn != null) {
+                        RestoreHostAddIn(suspendedHostAddIn, originalActive);
+                    } else if (originalActive != null) {
+                        try { ((F.SolidEdgeDocument)originalActive).Activate(); } catch { }
                     }
                 }
                 sw.Stop();
@@ -1167,6 +1309,194 @@ namespace TianGongCadSuite {
 
             Log.Write("QuickBomExport", summary.ShortSummary());
             return summary;
+        }
+
+        void SetScreenUpdating(bool value, ref bool oldScreen, ref bool screenCaptured) {
+            if (app == null) return;
+            try {
+                if (!screenCaptured) {
+                    oldScreen = app.ScreenUpdating;
+                    screenCaptured = true;
+                }
+                if (app.ScreenUpdating != value) app.ScreenUpdating = value;
+            } catch { }
+        }
+
+        void EnsureHostAddInSuspended(ref F.AddIn suspended, ref bool tried) {
+            if (tried || app == null) return;
+            tried = true;
+            try {
+                F.AddIn target = Attempt("查找天工内置属性卡插件", () => {
+                    var addIns = app.AddIns;
+                    for (int i = 1; i <= addIns.Count; i++) {
+                        var a = addIns.Item(i);
+                        string guid = "";
+                        try { guid = a.GUID ?? ""; } catch { }
+                        if (string.Equals(guid, IntelligentToolAddInGuid, StringComparison.OrdinalIgnoreCase)) return a;
+                    }
+                    return null;
+                });
+                if (target == null) return;
+                bool connected = false;
+                try { connected = target.Connect; } catch { }
+                if (!connected) return;
+                Attempt("导出期间暂停天工内置属性卡", () => { target.Connect = false; return true; });
+                Idle();
+                suspended = target;
+            } catch (Exception e) {
+                Log.Write("BomSuspendHost", e);
+            }
+        }
+
+        void RestoreHostAddIn(F.AddIn addIn, object originalActive) {
+            if (addIn == null) return;
+            try {
+                Attempt("恢复天工内置属性卡连接", () => { addIn.Connect = true; return true; });
+                Idle();
+                if (originalActive != null && app != null) {
+                    RefreshHostCardAfterReconnect(originalActive);
+                }
+            } catch (Exception e) {
+                Log.Write("BomRestoreHost", e);
+            }
+        }
+
+        void RefreshHostCardAfterReconnect(object originalActive) {
+            if (app == null || originalActive == null) return;
+            string origName = SafeFullName(originalActive);
+            bool inPlace = false;
+            try {
+                object ip = originalActive.GetType().InvokeMember("InPlaceActivated", BindingFlags.GetProperty, null, originalActive, null);
+                if (ip is bool) inPlace = (bool)ip;
+            } catch { }
+            if (inPlace) return;
+
+            bool oldAlerts = true, alertsChanged = false;
+            bool oldScreen = true, screenChanged = false;
+            try {
+                try { oldAlerts = app.DisplayAlerts; app.DisplayAlerts = false; alertsChanged = true; } catch { }
+                try { oldScreen = app.ScreenUpdating; app.ScreenUpdating = false; screenChanged = true; } catch { }
+
+                object cur = null;
+                try { cur = app.ActiveDocument; } catch { }
+                bool alreadyActive = cur != null && origName.Length > 0
+                    && string.Equals(SafeFullName(cur), origName, StringComparison.OrdinalIgnoreCase);
+
+                if (!alreadyActive) {
+                    Attempt("恢复原活动文档以重建属性卡", () => { ((F.SolidEdgeDocument)originalActive).Activate(); return true; });
+                    Idle();
+                    return;
+                }
+
+                object other = null;
+                try {
+                    var docs = app.Documents;
+                    for (int i = 1; i <= docs.Count; i++) {
+                        object d = docs.Item(i);
+                        if (d != null && !string.Equals(SafeFullName(d), origName, StringComparison.OrdinalIgnoreCase) && HasDocumentWindow(d)) {
+                            other = d;
+                            break;
+                        }
+                    }
+                } catch { }
+
+                if (other != null) {
+                    Attempt("切换文档以刷新属性卡", () => { ((F.SolidEdgeDocument)other).Activate(); return true; });
+                    Idle();
+                    Attempt("切回原活动文档以重建属性卡", () => { ((F.SolidEdgeDocument)originalActive).Activate(); return true; });
+                    Idle();
+                } else {
+                    object tmpDoc = null;
+                    try {
+                        tmpDoc = Attempt("新建临时空白文档以触发属性卡重建", () => app.Documents.Add("SolidEdge.PartDocument"));
+                        Idle();
+                    } finally {
+                        if (tmpDoc != null) {
+                            CloseDocSafe(tmpDoc);
+                            Idle();
+                        }
+                    }
+                    try { Attempt("恢复激活原文档", () => { ((F.SolidEdgeDocument)originalActive).Activate(); return true; }); } catch { }
+                    Idle();
+                }
+            } catch (Exception e) {
+                Log.Write("BomRefreshHostUi", e);
+            } finally {
+                if (screenChanged) { try { app.ScreenUpdating = oldScreen; } catch { } }
+                if (alertsChanged) { try { app.DisplayAlerts = oldAlerts; } catch { } }
+            }
+        }
+
+        static bool HasDocumentWindow(object doc) {
+            if (doc == null) return false;
+            try {
+                object wins = doc.GetType().InvokeMember("Windows", BindingFlags.GetProperty, null, doc, null);
+                if (wins == null) return false;
+                return Convert.ToInt32(wins.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, wins, null)) > 0;
+            } catch { return false; }
+        }
+
+        bool IsModelOpenAndDirty(string modelPath, ref Dictionary<string, A.Occurrence> occMap) {
+            if (app == null || string.IsNullOrEmpty(modelPath)) return false;
+            object doc = FindDirectOrDraftOpenDoc(modelPath) ?? FindOpenAsmOccurrenceDoc(modelPath, ref occMap);
+            if (doc == null) return false;
+            try {
+                object v = doc.GetType().InvokeMember("Dirty", BindingFlags.GetProperty, null, doc, null);
+                return v is bool && (bool)v;
+            } catch {
+                return true;
+            }
+        }
+
+        static void ClearReadOnlySafe(string path) {
+            try {
+                var attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReadOnly) != 0) File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            } catch { }
+        }
+
+        // 导出 DWG/PDF/JPG 前刷新工程图属性文本缓存，确保标题栏显示最新写入的作者/零件名/图号/材料
+        void RefreshDraftPropertyText(D.DraftDocument dft) {
+            if (dft == null) return;
+            try {
+                Attempt("刷新工程图属性文本缓存", () => { dft.UpdatePropertyTextCacheAndDisplay(); return true; });
+                Idle();
+                return;
+            } catch { }
+            try {
+                Attempt("刷新工程图属性显示", () => { dft.UpdatePropertyTextDisplay(); return true; });
+                Idle();
+            } catch { }
+        }
+
+        // 刷新并保存导出的 .dft 副本（绝不触碰源 .dft），使离线查看或发外协时标题栏缓存文本与最新零件属性一致
+        void RefreshAndSaveExportedDraft(string exportedDft, string safeBase, BomExportSummary summary) {
+            if (app == null || string.IsNullOrEmpty(exportedDft) || !File.Exists(exportedDft)) return;
+            object existing = FindOpenDoc(exportedDft);
+            object doc = existing;
+            bool opened = false;
+            try {
+                ClearReadOnlySafe(exportedDft);
+                if (doc == null) {
+                    doc = Attempt("打开导出工程图", () => app.Documents.Open(exportedDft));
+                    Idle();
+                    opened = doc != null;
+                }
+                var dft = doc as D.DraftDocument;
+                if (dft != null) {
+                    RefreshDraftPropertyText(dft);
+                    Attempt("保存导出工程图缓存", () => { dft.Save(); return true; });
+                    Idle();
+                }
+            } catch (Exception e) {
+                summary.Warnings.Add(safeBase + ".dft 标题栏缓存刷新失败（文件已导出）：" + UnwrapMsg(e));
+                Log.Write("BomRefreshExportDft " + exportedDft, e);
+            } finally {
+                if (opened && doc != null) {
+                    CloseDocSafe(doc);
+                    Idle();
+                }
+            }
         }
 
         // 用 SheetWindow.SaveAsImage 导出清晰的工程图 JPG（多工作页时第 2 页起另存为 _2.jpg）
@@ -1183,38 +1513,46 @@ namespace TianGongCadSuite {
             }
             if (workingSheets.Count == 0) return false;
 
+            D.Sheet origSheet = null;
+            try { origSheet = dft.ActiveSheet; } catch { }
             bool firstOk = false;
             string dir = Path.GetDirectoryName(jpgPath);
             string stem = Path.GetFileNameWithoutExtension(jpgPath);
 
-            for (int idx = 0; idx < workingSheets.Count; idx++) {
-                var sheet = workingSheets[idx];
-                try { sheet.Activate(); } catch { }
-                Idle();
-                D.SheetWindow win = null;
-                try { if (dft.Windows.Count > 0) win = dft.Windows.Item(1) as D.SheetWindow; } catch { }
-                if (win == null) { try { win = app.ActiveWindow as D.SheetWindow; } catch { } }
-                if (win == null) throw new InvalidOperationException("拿不到工程图窗口（SheetWindow）");
-
-                int imgW = 1920, imgH = 1080;
-                try {
-                    double sw = sheet.SheetSetup.SheetWidth;
-                    double sh = sheet.SheetSetup.SheetHeight;
-                    if (sw > 0 && sh > 0) {
-                        if (sh > sw) { imgW = 1358; imgH = 1920; }
-                        else { imgW = 1920; imgH = Math.Max(1080, (int)Math.Round(1920.0 * sh / sw)); }
-                    }
-                } catch { }
-
-                string target = idx == 0 ? jpgPath : Path.Combine(dir, stem + "_" + (idx + 1) + ".jpg");
-                var w = win;
-                Attempt("导出 JPG", () => {
-                    try { w.FitEx(D.SheetFitConstants.igFitSheet); } catch { }
+            try {
+                for (int idx = 0; idx < workingSheets.Count; idx++) {
+                    var sheet = workingSheets[idx];
+                    try { sheet.Activate(); } catch { }
                     Idle();
-                    w.SaveAsImage(target, imgW, imgH, 1.0, 24, F.SeImageQualityType.seImageQualityHigh, false);
-                    return true;
-                });
-                if (idx == 0 && IsValidJpeg(target)) firstOk = true;
+                    D.SheetWindow win = null;
+                    try { if (dft.Windows.Count > 0) win = dft.Windows.Item(1) as D.SheetWindow; } catch { }
+                    if (win == null) { try { win = app.ActiveWindow as D.SheetWindow; } catch { } }
+                    if (win == null) throw new InvalidOperationException("拿不到工程图窗口（SheetWindow）");
+
+                    int imgW = 1920, imgH = 1080;
+                    try {
+                        double sw = sheet.SheetSetup.SheetWidth;
+                        double sh = sheet.SheetSetup.SheetHeight;
+                        if (sw > 0 && sh > 0) {
+                            if (sh > sw) { imgW = 1358; imgH = 1920; }
+                            else { imgW = 1920; imgH = Math.Max(1080, (int)Math.Round(1920.0 * sh / sw)); }
+                        }
+                    } catch { }
+
+                    string target = idx == 0 ? jpgPath : Path.Combine(dir, stem + "_" + (idx + 1) + ".jpg");
+                    var w = win;
+                    Attempt("导出 JPG", () => {
+                        try { w.FitEx(D.SheetFitConstants.igFitSheet); } catch { }
+                        Idle();
+                        w.SaveAsImage(target, imgW, imgH, 1.0, 24, F.SeImageQualityType.seImageQualityHigh, false);
+                        return true;
+                    });
+                    if (idx == 0 && IsValidJpeg(target)) firstOk = true;
+                }
+            } finally {
+                if (workingSheets.Count > 1 && origSheet != null) {
+                    try { origSheet.Activate(); Idle(); } catch { }
+                }
             }
             return firstOk;
         }
@@ -1326,7 +1664,7 @@ namespace TianGongCadSuite {
         void CloseDocSafe(object doc) {
             if (doc == null) return;
             try {
-                Attempt("关闭临时文档", () => { ((dynamic)doc).Close(false); return true; });
+                Attempt("关闭临时文档", () => { ((F.SolidEdgeDocument)doc).Close(false); return true; });
             } catch (Exception e) {
                 Log.Write("BomCloseDoc " + SafeFullName(doc), e);
             }
@@ -1417,8 +1755,8 @@ namespace TianGongCadSuite {
             return null;
         }
 
-        void ReadDocPropsWithHost(object doc, Dictionary<string, string> custom, ref string material, out bool hasMechanicalMaterialSlot, ref string summaryAuthor) {
-            ReadDocProps(doc, custom, ref material, out hasMechanicalMaterialSlot, ref summaryAuthor);
+        void ReadDocPropsWithHost(object doc, Dictionary<string, string> custom, Dictionary<string, string> standard, ref string material, out bool hasMechanicalMaterialSlot, ref string summaryAuthor) {
+            ReadDocProps(doc, custom, standard, ref material, out hasMechanicalMaterialSlot, ref summaryAuthor);
             if (string.IsNullOrEmpty(material) && app != null && doc != null) {
                 try {
                     var mt = (F.MatTable)app.GetMaterialTable();
@@ -1497,10 +1835,10 @@ namespace TianGongCadSuite {
 
         static void ReadDocProps(object doc, Dictionary<string, string> custom, ref string material, ref string summaryAuthor) {
             bool ignoredMm;
-            ReadDocProps(doc, custom, ref material, out ignoredMm, ref summaryAuthor);
+            ReadDocProps(doc, custom, null, ref material, out ignoredMm, ref summaryAuthor);
         }
 
-        static void ReadDocProps(object doc, Dictionary<string, string> custom, ref string material, out bool hasMechanicalMaterialSlot, ref string summaryAuthor) {
+        static void ReadDocProps(object doc, Dictionary<string, string> custom, Dictionary<string, string> standard, ref string material, out bool hasMechanicalMaterialSlot, ref string summaryAuthor) {
             hasMechanicalMaterialSlot = false;
             var sets = (F.PropertySets)doc.GetType().InvokeMember("Properties", BindingFlags.GetProperty, null, doc, null);
             for (int s = 1; s <= sets.Count; s++) {
@@ -1546,6 +1884,13 @@ namespace TianGongCadSuite {
                             }
                         } catch { }
                     }
+                }
+            }
+            if (standard != null) {
+                PropCardCad.ReadDocStandardProps(doc, standard);
+                string stdAuth;
+                if (summaryAuthor.Length == 0 && standard.TryGetValue("作者", out stdAuth) && stdAuth.Length > 0) {
+                    summaryAuthor = stdAuth;
                 }
             }
         }

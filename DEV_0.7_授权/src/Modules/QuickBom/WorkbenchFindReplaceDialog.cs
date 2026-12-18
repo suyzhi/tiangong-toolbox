@@ -94,6 +94,7 @@ namespace TianGongCadSuite {
             CancelButton = cancelBtn;
 
             Shown += (s, e) => { findBox.SelectAll(); findBox.Focus(); };
+            FormClosed += (s, e) => keyShield.Dispose();
         }
 
         static void AddRow(TableLayoutPanel tbl, int row, string label, Control ctrl) {

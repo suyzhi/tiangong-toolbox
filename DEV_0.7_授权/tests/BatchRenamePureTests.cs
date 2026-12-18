@@ -80,6 +80,39 @@ namespace TianGongCadSuite {
             var tf=RenameRules.TemplateFields("{原名}-{图号}-{序号:2}-{图号}{零件名称");
             Check(tf.Count==1&&tf[0]=="图号","模板里用到的属性（去重，不含原名 / 序号，没闭合的不算）");
 
+            // 独立批量改名读取标准 OLE 属性（作者 / Author / 版本号 / Revision / 项目名）与材料供模板命名使用
+            var card = new PropCardRow { Path = System.IO.Path.Combine(Dir, "SK26.01-01.psm"), Material = "Q235-B" };
+            card.Original["图号"] = "SK26.01-01";
+            card.Original["零件名"] = "手柄盒";
+            card.StandardOriginal["作者"] = "admin";
+            card.Original["Author"] = "苏英治";
+            card.StandardOriginal["版本号"] = "B";
+            card.StandardOriginal["项目名"] = "电葫芦工位";
+            var stdRow = Row("SK26.01-01.psm");
+            RenameRules.PopulatePropsFromCard(stdRow, card);
+            miss.Clear();
+            Check(RenameRules.Template("{图号}-{作者}-{版本号}", stdRow.OldBase, 1, stdRow.Props, miss) == "SK26.01-01-苏英治-B" && miss.Count == 0,
+                "PopulatePropsFromCard 将标准 OLE 属性（作者/版本号）填入 RenameRow.Props 供模板命名");
+            miss.Clear();
+            Check(RenameRules.Template("{author}-{REVISION}-{项目名}-{材料}", stdRow.OldBase, 1, stdRow.Props, miss) == "苏英治-B-电葫芦工位-Q235-B" && miss.Count == 0,
+                "RenameRow.Props 支持标准属性英文别名、大小写不敏感查找与材料");
+            var cardCleanStd = new PropCardRow { Path = System.IO.Path.Combine(Dir, "SK26.01-02.psm") };
+            cardCleanStd.StandardOriginal["作者"] = "苏英治";
+            var stdRow2 = Row("SK26.01-02.psm");
+            RenameRules.PopulatePropsFromCard(stdRow2, cardCleanStd);
+            miss.Clear();
+            Check(RenameRules.Template("{原名}_{作者}", stdRow2.OldBase, 1, stdRow2.Props, miss) == "SK26.01-02_苏英治" && miss.Count == 0,
+                "仅有 SummaryInformation[作者] 无 Custom[作者] 时模板仍可读出 {作者}");
+            var cardStaleLegacy = new PropCardRow { Path = System.IO.Path.Combine(Dir, "SK26.01-03.psm"), Material = "Q235-B" };
+            cardStaleLegacy.StandardOriginal["作者"] = "苏英治";
+            cardStaleLegacy.Original["Author"] = "admin";
+            cardStaleLegacy.Original["材料"] = "45#";
+            var stdRow3 = Row("SK26.01-03.psm");
+            RenameRules.PopulatePropsFromCard(stdRow3, cardStaleLegacy);
+            miss.Clear();
+            Check(RenameRules.Template("{Author}-{材料}-{Material}", stdRow3.OldBase, 1, stdRow3.Props, miss) == "苏英治-Q235-B-Q235-B" && miss.Count == 0,
+                "PopulatePropsFromCard 优先使用权威 StandardOriginal 与 EffectiveMaterial，不被陈旧 Custom[Author]/Custom[材料] 覆盖");
+
             // 引用初筛
             var bytes=new List<byte>();
             bytes.AddRange(Encoding.ASCII.GetBytes("xx"));

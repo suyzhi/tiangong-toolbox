@@ -34,6 +34,19 @@ namespace TianGongCadSuite {
             "8-铝型材"
         };
 
+        // 对应天工内置属性卡（IntelligentTool\Property.xml）的「零件八大类」下拉选项文本
+        public static readonly string[] HostPropCardCategoryNames = {
+            "",
+            "1类大焊接件",
+            "2类小焊接件",
+            "3类大板",
+            "4类小机加件",
+            "5类车床件",
+            "6类钣金",
+            "7类非金属件",
+            "8类型材"
+        };
+
         public static string ErpCategoryName(int category) {
             if (category >= 1 && category <= 8) return CategoryErpNames[category];
             return CategoryErpNames[4];
@@ -42,6 +55,11 @@ namespace TianGongCadSuite {
         public static string CategoryLabel(int category) {
             if (category >= 1 && category <= 8) return CategoryLabels[category - 1];
             return CategoryLabels[3];
+        }
+
+        public static string HostPropCardCategoryName(int category) {
+            if (category >= 1 && category <= 8) return HostPropCardCategoryNames[category];
+            return HostPropCardCategoryNames[4];
         }
 
         public static int ParseCategory(string text) {
@@ -379,6 +397,8 @@ namespace TianGongCadSuite {
         static readonly Regex StdPartWords = new Regex(@"螺钉|螺栓|螺母|垫圈|垫片|弹垫|平垫|销钉|圆柱销|轴承|弹簧|卡簧|挡圈|铆钉|拉铆|铰链|把手|脚杯|万向轮|气缸|电机|传感器|接头|堵头|导轨|滑块|丝杆|联轴器|蜂鸣器|指示灯|钥匙开关|平头按钮|Bearing|Screw|Bolt|Nut|Washer", RegexOptions.IgnoreCase);
         static readonly Regex BearingCode = new Regex(@"^B?\d{3,5}(ZZ|2RS|RS)?$", RegexOptions.IgnoreCase);
         static readonly Regex CompanyDrawingPattern = new Regex(@"^[A-Za-z]{2,6}\d{2}\.\d{2}[A-Za-z0-9]*-[A-Za-z0-9]+", RegexOptions.IgnoreCase);
+        static readonly Regex PureCompanyDrawingPattern = new Regex(@"^[A-Za-z]{2,6}\d{2}\.\d{2}[A-Za-z0-9]*(?:-[A-Za-z0-9]+)+$", RegexOptions.IgnoreCase);
+        static readonly Regex CompanyDrawingCodePrefixPattern = new Regex(@"^([A-Za-z]{2,6}\d{2}\.\d{2}[A-Za-z0-9]*(?:-[A-Za-z0-9]+)+)", RegexOptions.IgnoreCase);
         static readonly Regex ProjectPrefixPattern = new Regex(@"^([A-Za-z]{1,6}\d{2}\.\d{2}[A-Za-z0-9]*)", RegexOptions.IgnoreCase);
 
         public static string ExtractProjectCode(string name) {
@@ -388,6 +408,18 @@ namespace TianGongCadSuite {
 
         public static bool HasCompanyDrawingNumber(string name) {
             return CompanyDrawingPattern.IsMatch((name ?? "").Trim());
+        }
+
+        // 整个文件名主体本身就是纯粹的公司标准图号（如 SK26.01-L0-OP10-01-100 / YF25.07G01-L1-M30-02-07），
+        // 不含后缀中文说明（如 SK26.01-SD-15-009 气缸支架）或其它附加后缀。
+        public static bool IsPureCompanyDrawingNumber(string name) {
+            return PureCompanyDrawingPattern.IsMatch((name ?? "").Trim());
+        }
+
+        // 提取文件名主体开头的公司标准图号前缀（纯图号返回其本身；「SK26.01-SD-15-009 气缸支架」/「SK26.01-SD-15-009-气缸支架」返回「SK26.01-SD-15-009」；非公司编码返回空串）。
+        public static string ExtractCompanyDrawingNumber(string name) {
+            var m = CompanyDrawingCodePrefixPattern.Match((name ?? "").Trim());
+            return m.Success ? m.Groups[1].Value : "";
         }
 
         public static bool IsCustomBomPart(string filePath, string topProject, bool hasDraft, out string reason) {
@@ -836,6 +868,17 @@ namespace TianGongCadSuite {
                         issues.Add(new BomIssue { Blocking = true, Item = item, Message = "图号重复：" + dno + "（导出文件会互相覆盖）" });
                     } else {
                         seenDrawings[safe] = item;
+                    }
+                    if (!string.IsNullOrEmpty(item.ModelPath)) {
+                        string modelBase = "";
+                        try { modelBase = Path.GetFileNameWithoutExtension(item.ModelPath ?? "") ?? ""; } catch { }
+                        if (modelBase.Length > 0 && !string.Equals(safe, modelBase, StringComparison.OrdinalIgnoreCase)) {
+                            issues.Add(new BomIssue {
+                                Blocking = false,
+                                Item = item,
+                                Message = item.ModelFileName + "：图号「" + dno + "」与当前文件名「" + modelBase + "」不一致（导出文件将按图号命名；如含 .dft 建议先同步图号或改名）"
+                            });
+                        }
                     }
                 }
                 if (string.IsNullOrWhiteSpace(item.PartName)) {

@@ -64,12 +64,11 @@ namespace TianGongCadSuite {
             return list;
         }
 
-        // 读文件的自定义属性（按属性命名用），和属性卡同一条读法
+        // 读文件的自定义属性与标准 OLE 属性（按属性命名用），和属性卡同一条读法
         public void ReadProps(RenameRow row){
             if (row.PropsLoaded) return;
             var r = new PropCardCad(app).Read(row.Path);
-            row.Props.Clear();
-            foreach (var p in r.Original) row.Props[p.Key] = p.Value;
+            RenameRules.PopulatePropsFromCard(row, r);
             row.ReadProblem = r.Problem;
             row.PropsLoaded = true;
         }
@@ -123,6 +122,7 @@ namespace TianGongCadSuite {
         }
 
         public Result Run(IList<RenameRow> rows, Func<string, string, bool> confirm, Action<string> pulse){
+            if (pulse == null) pulse = delegate { };
             // 立即取消预热：文件读循环毫秒级退出，若已启动 DesMgr 则等它 Quit 完成，绝不与后续 Locked/RenameLinkFixer 竞态
             warmCancel = true;
             var waited = Stopwatch.StartNew();

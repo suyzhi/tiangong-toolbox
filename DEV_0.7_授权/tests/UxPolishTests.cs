@@ -465,12 +465,318 @@ namespace TianGongCadSuite {
                 Check(!PropCardCad.IsAutoSavableOpenDoc(new FakeDocType(2)), "IsAutoSavableOpenDoc excludes DraftDocument (2)");
                 Check(!PropCardCad.IsAutoSavableOpenDoc(null), "IsAutoSavableOpenDoc rejects null");
 
+                // 验证标准属性「作者」脱节（SummaryInformation=admin + 遗留 Custom[作者]=苏英治）触发写入按钮并在 CommitPropWrites 后清除
+                target.Prop.StandardOriginal["作者"] = "admin";
+                target.Prop.Original["作者"] = "苏英治";
+                target.Prop.Original["设计"] = "";
+                updateBtns.Invoke(qb, null);
+                Check((bool)hasPending.Invoke(qb, new object[] { target }) && writeBtn.Enabled,
+                    "QuickBomForm enables writePropsBtn for unsynced SummaryInformation 作者=admin vs Custom 作者=苏英治");
+                HashSet<string> owAuthUi;
+                var wAuthUi = WorkbenchRules.CollectPropWrites(target, fields, false, hostSet, true, out owAuthUi);
+                target.CommitPropWrites(wAuthUi);
+                updateBtns.Invoke(qb, null);
+                Check(!(bool)hasPending.Invoke(qb, new object[] { target }) && !writeBtn.Enabled,
+                    "QuickBomForm clears writePropsBtn after CommitPropWrites syncs 作者 & 设计");
+
+                // 验证已改名文件但 Custom[图号] 仍滞留非编码中文名（如 手柄盒）时自动显示新图号并启用写入按钮
+                target.Prop.Original["图号"] = "手柄盒";
+                target.Bom.DrawingNo = "SK26.01-SD-10-001";
+                updateBtns.Invoke(qb, null);
+                Check(target.GetPropValue("图号") == "SK26.01-SD-10-001" && (bool)hasPending.Invoke(qb, new object[] { target }) && writeBtn.Enabled,
+                    "QuickBomForm shows company-coded filename and enables writePropsBtn over stale 手柄盒 图号");
+                target.CommitPropWrites(new[] { new KeyValuePair<string, string>("图号", "SK26.01-SD-10-001") });
+                updateBtns.Invoke(qb, null);
+                Check(!writeBtn.Enabled, "QuickBomForm clears stale 图号 pending state after commit");
+
+                // 验证修改八大类（ColCat）同步标记 零件八大类 待写入并启用写入按钮，且 Ctrl+Z 可撤销、Delete 不会误推空撤销步
+                target.Prop.Original["零件八大类"] = "1类大焊接件";
+                target.Bom.Category = 1;
+                target.Bom.CategoryManual = true;
+                target.Bom.CategoryReason = "来自属性卡";
+                target.SetCategory(6, true);
+                updateBtns.Invoke(qb, null);
+                Check(target.IsCategoryEdited && (bool)hasPending.Invoke(qb, new object[] { target }) && writeBtn.Enabled,
+                    "QuickBomForm enables writePropsBtn when Category changes on part with 零件八大类");
+
+                var applyCellText = typeof(QuickBomForm).GetMethod("ApplyCellText", BindingFlags.Instance | BindingFlags.NonPublic);
+                var colCat = (int)typeof(QuickBomForm).GetField("ColCat", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+                Check(!(bool)applyCellText.Invoke(qb, new object[] { target, colCat, "" }),
+                    "ApplyCellText returns false when clearing ColCat with empty string (prevents bogus undo step)");
+                Check((bool)applyCellText.Invoke(qb, new object[] { target, colCat, "8" }) && target.Bom.Category == 8,
+                    "ApplyCellText returns true when applying valid category 8 to ColCat");
+
+                // 验证隐藏孪生键「设计」与脱节标准属性「作者」在工具提示文案上准确提示将写入的新值而非旧 admin
+                var rebuildGrid = typeof(QuickBomForm).GetMethod("RebuildGrid", BindingFlags.Instance | BindingFlags.NonPublic);
+                var gridObj = (DataGridView)typeof(QuickBomForm).GetField("grid", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb);
+                var colPropFields = (string[])typeof(QuickBomForm).GetField("colPropFields", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb);
+                target.RevertAllEdits();
+                target.Prop.Original.Remove("作者");
+                target.Prop.StandardOriginal["作者"] = "admin";
+                target.Prop.Original["设计"] = "苏英治";
+                rebuildGrid.Invoke(qb, null);
+                int authCol = -1;
+                for (int ci = 0; ci < colPropFields.Length; ci++) if (colPropFields[ci] == "作者") { authCol = ci; break; }
+                int targetRowIdx = -1;
+                for (int ri = 0; ri < gridObj.Rows.Count; ri++) if (gridObj.Rows[ri].Tag == target) { targetRowIdx = ri; break; }
+                Check(authCol >= 0 && targetRowIdx >= 0, "QuickBomForm located target row and 作者 column for tooltip check");
+                var mCellEnter = typeof(DataGridView).GetMethod("OnCellMouseEnter", BindingFlags.Instance | BindingFlags.NonPublic);
+                var getTip = typeof(DataGridViewCell).GetMethod("GetToolTipText", BindingFlags.Instance | BindingFlags.NonPublic);
+                mCellEnter.Invoke(gridObj, new object[] { new DataGridViewCellEventArgs(authCol, targetRowIdx) });
+                string authTip = Convert.ToString(getTip.Invoke(gridObj.Rows[targetRowIdx].Cells[authCol], new object[] { targetRowIdx })) ?? "";
+                Check(authTip.Contains("苏英治"),
+                    "QuickBomForm real hover tooltip on 作者 explains writing 苏英治 from sibling 设计 (got: " + authTip + ")");
+
+                // 验证未勾选行即使存在未同步标准属性也不启用写入按钮、不弹出误导性待写入提示
+                target.Bom.Selected = false;
+                updateBtns.Invoke(qb, null);
+                Check(!(bool)hasPending.Invoke(qb, new object[] { target }) && !writeBtn.Enabled,
+                    "QuickBomForm does not enable writePropsBtn for unselected row with unsynced fields");
+                mCellEnter.Invoke(gridObj, new object[] { new DataGridViewCellEventArgs(authCol, targetRowIdx) });
+                string unselTip = Convert.ToString(getTip.Invoke(gridObj.Rows[targetRowIdx].Cells[authCol], new object[] { targetRowIdx })) ?? "";
+                Check(!unselTip.Contains("同步写入"),
+                    "QuickBomForm suppresses pending-sync tooltip on unselected row (got: " + unselTip + ")");
+
                 qb.TestForceClose();
             }
+
+            // 验证独立属性卡窗口（PropCardForm）对脱节标准属性（SummaryInformation=admin vs 遗留 Custom=苏英治）直接启用写入按钮且悬停提示生效
+            using (var pf = new PropCardForm(null)) {
+                var pfRows = (List<PropCardRow>)typeof(PropCardForm).GetField("rows", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pf);
+                var pfFields = (List<string>)typeof(PropCardForm).GetField("fields", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pf);
+                var pfGrid = (DataGridView)typeof(PropCardForm).GetField("grid", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pf);
+                var pfWriteBtn = (Control)typeof(PropCardForm).GetField("write", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pf);
+                var pfRebuildCols = typeof(PropCardForm).GetMethod("RebuildColumns", BindingFlags.Instance | BindingFlags.NonPublic);
+                var pfRebuild = typeof(PropCardForm).GetMethod("Rebuild", BindingFlags.Instance | BindingFlags.NonPublic);
+                var pfUpdate = typeof(PropCardForm).GetMethod("UpdateStatus", BindingFlags.Instance | BindingFlags.NonPublic);
+                pfFields.Clear();
+                pfFields.Add("零件名");
+                pfFields.Add("作者");
+                pfRebuildCols.Invoke(pf, null);
+                var pr = new PropCardRow { Path = targetModelPath };
+                pr.StandardOriginal["作者"] = "admin";
+                pr.Original["作者"] = "苏英治";
+                pfRows.Add(pr);
+                pfRebuild.Invoke(pf, null);
+                Check(pfWriteBtn.Enabled, "PropCardForm enables 写入 button immediately for unsynced standard 作者");
+                var mCellEnter = typeof(DataGridView).GetMethod("OnCellMouseEnter", BindingFlags.Instance | BindingFlags.NonPublic);
+                var getTip = typeof(DataGridViewCell).GetMethod("GetToolTipText", BindingFlags.Instance | BindingFlags.NonPublic);
+                int pfAuthCol = -1;
+                for (int ci = 0; ci < pfGrid.Columns.Count; ci++) if (string.Equals(Convert.ToString(pfGrid.Columns[ci].Tag), "作者", StringComparison.Ordinal)) { pfAuthCol = ci; break; }
+                Check(pfAuthCol >= 0 && pfGrid.Rows.Count == 1, "PropCardForm built 作者 column and row for hover tooltip test");
+                mCellEnter.Invoke(pfGrid, new object[] { new DataGridViewCellEventArgs(pfAuthCol, 0) });
+                string pfTip = Convert.ToString(getTip.Invoke(pfGrid.Rows[0].Cells[pfAuthCol], new object[] { 0 })) ?? "";
+                Check(pfTip.Contains("admin") && pfTip.Contains("苏英治"),
+                    "PropCardForm real hover tooltip explains unsynced admin vs 苏英治 (got: " + pfTip + ")");
+                HashSet<string> pfOw;
+                var pfWrites = pr.Writes(pfFields, false, true, out pfOw);
+                pr.Committed(pfWrites, pfOw);
+                pfUpdate.Invoke(pf, null);
+                Check(!pfWriteBtn.Enabled, "PropCardForm disables 写入 button once unsynced standard 作者 is committed");
+
+                // Round 2 回归：独立属性卡检测 Custom["设计"]="admin" vs StandardOriginal["作者"]="苏英治"、反向脱节、以及 版本号1 ↔ 版本号 脱节
+                pfRows.Clear();
+                var prGenDesign = new PropCardRow { Path = targetModelPath };
+                prGenDesign.StandardOriginal["作者"] = "苏英治";
+                prGenDesign.Original["设计"] = "admin";
+                pfRows.Add(prGenDesign);
+                pfRebuild.Invoke(pf, null);
+                Check(pfWriteBtn.Enabled, "PropCardForm enables 写入 button when Custom[设计]=admin lags behind StandardOriginal[作者]=苏英治");
+                mCellEnter.Invoke(pfGrid, new object[] { new DataGridViewCellEventArgs(pfAuthCol, 0) });
+                string pfGenTip = Convert.ToString(getTip.Invoke(pfGrid.Rows[0].Cells[pfAuthCol], new object[] { 0 })) ?? "";
+                Check(pfGenTip.Contains("设计") && pfGenTip.Contains("admin") && pfGenTip.Contains("苏英治"),
+                    "PropCardForm tooltip explains syncing hidden 设计=admin -> 苏英治 (got: " + pfGenTip + ")");
+                HashSet<string> pfGenOw;
+                var pfGenWrites = prGenDesign.Writes(pfFields, false, true, out pfGenOw);
+                prGenDesign.Committed(pfGenWrites, pfGenOw);
+                pfUpdate.Invoke(pf, null);
+                Check(!pfWriteBtn.Enabled && prGenDesign.Original["设计"] == "苏英治",
+                    "PropCardForm commits hidden 设计=苏英治 and clears pending state");
+
+                pfRows.Clear();
+                var prRev = new PropCardRow { Path = targetModelPath };
+                prRev.StandardOriginal["版本号"] = "";
+                prRev.Original["版本号1"] = "B";
+                pfRows.Add(prRev);
+                pfRebuild.Invoke(pf, null);
+                Check(pfWriteBtn.Enabled, "PropCardForm enables 写入 button when Custom[版本号1]=B lags behind StandardOriginal[版本号]");
+                HashSet<string> pfRevOw;
+                var pfRevWrites = prRev.Writes(pfFields, false, true, out pfRevOw);
+                prRev.Committed(pfRevWrites, pfRevOw);
+                pfUpdate.Invoke(pf, null);
+                Check(!pfWriteBtn.Enabled && prRev.StandardOriginal["版本号"] == "B",
+                    "PropCardForm repairs StandardOriginal[版本号]=B from Custom[版本号1]");
+
+                // Round 2 回归：独立属性卡在单元格编辑态中切换左侧状态导航（shell.Rail）须先 EndEdit，不丢失刚输入的值
+                SilentUiTestHost.ShowSilent(pf);
+                int pfPartCol = -1;
+                for (int ci = 0; ci < pfGrid.Columns.Count; ci++) if (string.Equals(Convert.ToString(pfGrid.Columns[ci].Tag), "零件名", StringComparison.Ordinal)) { pfPartCol = ci; break; }
+                Check(pfPartCol >= 0, "PropCardForm located 零件名 column for rail-switch EndEdit test");
+                pfGrid.CurrentCell = pfGrid.Rows[0].Cells[pfPartCol];
+                pfGrid.BeginEdit(true);
+                Check(pfGrid.IsCurrentCellInEditMode, "PropCardForm entered cell edit mode");
+                var editTb = pfGrid.EditingControl as TextBox;
+                Check(editTb != null, "PropCardForm EditingControl is TextBox");
+                editTb.Text = "切筛选不丢输入";
+                var pfShell = (WizardShell)typeof(PropCardForm).GetField("shell", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pf);
+                var mRailClick = typeof(StepRail).GetMethod("OnMouseClick", BindingFlags.Instance | BindingFlags.NonPublic);
+                int clickY = pfShell.Rail.ItemHeight + Ui.S(2) + pfShell.Rail.ItemHeight / 2;
+                mRailClick.Invoke(pfShell.Rail, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 12, clickY, 0) });
+                Check(pfShell.Rail.Selected == 1 && !pfGrid.IsCurrentCellInEditMode && prRev.Value("零件名") == "切筛选不丢输入" && prRev.Dirty,
+                    "PropCardForm rail switch commits active cell edit instead of losing text");
+                prRev.Edited.Clear();
+                pf.Close();
+            }
+
+            // Round 2 回归：QuickBomForm 添加文件与拖入文件时，若项目号已填但输出目录为空，自动补全默认输出目录；若已有手动目录则保留
+            VerifyQuickBomAddAndDropOutputAutoFill(modelDir);
+
+            // Round 3 回归：BatchRenameForm 编辑态下切筛选 / 勾跟随 / 关闭确认均先 EndEdit 不丢输入；PropCardForm 切标准属性别名列保留编辑
+            VerifyBatchRenameEndEditAndAliasColumnKeep(targetModelPath);
+
+            // 验证 BomCad.Export 输出目录等于源目录时跳过自复制，绝不截断/损坏源模型与工程图
+            VerifyBomCadSelfOverwriteGuard();
 
             VerifyQuickBomMemoryAndCodeRequestSelection(modelDir);
             VerifyLineupExportPanelHiddenRefresh();
             VerifyDrawingOptionsForwardingAndBatchFilter();
+        }
+
+        static void VerifyQuickBomAddAndDropOutputAutoFill(string modelDir) {
+            var sampleFiles = Directory.GetFiles(modelDir, "*.par");
+            if (sampleFiles.Length == 0) sampleFiles = Directory.GetFiles(modelDir, "*.psm");
+            Check(sampleFiles.Length >= 1, "found sample model file in modelDir for QuickBom Add/Drop test");
+
+            // 1. AddFiles 路径：tbProjectCode 非空且 tbOutput / tbListTitle 为空 -> 自动填出默认输出目录并推断清单名称
+            using (var qb = new QuickBomForm(null)) {
+                var tbProj = (TextBox)typeof(QuickBomForm).GetField("tbProjectCode", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb);
+                var tbOut = (TextBox)typeof(QuickBomForm).GetField("tbOutput", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb);
+                var tbTitle = (TextBox)typeof(QuickBomForm).GetField("tbListTitle", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb);
+                tbProj.Text = "SK26.01";
+                tbTitle.Text = "";
+                tbOut.Text = "";
+                Check(string.IsNullOrWhiteSpace(tbOut.Text), "precondition: tbOutput is blank while tbProjectCode=SK26.01");
+                int added = qb.TestAppendFiles(sampleFiles[0]);
+                string expectedDirName = Path.GetFileName(modelDir.TrimEnd('\\', '/'));
+                Check(added == 1 && !string.IsNullOrWhiteSpace(tbOut.Text) && tbOut.Text.Contains("SK26.01"),
+                    "QuickBomForm AddFiles populates blank tbOutput when tbProjectCode is already filled (got: " + tbOut.Text + ")");
+                Check(string.Equals(tbTitle.Text.Trim(), expectedDirName, StringComparison.OrdinalIgnoreCase) && tbOut.Text.Contains(expectedDirName),
+                    "QuickBomForm AddFiles infers blank tbListTitle from source folder when tbProjectCode is pre-filled (title=" + tbTitle.Text + ", out=" + tbOut.Text + ")");
+
+                // 已有手动自定义输出目录后再追加其他文件：保留手动目录不被覆盖
+                string customDir = Path.Combine(modelDir, "用户手动输出目录");
+                tbOut.Text = customDir;
+                if (sampleFiles.Length >= 2) {
+                    qb.TestAppendFiles(sampleFiles[1]);
+                    Check(tbOut.Text == customDir, "QuickBomForm AddFiles preserves non-empty manual tbOutput");
+                }
+                qb.TestForceClose();
+            }
+
+            // 2. DragDrop 路径：tbProjectCode 非空且 tbOutput 为空 -> 拖入文件同样自动补全输出目录
+            using (var qb2 = new QuickBomForm(null)) {
+                var tbProj = (TextBox)typeof(QuickBomForm).GetField("tbProjectCode", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                var tbOut = (TextBox)typeof(QuickBomForm).GetField("tbOutput", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(qb2);
+                tbProj.Text = "SK26.01";
+                tbOut.Text = "";
+                qb2.TestSimulateDragDrop(sampleFiles[0]);
+                Check(!string.IsNullOrWhiteSpace(tbOut.Text) && tbOut.Text.Contains("SK26.01"),
+                    "QuickBomForm DragDrop populates blank tbOutput when tbProjectCode is already filled (got: " + tbOut.Text + ")");
+                qb2.TestForceClose();
+            }
+        }
+
+        static void VerifyBatchRenameEndEditAndAliasColumnKeep(string targetModelPath) {
+            // 1. BatchRenameForm：编辑态下切左侧筛选（shell.Rail）与切换跟随复选框须先 EndEdit 不丢失刚输入的新文件名
+            using (var br = new BatchRenameForm(null)) {
+                var brRows = (List<RenameRow>)typeof(BatchRenameForm).GetField("rows", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(br);
+                var brGrid = (DataGridView)typeof(BatchRenameForm).GetField("grid", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(br);
+                var brShell = (WizardShell)typeof(BatchRenameForm).GetField("shell", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(br);
+                var brFollow = (CheckBox)typeof(BatchRenameForm).GetField("follow", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(br);
+                var brQuiet = typeof(BatchRenameForm).GetField("quiet", BindingFlags.Instance | BindingFlags.NonPublic);
+                var brAddPaths = typeof(BatchRenameForm).GetMethod("AddPaths", BindingFlags.Instance | BindingFlags.NonPublic);
+                brQuiet.SetValue(br, true);
+                brAddPaths.Invoke(br, new object[] { new List<string> { targetModelPath } });
+                SilentUiTestHost.ShowSilent(br);
+                Application.DoEvents();
+                Check(brRows.Count >= 1 && brGrid.Rows.Count >= 1, "BatchRenameForm loaded target file for EndEdit test");
+
+                brGrid.CurrentCell = brGrid.Rows[0].Cells[2];
+                brGrid.BeginEdit(true);
+                Check(brGrid.IsCurrentCellInEditMode, "BatchRenameForm entered cell edit mode on NewBase column");
+                var editTb = brGrid.EditingControl as TextBox;
+                Check(editTb != null, "BatchRenameForm EditingControl is TextBox");
+                editTb.Text = "SK26.01-BR-RAIL-001";
+                var mRailClick = typeof(StepRail).GetMethod("OnMouseClick", BindingFlags.Instance | BindingFlags.NonPublic);
+                int clickY = brShell.Rail.ItemHeight + Ui.S(2) + brShell.Rail.ItemHeight / 2;
+                mRailClick.Invoke(brShell.Rail, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 12, clickY, 0) });
+                Check(brShell.Rail.Selected == 1 && !brGrid.IsCurrentCellInEditMode && brRows[0].NewBase == "SK26.01-BR-RAIL-001" && brRows[0].Changed,
+                    "BatchRenameForm rail switch commits active cell edit instead of losing new filename");
+
+                // 再次进入编辑态并切换「跟随改名」复选框，确认也不丢失新输入
+                brGrid.CurrentCell = brGrid.Rows[0].Cells[2];
+                brGrid.BeginEdit(true);
+                var editTb2 = brGrid.EditingControl as TextBox;
+                Check(editTb2 != null, "BatchRenameForm re-entered cell edit mode");
+                editTb2.Text = "SK26.01-BR-FOLLOW-002";
+                brFollow.Checked = !brFollow.Checked;
+                Check(!brGrid.IsCurrentCellInEditMode && brRows[0].NewBase == "SK26.01-BR-FOLLOW-002",
+                    "BatchRenameForm follow checkbox toggle commits active cell edit instead of losing new filename");
+
+                brRows[0].Revert();
+                br.Close();
+            }
+
+            // 2. PropCardForm.ColumnSetContainsKey：标准属性别名列切换（Author ↔ 作者、Revision ↔ 版本号）视为同一列不误丢编辑
+            var mColKeep = typeof(PropCardForm).GetMethod("ColumnSetContainsKey", BindingFlags.Static | BindingFlags.NonPublic);
+            Check(mColKeep != null, "PropCardForm exposes ColumnSetContainsKey helper");
+            Check((bool)mColKeep.Invoke(null, new object[] { new List<string> { "零件名", "作者", "版本号" }, "Author" })
+                && (bool)mColKeep.Invoke(null, new object[] { new List<string> { "零件名", "Author", "Revision" }, "作者" })
+                && (bool)mColKeep.Invoke(null, new object[] { new List<string> { "零件名", "作者", "版本号" }, "Revision" })
+                && !(bool)mColKeep.Invoke(null, new object[] { new List<string> { "零件名", "版本号" }, "Author" }),
+                "PropCardForm ColumnSetContainsKey preserves edited standard property across Chinese/English alias column switches");
+        }
+
+        static void VerifyBomCadSelfOverwriteGuard() {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "tg-ux-selfcopy-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try {
+                string srcPar = Path.Combine(tmpDir, "SK26.01-SELF-001.par");
+                string srcDft = Path.Combine(tmpDir, "SK26.01-SELF-001.dft");
+                File.WriteAllText(srcPar, "PAR-ORIGINAL-CONTENT", Encoding.UTF8);
+                File.WriteAllText(srcDft, "DFT-ORIGINAL-CONTENT", Encoding.UTF8);
+
+                var item = new BomItem {
+                    Selected = true,
+                    ModelPath = srcPar,
+                    DraftPath = srcDft,
+                    DrawingNo = "SK26.01-SELF-001",
+                    PartName = "测试自保护件",
+                    Material = "Q235-B",
+                    Quantity = 1,
+                    Category = 4
+                };
+                var opt = new BomOptions {
+                    OutputFolder = tmpDir,
+                    OverwriteExisting = true,
+                    IncludeProcessingList = false,
+                    IncludeCodeRequest = false,
+                    IncludeNative3d = true,
+                    IncludeDraft = true,
+                    IncludeDwg = false,
+                    IncludeJpg = false,
+                    IncludePdf = false,
+                    IncludeStep = false
+                };
+                var sum = new BomCad(null).Export(new BomHeader { ProjectCode = "SK26.01" }, new[] { item }, opt, null, null, () => false);
+                Check(sum.Errors.Count == 0 && sum.FilesSkipped >= 2 && sum.Warnings.Count >= 2,
+                    "BomCad.Export skips self-copy when OutputFolder==sourceDir with warnings (skipped=" + sum.FilesSkipped + ", warn=" + sum.Warnings.Count + ")");
+                Check(File.ReadAllText(srcPar, Encoding.UTF8) == "PAR-ORIGINAL-CONTENT"
+                    && File.ReadAllText(srcDft, Encoding.UTF8) == "DFT-ORIGINAL-CONTENT",
+                    "BomCad.Export preserves original source .par and .dft content intact on same-dir export");
+            } finally {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
         }
 
         static void VerifyDrawingOptionsForwardingAndBatchFilter() {

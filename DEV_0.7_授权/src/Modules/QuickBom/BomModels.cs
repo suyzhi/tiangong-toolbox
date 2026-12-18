@@ -78,6 +78,8 @@ namespace TianGongCadSuite {
         public byte[] ThumbnailPng;             // 可选三维缩略图 PNG
         // 文件内原始 Custom 自定义属性快照（供三合一工作台属性卡编辑与批量改名模板直接复用，零重复 COM 读取）
         public readonly Dictionary<string, string> RawCustomProps = new Dictionary<string, string>();
+        // 文件内标准 OLE 属性集（SummaryInformation / DocumentSummaryInformation / ProjectInformation）的权威原值快照
+        public readonly Dictionary<string, string> RawStandardProps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public string ModelExt {
             get { return (Path.GetExtension(ModelPath ?? "") ?? "").ToLowerInvariant(); }

@@ -102,6 +102,10 @@ static class RenameWorker {
 
     // 用共享读打开源文件、逐块写目标文件：天工正开着这个文件时照样能复制，且不经白名单进程解密
     static void Copy(string from, string to){
+        // 防护：源与目标是同一个文件时绝不以 FileMode.Create 打开（会截断或损坏源文件）
+        if (string.Equals(Path.GetFullPath(from), Path.GetFullPath(to), StringComparison.OrdinalIgnoreCase)) {
+            return;
+        }
         string dir = Path.GetDirectoryName(to);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         for (int i = 0; ; i++) {

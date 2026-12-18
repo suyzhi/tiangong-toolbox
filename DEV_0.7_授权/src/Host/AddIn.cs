@@ -22,7 +22,7 @@ namespace TianGongCadSuite {
             Guard.Install();
             try{addin=instance;context=new ToolContext((F.Application)application);registry=ModuleCatalog.Create(context);
                 // GuiVersion 变了 CAD 才会按新的组名重建功能区按钮（firstTime=true）；改组名/增删按钮时要跟着加一。
-                addin.Description=Product.Name+" "+Product.Version;addin.GuiVersion=56;   /* 56：0.15.5 一键出清单材料与属性卡写入全路径修复（材料库/非库材质/清空/装配子件提权落盘/关闭文件静默打开写盘防回滚） */addin.Visible=true;
+                addin.Description=Product.Name+" "+Product.Version;addin.GuiVersion=57;   /* 57：0.15.6 一键出清单与属性卡/批量改名全链路修复（标准OLE属性作者同步与工程图刷新、改名后图号/导出名同步、多页工程图导出与悬停提示修复） */addin.Visible=true;
                 events=new Connection(addin.AddInEvents,typeof(F.ISEAddInEvents),this);
                 // 按命令 ID 取（不要用下标：命令 1/4 已从功能区下线，下标会错位）
 diagnostics=new Diagnostics(context.Application,()=>Run(registry.Find(1)),()=>Run(registry.Find(2)),()=>Run(registry.Find(3)));addin.Object=diagnostics;

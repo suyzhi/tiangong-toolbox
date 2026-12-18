@@ -78,7 +78,7 @@ namespace TianGongCadSuite {
             shell.Rail.Add("全部文件", "");
             shell.Rail.Add("要改名的", "").Dot = Color.FromArgb(0xF5, 0x9E, 0x0B);
             shell.Rail.Add("有问题的", "").Dot = Ui.Bad;
-            shell.Rail.SelectedChanged += (s, e) => { stateFilter = shell.Rail.Selected; Rebuild(); };
+            shell.Rail.SelectedChanged += (s, e) => { if (grid.IsCurrentCellInEditMode) grid.EndEdit(); stateFilter = shell.Rail.Selected; Rebuild(); };
             filterDebounce.Tick += (s, e) => { filterDebounce.Stop(); if (!IsDisposed) Rebuild(); };
             filter.TextChanged += (s, e) => { filterDebounce.Stop(); filterDebounce.Start(); };
             var foot = new Panel { BackColor = Ui.Rail, Height = Ui.S(74) };
@@ -86,13 +86,14 @@ namespace TianGongCadSuite {
             follow.Checked = true; Choices.Bind(follow, "rename.follow"); follow.AutoSize = false; follow.BackColor = Ui.Rail; follow.Font = Ui.F8;
             follow.CheckAlign = ContentAlignment.TopLeft; follow.TextAlign = ContentAlignment.TopLeft;
             follow.Dock = DockStyle.Fill;
-            follow.CheckedChanged += (s, e) => { SyncFollowers(); Rebuild(); };
+            follow.CheckedChanged += (s, e) => { if (grid.IsCurrentCellInEditMode) grid.EndEdit(); SyncFollowers(); Rebuild(); };
             foot.Controls.Add(follow);
             shell.RailBottom = foot;
 
             // ---- 正文：三种批量生成 + 表格 ----
             var remove = Ui.Small("移除选中行"); remove.Click += (s, e) => RemoveSelectedRows();
             var revert = Ui.Small("撤销修改"); revert.Click += (s, e) => {
+                if (grid.IsCurrentCellInEditMode) grid.EndEdit();
                 if (!rows.Any(r => r.Changed)) { status.Text = "没有需要撤销的改名。"; status.ForeColor = Ui.Muted; return; }
                 if (MessageBox.Show(this, "把所有新名字恢复成原来的名字？", Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 foreach (var r in rows) r.Revert(); Rebuild();
@@ -230,10 +231,13 @@ namespace TianGongCadSuite {
                 Refresh2();
             };
             grid.CellFormatting += OnFormat;
-            grid.CellToolTipTextNeeded += (s, e) => {
+            grid.CellMouseEnter += (s, e) => {
                 if (e.RowIndex < 0 || e.RowIndex >= grid.Rows.Count || e.ColumnIndex != 1) return;
                 var r = grid.Rows[e.RowIndex].Tag as RenameRow;
-                if (r != null) e.ToolTipText = r.Path;
+                if (r != null) {
+                    var cell = grid.Rows[e.RowIndex].Cells[e.ColumnIndex];
+                    if (!string.Equals(cell.ToolTipText ?? "", r.Path, StringComparison.Ordinal)) cell.ToolTipText = r.Path;
+                }
             };
             // 重建表格时（loading）当前格子会自己跳到第一行：不跟着预览（第一行常是总装配，要加载好几秒）；点了哪行才显示哪行
             grid.CurrentCellChanged += (s, e) => { if (!loading) ShowPreview(); };
@@ -373,6 +377,7 @@ namespace TianGongCadSuite {
         }
 
         void RemoveSelectedRows(){
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             var drop = new HashSet<RenameRow>(SelectedRows(true));
             if (drop.Count == 0) return;
             // 主行移掉了，它的跟随行一起走
@@ -402,18 +407,21 @@ namespace TianGongCadSuite {
         }
 
         void ApplyReplace(){
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             if (findBox.Text.Length == 0) { status.Text = "先填要查找的字"; return; }
             int n = 0;
             foreach (var r in Targets()) { string next = RenameRules.Replace(r.NewBase, findBox.Text, replaceBox.Text); if (next != r.NewBase) { r.SetNewBase(next); n++; } }
             Done(n, "替换");
         }
         void ApplyAffix(){
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             if (prefixBox.Text.Length == 0 && suffixBox.Text.Length == 0) { status.Text = "先填要加在前面或后面的字"; return; }
             var targets = Targets();
             foreach (var r in targets) r.SetNewBase(prefixBox.Text + r.NewBase + suffixBox.Text);
             Done(targets.Count, "加字");
         }
         void ApplyTemplate(){
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             string template = templateBox.Text.Trim();
             if (template.Length == 0) { status.Text = "先填模板，比如 {图号}-{零件名称}"; return; }
             var targets = Targets();
@@ -542,6 +550,7 @@ namespace TianGongCadSuite {
         }
 
         bool ConfirmDiscard(){
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             int n = rows.Count(r => r.Changed);
             if (n == 0) return true;
             return MessageBox.Show(this, n + " 个新名字还没改名，继续就丢掉。继续吗？", Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;

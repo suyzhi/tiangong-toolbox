@@ -16,7 +16,7 @@ namespace TianGongCadSuite {
         public string Locked = "";           // 不该 / 不能改名的原因（标准件库里的、只读的）：载入时查一次，改了新名字就报问题
         public RenameRow Master;             // 跟随谁（同名工程图 / .cfg）；null = 普通行
         public bool Pinned;                  // 跟随行被用户直接改过：不再跟着主行变
-        public readonly Dictionary<string, string> Props = new Dictionary<string, string>();
+        public readonly Dictionary<string, string> Props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public bool PropsLoaded;
         string newBase;
 
@@ -201,6 +201,34 @@ namespace TianGongCadSuite {
                 i = close + 1;
             }
             return list;
+        }
+
+        // 把属性卡读取结果（Custom 自定义属性 + 标准 OLE 属性及其英文别名 + 材料）装填进 RenameRow.Props，
+        // 供独立「批量改名」按模板命名（如 {图号}-{作者} / {原名}-{版本号} / {图号}-{材料}）使用。
+        public static void PopulatePropsFromCard(RenameRow row, PropCardRow card){
+            if (row == null) return;
+            row.Props.Clear();
+            if (card == null) return;
+            foreach (var p in card.Original) row.Props[p.Key] = p.Value ?? "";
+            foreach (var p in card.StandardOriginal) {
+                string val = card.Value(p.Key);
+                row.Props[p.Key] = val;
+                var spec = PropCardStandardProps.Find(p.Key);
+                if (spec != null) {
+                    for (int i = 0; i < spec.ComNames.Length; i++) {
+                        string alias = spec.ComNames[i];
+                        string cur;
+                        if (Clean(val).Length > 0 || !row.Props.TryGetValue(alias, out cur) || Clean(cur).Length == 0) {
+                            row.Props[alias] = val;
+                        }
+                    }
+                }
+            }
+            string mat = Clean(card.EffectiveMaterial);
+            if (mat.Length > 0) {
+                row.Props["材料"] = mat;
+                row.Props["Material"] = mat;
+            }
         }
 
         // ---------- 跟着改名的同名文件 ----------

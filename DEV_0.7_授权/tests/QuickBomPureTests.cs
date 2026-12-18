@@ -32,6 +32,7 @@ namespace TianGongCadSuite {
             TestCodeRequestXlsxAndDictionaries();
             TestCodeRequestSelection();
             TestSourceMemoryStore();
+            TestStandardAuthorRenameAndCategoryBugs();
             Console.WriteLine("QuickBomPureTests PASSED " + passed);
         }
 
@@ -1260,6 +1261,575 @@ namespace TianGongCadSuite {
             } finally {
                 try { Directory.Delete(tmpDir, true); } catch { }
             }
+        }
+
+        static void TestStandardAuthorRenameAndCategoryBugs() {
+            Func<string, bool> noExist = p => false;
+            var hostCardFields = new HashSet<string>(new[] {
+                "图号", "零件名", "作者", "数量", "表面处理", "项目名称", "优先等级", "批次", "版本号", "零件八大类"
+            }, StringComparer.OrdinalIgnoreCase);
+            var userFields = new List<string> {
+                "零件名", "作者", "项目名称", "表面处理", "优先等级", "加工优先等级",
+                "批次", "版本号1", "数量", "图号", "子装配体图号", "总装配图号"
+            };
+
+            // 1. 精确复现「作者写不进工程图，仍显示 admin」：
+            //    SummaryInformation["作者"]="admin" + 遗留 Custom["作者"]="苏英治" + 模板空 Custom["设计"]=""
+            var legacyAuthBom = new BomItem {
+                Selected = true,
+                ModelPath = @"D:\proj\SK26.01-L0-OP10-01-100.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-100",
+                PartName = "电葫芦手柄盒",
+                Material = "Q235-B",
+                BaselineMaterial = "Q235-B",
+                BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            legacyAuthBom.RawStandardProps["作者"] = "admin";
+            legacyAuthBom.RawStandardProps["版本号"] = "";
+            legacyAuthBom.RawCustomProps["零件名"] = "电葫芦手柄盒";
+            legacyAuthBom.RawCustomProps["零件名称"] = "电葫芦手柄盒";
+            legacyAuthBom.RawCustomProps["图号"] = "SK26.01-L0-OP10-01-100";
+            legacyAuthBom.RawCustomProps["数量"] = "1";
+            legacyAuthBom.RawCustomProps["批次"] = "第一批";
+            legacyAuthBom.RawCustomProps["优先等级"] = "A";
+            legacyAuthBom.RawCustomProps["加工优先等级"] = "A";
+            legacyAuthBom.RawCustomProps["作者"] = "苏英治";
+            legacyAuthBom.RawCustomProps["设计"] = "";
+            legacyAuthBom.RawCustomProps["版本号1"] = "";
+
+            var rAuth = WorkbenchRules.CreateRow(legacyAuthBom, noExist, hostCardFields);
+            Check(rAuth.GetPropValue("作者") == "苏英治", "legacy Custom[作者] displays 苏英治 over admin");
+            Check(WorkbenchRules.IsFieldUnsynced(rAuth, "作者", userFields, hostCardFields), "legacy Custom[作者] vs SummaryInformation=admin flagged unsynced");
+            Check(WorkbenchRules.HasUnsyncedCoreProps(rAuth, userFields, hostCardFields), "HasUnsyncedCoreProps catches unsynced 作者");
+            HashSet<string> owAuth;
+            var wAuth = WorkbenchRules.CollectPropWrites(rAuth, userFields, true, hostCardFields, true, out owAuth);
+            Check(wAuth.Any(kv => kv.Key == "作者" && kv.Value == "苏英治") && owAuth.Contains("作者"), "CollectPropWrites schedules 作者=苏英治 overwrite");
+            Check(wAuth.Any(kv => kv.Key == "设计" && kv.Value == "苏英治") && owAuth.Contains("设计"), "CollectPropWrites also syncs 设计=苏英治 for A4-SK图纸.dft");
+            rAuth.CommitPropWrites(wAuth);
+            Check(!rAuth.PropDirty && !WorkbenchRules.HasUnsyncedCoreProps(rAuth, userFields, hostCardFields), "CommitPropWrites clears unsynced 作者/设计");
+            Check(rAuth.Prop.StandardOriginal["作者"] == "苏英治" && rAuth.Bom.RawStandardProps["作者"] == "苏英治" && rAuth.Bom.RawCustomProps["设计"] == "苏英治",
+                "CommitPropWrites updates StandardOriginal, RawStandardProps, and RawCustomProps[设计]");
+
+            // 1b. 纯净 SK 模板（SummaryInformation["作者"]="admin"，无 Custom["作者"]，有空 Custom["设计"]）：
+            //     默认不误报未同步；编辑 作者 -> 同步写 作者+设计；编辑 设计 -> 同步写 设计+作者；同时显式改两个不同值则分别尊重；版本号 ↔ 版本号1 双向同步
+            var cleanAuthBom = new BomItem {
+                Selected = true,
+                ModelPath = @"D:\proj\SK26.01-L0-OP10-01-101.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-101",
+                PartName = "盖板",
+                Material = "Q235-B", BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                Quantity = 2, OccCount = 2, Batch = "第一批", Priority = "A"
+            };
+            cleanAuthBom.RawStandardProps["作者"] = "admin";
+            cleanAuthBom.RawStandardProps["版本号"] = "";
+            cleanAuthBom.RawCustomProps["零件名"] = "盖板";
+            cleanAuthBom.RawCustomProps["零件名称"] = "盖板";
+            cleanAuthBom.RawCustomProps["图号"] = "SK26.01-L0-OP10-01-101";
+            cleanAuthBom.RawCustomProps["数量"] = "2";
+            cleanAuthBom.RawCustomProps["批次"] = "第一批";
+            cleanAuthBom.RawCustomProps["优先等级"] = "A";
+            cleanAuthBom.RawCustomProps["加工优先等级"] = "A";
+            cleanAuthBom.RawCustomProps["设计"] = "";
+            cleanAuthBom.RawCustomProps["版本号1"] = "";
+
+            var rClean = WorkbenchRules.CreateRow(cleanAuthBom, noExist, hostCardFields);
+            Check(!WorkbenchRules.HasUnsyncedCoreProps(rClean, userFields, hostCardFields), "clean SK template with admin author does not false-flag unsynced");
+            rClean.SetPropValue("作者", "苏英治");
+            rClean.SetPropValue("版本号1", "B");
+            HashSet<string> owClean;
+            var wClean = WorkbenchRules.CollectPropWrites(rClean, userFields, true, hostCardFields, true, out owClean);
+            Check(wClean.Any(kv => kv.Key == "作者" && kv.Value == "苏英治") && owClean.Contains("作者"), "editing 作者 writes 作者");
+            Check(wClean.Any(kv => kv.Key == "设计" && kv.Value == "苏英治") && owClean.Contains("设计"), "editing 作者 syncs 设计");
+            Check(wClean.Any(kv => kv.Key == "版本号1" && kv.Value == "B") && wClean.Any(kv => kv.Key == "版本号" && kv.Value == "B"),
+                "editing 版本号1 syncs standard 版本号");
+            rClean.CommitPropWrites(wClean);
+            Check(!rClean.Bom.RawCustomProps.ContainsKey("作者"), "clean template CommitPropWrites does not fabricate Custom[作者]");
+            Check(rClean.EffectiveTemplateProps().ContainsKey("作者") && rClean.EffectiveTemplateProps()["作者"] == "苏英治",
+                "EffectiveTemplateProps exposes StandardOriginal 作者 for rename templates");
+
+            // 编辑 设计 -> 同步 作者；同时编辑两者不同值 -> 分别保留
+            rClean.SetPropValue("设计", "王五");
+            HashSet<string> owDes;
+            var wDes = WorkbenchRules.CollectPropWrites(rClean, PropCardFields.Default, true, hostCardFields, true, out owDes);
+            Check(wDes.Any(kv => kv.Key == "设计" && kv.Value == "王五") && wDes.Any(kv => kv.Key == "作者" && kv.Value == "王五"),
+                "editing 设计 syncs standard 作者");
+            rClean.SetPropValue("作者", "李四");
+            var wBoth = WorkbenchRules.CollectPropWrites(rClean, userFields, false, hostCardFields, true, out owDes);
+            Check(wBoth.Any(kv => kv.Key == "作者" && kv.Value == "李四") && wBoth.Any(kv => kv.Key == "设计" && kv.Value == "王五"),
+                "explicitly editing both 作者 and 设计 preserves each distinct value");
+
+            // 2. 精确复现「批量改名后出清单仍输出老旧名 手柄盒」：
+            //    2a. 工作台内改名：Custom["图号"] == oldBase ("手柄盒") -> 改名为 SK26.01-L0-OP10-01-100 后，Bom.DrawingNo 与待写入图号必须立刻变为新名！
+            var handleBom = new BomItem {
+                Selected = true,
+                ModelPath = @"D:\桌面\SK26.01\设计的活\电葫芦手柄盒\手柄盒.psm",
+                DraftPath = @"D:\桌面\SK26.01\设计的活\电葫芦手柄盒\手柄盒.dft",
+                DrawingNo = "手柄盒",
+                PartName = "电葫芦手柄盒",
+                Material = "Q235-B", Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            handleBom.RawCustomProps["图号"] = "手柄盒";
+            handleBom.RawCustomProps["零件名"] = "电葫芦手柄盒";
+            handleBom.RawCustomProps["零件名称"] = "电葫芦手柄盒";
+            var rHandle = WorkbenchRules.CreateRow(handleBom, noExist, hostCardFields);
+            rHandle.Rename.SetNewBase("SK26.01-L0-OP10-01-100");
+            var movedHandle = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\桌面\SK26.01\设计的活\电葫芦手柄盒\手柄盒.psm", @"D:\桌面\SK26.01\设计的活\电葫芦手柄盒\SK26.01-L0-OP10-01-100.psm" },
+                { @"D:\桌面\SK26.01\设计的活\电葫芦手柄盒\手柄盒.dft", @"D:\桌面\SK26.01\设计的活\电葫芦手柄盒\SK26.01-L0-OP10-01-100.dft" }
+            };
+            WorkbenchRules.ApplyRenamedPaths(new[] { rHandle }, movedHandle, noExist);
+            Check(rHandle.Bom.DrawingNo == "SK26.01-L0-OP10-01-100" && rHandle.GetPropValue("图号") == "SK26.01-L0-OP10-01-100",
+                "ApplyRenamedPaths updates Bom.DrawingNo and displayed 图号 when old Custom[图号] equaled old filename 手柄盒");
+            Check(rHandle.IsPropEdited("图号") && rHandle.PropDirty,
+                "ApplyRenamedPaths marks 图号 dirty so 写入属性 overwrites stale 手柄盒 in CAD");
+            Check(rHandle.Bom.PartName == "电葫芦手柄盒", "ApplyRenamedPaths keeps human-readable PartName 电葫芦手柄盒");
+
+            //    2b. 已有标准图号零件改号：SK26.01-SD-15-009 -> SK26.01-SD-15-019
+            var renumBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-SD-15-009.par",
+                DrawingNo = "SK26.01-SD-15-009", PartName = "支架", Quantity = 1
+            };
+            renumBom.RawCustomProps["图号"] = "SK26.01-SD-15-009";
+            var rRenum = WorkbenchRules.CreateRow(renumBom, noExist, hostCardFields);
+            WorkbenchRules.ApplyRenamedPaths(new[] { rRenum }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\SK26.01-SD-15-009.par", @"D:\proj\SK26.01-SD-15-019.par" }
+            }, noExist);
+            Check(rRenum.Bom.DrawingNo == "SK26.01-SD-15-019" && rRenum.IsPropEdited("图号"),
+                "ApplyRenamedPaths updates 图号 when renumbering an already-coded part");
+
+            //    2c. 非编码文件改非编码名但原文件已有不同公司图号：保留原公司图号不误覆盖
+            var keepCodeBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\支架_v1.par",
+                DrawingNo = "SK26.01-SD-15-009", PartName = "支架", Quantity = 1
+            };
+            keepCodeBom.RawCustomProps["图号"] = "SK26.01-SD-15-009";
+            var rKeepCode = WorkbenchRules.CreateRow(keepCodeBom, noExist, hostCardFields);
+            WorkbenchRules.ApplyRenamedPaths(new[] { rKeepCode }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\支架_v1.par", @"D:\proj\支架_v2.par" }
+            }, noExist);
+            Check(rKeepCode.Bom.DrawingNo == "SK26.01-SD-15-009" && !rKeepCode.IsPropEdited("图号"),
+                "ApplyRenamedPaths preserves distinct company DrawingNo when renaming between non-coded filenames");
+
+            //    2d. 磁盘上已改名文件（SK26.01-L0-OP10-01-100.psm）但内部仍滞留旧 Custom["图号"]="手柄盒" 或旧项目/旧编号：
+            //        打开即显示新图号、识别为未同步，一键写入自动覆写旧图号；同时保留「图号+中文名」文件名下以 Custom["图号"] 为准！
+            Check(BomRules.IsPureCompanyDrawingNumber("SK26.01-L0-OP10-01-100")
+                && BomRules.IsPureCompanyDrawingNumber("SK25.08-OLD-005")
+                && BomRules.IsPureCompanyDrawingNumber("SK26.01-SD-15-009-1")
+                && !BomRules.IsPureCompanyDrawingNumber("SK26.01-SD-15-009 气缸支架")
+                && !BomRules.IsPureCompanyDrawingNumber("SK26.01-SD-15-009-气缸支架")
+                && !BomRules.IsPureCompanyDrawingNumber("手柄盒"),
+                "IsPureCompanyDrawingNumber distinguishes pure company drawing codes from drawing+Chinese-name or plain Chinese names");
+            Check(WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-L0-OP10-01-100.psm", "手柄盒"),
+                "ShouldPreferFileNameDrawingNo prefers company-coded filename over stale Chinese 图号");
+            Check(WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-L0-OP10-01-100.psm", "SK26.01-L0-OP10-01-099"),
+                "ShouldPreferFileNameDrawingNo prefers new pure company-coded filename when renumbered externally");
+            Check(WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-L0-OP10-01-100.psm", "SK25.08-OLD-005"),
+                "ShouldPreferFileNameDrawingNo prefers new project filename for copied old-project part");
+            Check(!WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-SD-15-009 气缸支架.par", "SK26.01-SD-15-009")
+                && !WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-SD-15-009-气缸支架.par", "SK26.01-SD-15-009")
+                && !WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-SD-15-009_气缸支架.par", "SK26.01-SD-15-009"),
+                "ShouldPreferFileNameDrawingNo preserves Custom[图号] on drawing-number + Chinese-name filenames");
+            Check(!WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-L0-OP10-01-100.psm", "SK26.01-L0-OP10-01-100"),
+                "ShouldPreferFileNameDrawingNo returns false when filename already equals Custom[图号]");
+            var alreadyRenamedBom = new BomItem {
+                Selected = true,
+                ModelPath = @"D:\proj\SK26.01-L0-OP10-01-100.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-100",
+                PartName = "电葫芦手柄盒", Material = "Q235-B", BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            alreadyRenamedBom.RawCustomProps["图号"] = "手柄盒";
+            alreadyRenamedBom.RawCustomProps["零件名"] = "电葫芦手柄盒";
+            alreadyRenamedBom.RawCustomProps["数量"] = "1";
+            alreadyRenamedBom.RawCustomProps["批次"] = "第一批";
+            alreadyRenamedBom.RawCustomProps["优先等级"] = "A";
+            var rStaleDno = WorkbenchRules.CreateRow(alreadyRenamedBom, noExist, hostCardFields);
+            Check(rStaleDno.GetPropValue("图号") == "SK26.01-L0-OP10-01-100", "stale non-code 图号 displays company-coded filename");
+            Check(WorkbenchRules.IsFieldUnsynced(rStaleDno, "图号", userFields, hostCardFields), "stale non-code 图号 flagged unsynced");
+            HashSet<string> owStale;
+            var wStale = WorkbenchRules.CollectPropWrites(rStaleDno, userFields, false, hostCardFields, true, out owStale);
+            Check(wStale.Any(kv => kv.Key == "图号" && kv.Value == "SK26.01-L0-OP10-01-100") && owStale.Contains("图号"),
+                "CollectPropWrites overwrites stale 手柄盒 图号 with SK26.01-L0-OP10-01-100");
+            rStaleDno.CommitPropWrites(wStale);
+            Check(!WorkbenchRules.IsFieldUnsynced(rStaleDno, "图号", userFields, hostCardFields), "stale 图号 unsynced cleared after commit");
+
+            //    2e. BomRules.Validate 对文件名与图号不一致发出非阻塞提醒，一致则无警告
+            var mismatchItem = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-100.psm",
+                DrawingNo = "手柄盒", PartName = "电葫芦手柄盒", Material = "Q235-B", Quantity = 1, Category = 6
+            };
+            var noDftOpt = new BomOptions { IncludeDraft = false, IncludeDwg = false, IncludeJpg = false, IncludePdf = false };
+            var misIssues = BomRules.Validate(new[] { mismatchItem }, noDftOpt);
+            Check(misIssues.Any(x => !x.Blocking && x.Message.Contains("不一致")), "Validate emits non-blocking warning when DrawingNo != filename");
+            mismatchItem.DrawingNo = "SK26.01-L0-OP10-01-100";
+            Check(BomRules.Validate(new[] { mismatchItem }, noDftOpt).Count == 0, "Validate emits 0 issues when DrawingNo matches filename");
+
+            // 3. 八大类双向同步（表格改 6-钣金件 -> 写入 零件八大类="6类钣金"，外部刷新同步更新）与 PropQuantity 提交更新
+            var catBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-102.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-102", PartName = "手柄盒", Material = "Q235-B",
+                BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, PropQuantity = 1, Category = 1, CategoryManual = true, Batch = "第一批", Priority = "A"
+            };
+            catBom.RawCustomProps["零件八大类"] = "1类大焊接件";
+            catBom.RawCustomProps["零件名"] = "手柄盒";
+            catBom.RawCustomProps["图号"] = "SK26.01-L0-OP10-01-102";
+            catBom.RawCustomProps["数量"] = "1";
+            catBom.RawCustomProps["批次"] = "第一批";
+            catBom.RawCustomProps["优先等级"] = "A";
+            var rCat = WorkbenchRules.CreateRow(catBom, noExist, hostCardFields);
+            rCat.SetCategory(6, true);
+            Check(rCat.Bom.Category == 6 && rCat.IsCategoryEdited && rCat.PropDirty, "SetCategory(6) marks IsCategoryEdited and PropDirty");
+            HashSet<string> owCat;
+            var wCat = WorkbenchRules.CollectPropWrites(rCat, userFields, false, hostCardFields, true, out owCat);
+            Check(wCat.Any(kv => kv.Key == "零件八大类" && kv.Value == "6类钣金") && owCat.Contains("零件八大类"),
+                "SetCategory(6) schedules 零件八大类=6类钣金 write");
+            rCat.SetCategory(1, true);
+            Check(!rCat.IsCategoryEdited && !rCat.PropDirty, "reverting Category back to 1 clears IsCategoryEdited and PropDirty");
+            // 外部刷新更新 零件八大类 -> Bom.Category 跟随
+            var extCat = new Dictionary<string, string>(catBom.RawCustomProps, StringComparer.OrdinalIgnoreCase);
+            extCat["零件八大类"] = "8类型材";
+            Check(rCat.MergeExternalProps(extCat, null, "Q235-B", true, "", "") && rCat.Bom.Category == 8,
+                "MergeExternalProps updates Bom.Category when CAD 零件八大类 changes");
+            // CommitPropWrites 更新 PropQuantity
+            rCat.SetPropValue("数量", "12");
+            rCat.CommitPropWrites(new[] { new KeyValuePair<string, string>("数量", "12") });
+            Check(rCat.Bom.PropQuantity == 12, "CommitPropWrites updates Bom.PropQuantity to 12");
+            rCat.CommitPropWrites(new[] { new KeyValuePair<string, string>("数量", "") });
+            Check(rCat.Bom.PropQuantity == 0, "CommitPropWrites resets Bom.PropQuantity to 0 when cleared");
+
+            // 4. 改名边界（大小写改名、旧项目另存零件改为新公司图号、空白图号未勾选行改名）
+            var caseBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\sk26.01-l0-op10-01-100.psm",
+                DrawingNo = "sk26.01-l0-op10-01-100", PartName = "手柄盒", Quantity = 1
+            };
+            caseBom.RawCustomProps["图号"] = "sk26.01-l0-op10-01-100";
+            var rCase = WorkbenchRules.CreateRow(caseBom, noExist, hostCardFields);
+            WorkbenchRules.ApplyRenamedPaths(new[] { rCase }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\sk26.01-l0-op10-01-100.psm", @"D:\proj\SK26.01-L0-OP10-01-100.psm" }
+            }, noExist);
+            Check(rCase.Bom.DrawingNo == "SK26.01-L0-OP10-01-100" && rCase.IsPropEdited("图号"),
+                "ApplyRenamedPaths handles case-only rename and marks 图号 dirty");
+
+            var oldProjBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\手柄盒.psm",
+                DrawingNo = "SK25.08-OLD-005", PartName = "手柄盒", Quantity = 1
+            };
+            oldProjBom.RawCustomProps["图号"] = "SK25.08-OLD-005";
+            var rOldProj = WorkbenchRules.CreateRow(oldProjBom, noExist, hostCardFields);
+            WorkbenchRules.ApplyRenamedPaths(new[] { rOldProj }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\手柄盒.psm", @"D:\proj\SK26.01-L0-OP10-01-100.psm" }
+            }, noExist);
+            Check(rOldProj.Bom.DrawingNo == "SK26.01-L0-OP10-01-100" && rOldProj.IsPropEdited("图号"),
+                "ApplyRenamedPaths replaces stale copied-project 图号 when renaming file to a company drawing number");
+
+            var blankUnselBom = new BomItem {
+                Selected = false, ModelPath = @"D:\proj\新零件.par",
+                DrawingNo = "新零件", PartName = "新零件", Quantity = 1
+            };
+            var rBlankUnsel = WorkbenchRules.CreateRow(blankUnselBom, noExist, hostCardFields);
+            WorkbenchRules.ApplyRenamedPaths(new[] { rBlankUnsel }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\新零件.par", @"D:\proj\SK26.01-L0-OP10-01-108.par" }
+            }, noExist);
+            Check(rBlankUnsel.Bom.DrawingNo == "SK26.01-L0-OP10-01-108" && rBlankUnsel.IsPropEdited("图号") && rBlankUnsel.PropDirty,
+                "ApplyRenamedPaths queues 图号 write even for unselected part with empty original Custom[图号]");
+
+            // 5. 八大类多键并存优先级与双写防反弹、RevertAllEdits 恢复自动分类、记忆未同步、以及 MergeExternalProps 清除/作者优先
+            var dualCatBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-103.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-103", PartName = "钣金罩", Material = "Q235-B",
+                BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Category = 6, CategoryManual = true, CategoryReason = "来自属性卡",
+                Batch = "第一批", Priority = "A"
+            };
+            dualCatBom.RawCustomProps["八大类类别"] = "1";
+            dualCatBom.RawCustomProps["零件八大类"] = "6类钣金";
+            dualCatBom.RawCustomProps["零件名"] = "钣金罩";
+            dualCatBom.RawCustomProps["图号"] = "SK26.01-L0-OP10-01-103";
+            dualCatBom.RawCustomProps["数量"] = "1";
+            dualCatBom.RawCustomProps["批次"] = "第一批";
+            dualCatBom.RawCustomProps["优先等级"] = "A";
+            var rDualCat = WorkbenchRules.CreateRow(dualCatBom, noExist, hostCardFields);
+            Check(rDualCat.OrigCategoryPropValue() == "6类钣金", "OrigCategoryPropValue prefers host 零件八大类 over legacy 八大类类别");
+            rDualCat.SetCategory(4, true);
+            HashSet<string> owDualCat;
+            var wDualCat = WorkbenchRules.CollectPropWrites(rDualCat, userFields, false, hostCardFields, true, out owDualCat);
+            Check(wDualCat.Any(kv => kv.Key == "零件八大类" && kv.Value == "4类小机加件")
+                && wDualCat.Any(kv => kv.Key == "八大类类别" && kv.Value == "4类小机加件"),
+                "CollectPropWrites mirrors category edit to both 零件八大类 and legacy 八大类类别");
+            rDualCat.CommitPropWrites(wDualCat, owDualCat);
+            Check(rDualCat.Bom.CategoryReason == "来自属性卡" && rDualCat.Bom.RawCustomProps["八大类类别"] == "4类小机加件",
+                "CommitPropWrites syncs CategoryReason and mirrored category keys");
+
+            // RevertAllEdits 恢复无属性卡分类时的自动分类结果（.psm 默认自动归 6 类钣金件）
+            var revCatBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-104.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-104", PartName = "弯板", Quantity = 1,
+                Category = 6, CategoryManual = false, CategoryReason = "钣金文件（.psm）"
+            };
+            var rRevCat = WorkbenchRules.CreateRow(revCatBom, noExist, hostCardFields);
+            rRevCat.SetCategory(3, true);
+            Check(rRevCat.Bom.Category == 3 && rRevCat.Bom.CategoryManual && rRevCat.IsCategoryEdited, "SetCategory(3) marks manual edit");
+            rRevCat.RevertAllEdits();
+            Check(rRevCat.Bom.Category == 6 && !rRevCat.Bom.CategoryManual && !rRevCat.IsCategoryEdited,
+                "RevertAllEdits resets CategoryManual and restores auto-classified category 6 for .psm");
+
+            // 记忆恢复的手动八大类在文件仍为旧值时触发 IsCategoryUnsynced 并排队写入 零件八大类
+            var memCatBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-105.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-105", PartName = "护罩", Material = "Q235-B",
+                BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Category = 6, CategoryManual = true, CategoryReason = "记忆（上次手动指定）",
+                Batch = "第一批", Priority = "A"
+            };
+            memCatBom.RawCustomProps["零件八大类"] = "1类大焊接件";
+            memCatBom.RawCustomProps["零件名"] = "护罩";
+            memCatBom.RawCustomProps["图号"] = "SK26.01-L0-OP10-01-105";
+            memCatBom.RawCustomProps["数量"] = "1";
+            memCatBom.RawCustomProps["批次"] = "第一批";
+            memCatBom.RawCustomProps["优先等级"] = "A";
+            var rMemCat = WorkbenchRules.CreateRow(memCatBom, noExist, hostCardFields);
+            Check(WorkbenchRules.IsCategoryUnsynced(rMemCat, hostCardFields) && WorkbenchRules.HasUnsyncedCoreProps(rMemCat, userFields, hostCardFields),
+                "memory-restored manual category differing from file 零件八大类 flags IsCategoryUnsynced");
+            HashSet<string> owMemCat;
+            var wMemCat = WorkbenchRules.CollectPropWrites(rMemCat, userFields, false, hostCardFields, true, out owMemCat);
+            Check(wMemCat.Any(kv => kv.Key == "零件八大类" && kv.Value == "6类钣金") && owMemCat.Contains("零件八大类"),
+                "CollectPropWrites writes memory-restored category to 零件八大类");
+            rMemCat.CommitPropWrites(wMemCat, owMemCat);
+            Check(!WorkbenchRules.IsCategoryUnsynced(rMemCat, hostCardFields) && rMemCat.Bom.CategoryReason == "来自属性卡",
+                "CommitPropWrites clears IsCategoryUnsynced");
+
+            // MergeExternalProps：CAD 清空 零件八大类/项目名称/设计 时同步清空对应提示，且 StandardOriginal["作者"] 优先于旧 Custom["设计"]
+            var extAuthStd = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { { "作者", "苏英治" } };
+            var extAuthCust = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { "零件八大类", "" }, { "设计", "旧人" }, { "项目名称", "" }, { "零件名", "护罩" }
+            };
+            rMemCat.Bom.ProjectNameHint = "旧项目";
+            rMemCat.Bom.DesignerHint = "旧人";
+            Check(rMemCat.MergeExternalProps(extAuthCust, extAuthStd, "Q235-B", true, "", ""),
+                "MergeExternalProps detects cleared 零件八大类/项目名称 and updated StandardOriginal[作者]");
+            Check(!rMemCat.Bom.CategoryManual && rMemCat.Bom.Category == 6,
+                "MergeExternalProps resets CategoryManual and reclassifies when CAD clears 零件八大类");
+            Check(rMemCat.Bom.ProjectNameHint == "" && rMemCat.Bom.DesignerHint == "苏英治",
+                "MergeExternalProps clears stale ProjectNameHint and prefers StandardOriginal[作者] over stale Custom[设计]");
+
+            // 6. TryGetUnsyncedStandardOrSiblingWrite：仅配置「作者」列时反馈隐藏「设计」待同步，英文 Author 编辑同步「设计」
+            var hiddenSibBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-106.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-106", PartName = "盖板", Material = "Q235-B",
+                BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            hiddenSibBom.RawStandardProps["作者"] = "苏英治";
+            hiddenSibBom.RawCustomProps["设计"] = "";
+            hiddenSibBom.RawCustomProps["零件名"] = "盖板";
+            hiddenSibBom.RawCustomProps["图号"] = "SK26.01-L0-OP10-01-106";
+            hiddenSibBom.RawCustomProps["数量"] = "1";
+            hiddenSibBom.RawCustomProps["批次"] = "第一批";
+            hiddenSibBom.RawCustomProps["优先等级"] = "A";
+            var rHidSib = WorkbenchRules.CreateRow(hiddenSibBom, noExist, hostCardFields);
+            string sibKey, sibVal;
+            Check(WorkbenchRules.TryGetUnsyncedStandardOrSiblingWrite(rHidSib, "作者", userFields, out sibKey, out sibVal)
+                && sibKey == "设计" && sibVal == "苏英治"
+                && WorkbenchRules.IsFieldUnsynced(rHidSib, "作者", userFields, hostCardFields),
+                "hidden empty Custom[设计] surfaces as unsynced on visible 作者 column");
+            rHidSib.SetPropValue("Author", "李四");
+            HashSet<string> owEngAuth;
+            var wEngAuth = WorkbenchRules.CollectPropWrites(rHidSib, new[] { "Author" }, false, hostCardFields, true, out owEngAuth);
+            Check(wEngAuth.Any(kv => kv.Key == "设计" && kv.Value == "李四") && owEngAuth.Contains("设计"),
+                "editing English Author column syncs sibling Custom[设计]");
+
+            // CommitPropWrites(writes, ow)：fillMissing 补空「设计」不覆盖 StandardOriginal["作者"]
+            var rNoClobber = WorkbenchRules.CreateRow(hiddenSibBom, noExist, hostCardFields);
+            rNoClobber.Prop.Original.Remove("设计");
+            rNoClobber.Bom.RawCustomProps.Remove("设计");
+            var owPartOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "零件名" };
+            rNoClobber.CommitPropWrites(new[] {
+                new KeyValuePair<string, string>("设计", ""),
+                new KeyValuePair<string, string>("零件名", "新盖板")
+            }, owPartOnly);
+            Check(rNoClobber.Prop.StandardOriginal["作者"] == "苏英治" && rNoClobber.Bom.RawStandardProps["作者"] == "苏英治",
+                "CommitPropWrites with overwriteKeys does not let fillMissing empty 设计 wipe StandardOriginal[作者]");
+
+            // 7. Round 2 回归：工作台连续改名（未先写入属性）不滞留上一次中间名 + 改回原名自动消脏 + 保留「图号+中文名」
+            var contBom = new BomItem {
+                Selected = true,
+                ModelPath = @"D:\proj\手柄盒.psm",
+                DrawingNo = "手柄盒",
+                PartName = "电葫芦手柄盒",
+                Quantity = 1
+            };
+            contBom.RawCustomProps["图号"] = "手柄盒";
+            contBom.RawCustomProps["零件名"] = "电葫芦手柄盒";
+            var rCont = WorkbenchRules.CreateRow(contBom, noExist, hostCardFields);
+            // 第一次改名：手柄盒 -> SK26.01-L0-OP10-01-100（不点写入属性）
+            WorkbenchRules.ApplyRenamedPaths(new[] { rCont }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\手柄盒.psm", @"D:\proj\SK26.01-L0-OP10-01-100.psm" }
+            }, noExist);
+            Check(rCont.Bom.DrawingNo == "SK26.01-L0-OP10-01-100" && rCont.GetPropValue("图号") == "SK26.01-L0-OP10-01-100" && rCont.IsPropEdited("图号"),
+                "continuous rename step 1 updates DrawingNo to 100 and marks 图号 dirty");
+            // 第二次改名：SK26.01-L0-OP10-01-100 -> SK26.01-L0-OP10-01-101（仍未写入属性）
+            WorkbenchRules.ApplyRenamedPaths(new[] { rCont }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\SK26.01-L0-OP10-01-100.psm", @"D:\proj\SK26.01-L0-OP10-01-101.psm" }
+            }, noExist);
+            Check(rCont.Bom.DrawingNo == "SK26.01-L0-OP10-01-101" && rCont.GetPropValue("图号") == "SK26.01-L0-OP10-01-101" && rCont.IsPropEdited("图号"),
+                "continuous rename step 2 advances DrawingNo and Edited[图号] to 101 without sticking at 100");
+            // 改回原名 手柄盒：Edited[图号] 自动消脏
+            WorkbenchRules.ApplyRenamedPaths(new[] { rCont }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\SK26.01-L0-OP10-01-101.psm", @"D:\proj\手柄盒.psm" }
+            }, noExist);
+            Check(rCont.Bom.DrawingNo == "手柄盒" && !rCont.IsPropEdited("图号") && !rCont.PropDirty,
+                "renaming back to original 手柄盒 clears dirty Edited[图号]");
+
+            // 用户曾把 图号 手改到等于 oldBase 后再改名，也应同步到新名
+            var preEditBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\手柄盒.psm", DrawingNo = "OLD-X", PartName = "手柄盒", Quantity = 1
+            };
+            preEditBom.RawCustomProps["图号"] = "OLD-X";
+            var rPreEdit = WorkbenchRules.CreateRow(preEditBom, noExist, hostCardFields);
+            rPreEdit.SetPropValue("图号", "手柄盒");
+            WorkbenchRules.ApplyRenamedPaths(new[] { rPreEdit }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\手柄盒.psm", @"D:\proj\SK26.01-L0-OP10-01-102.psm" }
+            }, noExist);
+            Check(rPreEdit.Bom.DrawingNo == "SK26.01-L0-OP10-01-102" && rPreEdit.GetPropValue("图号") == "SK26.01-L0-OP10-01-102",
+                "ApplyRenamedPaths updates 图号 when user had edited 图号 to match oldBase prior to rename");
+
+            // 给标准图号文件名追加中文后缀（SK26.01-SD-15-009 -> SK26.01-SD-15-009 气缸支架）：保留 Custom[图号]=SK26.01-SD-15-009
+            var sufBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-SD-15-009.par",
+                DrawingNo = "SK26.01-SD-15-009", PartName = "气缸支架", Quantity = 1
+            };
+            sufBom.RawCustomProps["图号"] = "SK26.01-SD-15-009";
+            var rSuf = WorkbenchRules.CreateRow(sufBom, noExist, hostCardFields);
+            WorkbenchRules.ApplyRenamedPaths(new[] { rSuf }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\SK26.01-SD-15-009.par", @"D:\proj\SK26.01-SD-15-009 气缸支架.par" }
+            }, noExist);
+            Check(rSuf.Bom.DrawingNo == "SK26.01-SD-15-009" && !rSuf.IsPropEdited("图号"),
+                "ApplyRenamedPaths preserves Custom[图号] when appending Chinese name suffix after same company drawing code");
+
+            // 8. Round 2 回归：复制旧项目件打开即同步为新纯公司图号 + 大写 AUTHOR & 通用 Custom[设计]="admin" 检出并覆写 + fillMissing 顺序
+            var copiedOldBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-200.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-200", PartName = "手柄盒", Material = "Q235-B",
+                BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            copiedOldBom.RawCustomProps["图号"] = "SK25.08-OLD-005";
+            copiedOldBom.RawCustomProps["零件名"] = "手柄盒";
+            copiedOldBom.RawCustomProps["数量"] = "1";
+            copiedOldBom.RawCustomProps["批次"] = "第一批";
+            copiedOldBom.RawCustomProps["优先等级"] = "A";
+            copiedOldBom.RawStandardProps["作者"] = "admin";
+            copiedOldBom.RawCustomProps["AUTHOR"] = "苏英治";
+            copiedOldBom.RawCustomProps["设计"] = "admin";
+            var rCopiedOld = WorkbenchRules.CreateRow(copiedOldBom, noExist, hostCardFields);
+            Check(rCopiedOld.GetPropValue("图号") == "SK26.01-L0-OP10-01-200"
+                && WorkbenchRules.IsFieldUnsynced(rCopiedOld, "图号", userFields, hostCardFields),
+                "copied old-project part with new pure company filename displays new DrawingNo and flags 图号 unsynced");
+            Check(WorkbenchRules.IsFieldUnsynced(rCopiedOld, "作者", userFields, hostCardFields),
+                "uppercase AUTHOR + generic Custom[设计]=admin flags 作者 unsynced in workbench");
+            HashSet<string> owCopied;
+            var wCopied = WorkbenchRules.CollectPropWrites(rCopiedOld, userFields, false, hostCardFields, true, out owCopied);
+            Check(wCopied.Any(kv => kv.Key == "图号" && kv.Value == "SK26.01-L0-OP10-01-200") && owCopied.Contains("图号")
+                && wCopied.Any(kv => kv.Key == "作者" && kv.Value == "苏英治") && owCopied.Contains("作者")
+                && wCopied.Any(kv => kv.Key == "设计" && kv.Value == "苏英治") && owCopied.Contains("设计"),
+                "CollectPropWrites overwrites stale SK25.08-OLD-005 图号, SummaryInformation 作者, and generic admin 设计");
+
+            // fillMissing=true + 编辑 作者（文件尚无 设计）写入 设计=苏英治 而非空串；SetPropValue("Author") 更新 DesignerHint 且 RevertAllEdits 恢复
+            var rFillAuth = WorkbenchRules.CreateRow(new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-201.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-201", PartName = "支架", Quantity = 1,
+                RawStandardProps = { { "作者", "张三" }, { "版本号", "A" } }
+            }, noExist, hostCardFields);
+            rFillAuth.SetPropValue("Author", "苏英治");
+            Check(rFillAuth.Bom.DesignerHint == "苏英治", "SetPropValue(Author) updates Bom.DesignerHint");
+            var tplProps = rFillAuth.EffectiveTemplateProps();
+            Check(tplProps["作者"] == "苏英治" && tplProps["Author"] == "苏英治" && tplProps["Revision"] == "A",
+                "EffectiveTemplateProps exposes both canonical and English standard property aliases");
+            HashSet<string> owFillAuth;
+            var wFillAuth = WorkbenchRules.CollectPropWrites(rFillAuth, new[] { "设计", "作者", "备注" }, true, hostCardFields, true, out owFillAuth);
+            Check(wFillAuth.Any(kv => kv.Key == "设计" && kv.Value == "苏英治") && owFillAuth.Contains("设计")
+                && !wFillAuth.Any(kv => kv.Key == "设计" && kv.Value == "")
+                && wFillAuth.Any(kv => kv.Key == "备注" && kv.Value == "") && !owFillAuth.Contains("备注"),
+                "QuickBom CollectPropWrites with fillMissing=true writes mirrored 设计=苏英治 before filling missing 备注");
+            rFillAuth.RevertAllEdits();
+            Check(rFillAuth.Bom.DesignerHint == "张三" && !rFillAuth.PropDirty,
+                "RevertAllEdits restores original DesignerHint from StandardOriginal[作者]");
+
+            // 9. Round 3 回归：「图号+中文名」复制旧项目件 / 外部改号 / 连续改名 + 权威标准属性模板优先 + 英文 Author 首选键
+            Check(BomRules.ExtractCompanyDrawingNumber("SK26.01-SD-15-009 气缸支架") == "SK26.01-SD-15-009"
+                && BomRules.ExtractCompanyDrawingNumber("SK26.01-SD-15-009-气缸支架") == "SK26.01-SD-15-009"
+                && BomRules.ExtractCompanyDrawingNumber("SK26.01-SD-15-009_气缸支架") == "SK26.01-SD-15-009"
+                && BomRules.ExtractCompanyDrawingNumber("SK26.01-L0-OP10-01-100") == "SK26.01-L0-OP10-01-100"
+                && BomRules.ExtractCompanyDrawingNumber("手柄盒") == "",
+                "ExtractCompanyDrawingNumber extracts leading company drawing code across pure and code+Chinese filenames");
+            Check(WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-SD-15-010 气缸支架.par", "SK25.08-OLD-005")
+                && WorkbenchRules.ShouldPreferFileNameDrawingNo(@"D:\proj\SK26.01-SD-15-010 气缸支架.par", "SK26.01-SD-15-009")
+                && WorkbenchRules.PreferredFileNameDrawingNo(@"D:\proj\SK26.01-SD-15-010 气缸支架.par") == "SK26.01-SD-15-010",
+                "ShouldPreferFileNameDrawingNo detects copied/renumbered code+Chinese filename and resolves new drawing code");
+            var cnCopiedBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-SD-15-010 气缸支架.par",
+                DrawingNo = "SK26.01-SD-15-010", PartName = "气缸支架", Material = "Q235-B",
+                BaselineMaterial = "Q235-B", BaselineMaterialLoaded = true,
+                Quantity = 1, OccCount = 1, Batch = "第一批", Priority = "A"
+            };
+            cnCopiedBom.RawCustomProps["图号"] = "SK25.08-OLD-005";
+            cnCopiedBom.RawCustomProps["零件名"] = "气缸支架";
+            cnCopiedBom.RawCustomProps["数量"] = "1";
+            cnCopiedBom.RawCustomProps["批次"] = "第一批";
+            cnCopiedBom.RawCustomProps["优先等级"] = "A";
+            var rCnCopied = WorkbenchRules.CreateRow(cnCopiedBom, noExist, hostCardFields);
+            Check(rCnCopied.GetPropValue("图号") == "SK26.01-SD-15-010"
+                && WorkbenchRules.IsFieldUnsynced(rCnCopied, "图号", userFields, hostCardFields),
+                "code+Chinese copied old-project part displays new code SK26.01-SD-15-010 and flags 图号 unsynced");
+            HashSet<string> owCnCopied;
+            var wCnCopied = WorkbenchRules.CollectPropWrites(rCnCopied, userFields, false, hostCardFields, true, out owCnCopied);
+            Check(wCnCopied.Any(kv => kv.Key == "图号" && kv.Value == "SK26.01-SD-15-010") && owCnCopied.Contains("图号"),
+                "CollectPropWrites overwrites stale SK25.08-OLD-005 with SK26.01-SD-15-010 on code+Chinese filename");
+
+            // 工作台内连续改号「图号+中文名」：-009 气缸支架 -> -010 气缸支架 -> -011 气缸支架 -> -009 气缸支架；仅改中文后缀保持图号不动
+            var cnRenumBom = new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-SD-15-009 气缸支架.par",
+                DrawingNo = "SK26.01-SD-15-009", PartName = "气缸支架", Quantity = 1
+            };
+            cnRenumBom.RawCustomProps["图号"] = "SK26.01-SD-15-009";
+            var rCnRenum = WorkbenchRules.CreateRow(cnRenumBom, noExist, hostCardFields);
+            WorkbenchRules.ApplyRenamedPaths(new[] { rCnRenum }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\SK26.01-SD-15-009 气缸支架.par", @"D:\proj\SK26.01-SD-15-010 气缸支架.par" }
+            }, noExist);
+            Check(rCnRenum.Bom.DrawingNo == "SK26.01-SD-15-010" && rCnRenum.GetPropValue("图号") == "SK26.01-SD-15-010" && rCnRenum.IsPropEdited("图号"),
+                "ApplyRenamedPaths step 1 updates 图号 to SK26.01-SD-15-010 when renumbering code+Chinese filename");
+            WorkbenchRules.ApplyRenamedPaths(new[] { rCnRenum }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\SK26.01-SD-15-010 气缸支架.par", @"D:\proj\SK26.01-SD-15-011 气缸支架.par" }
+            }, noExist);
+            Check(rCnRenum.Bom.DrawingNo == "SK26.01-SD-15-011" && rCnRenum.GetPropValue("图号") == "SK26.01-SD-15-011" && rCnRenum.IsPropEdited("图号"),
+                "ApplyRenamedPaths step 2 advances code+Chinese 图号 continuously to SK26.01-SD-15-011");
+            WorkbenchRules.ApplyRenamedPaths(new[] { rCnRenum }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\SK26.01-SD-15-011 气缸支架.par", @"D:\proj\SK26.01-SD-15-009 气缸支架.par" }
+            }, noExist);
+            Check(rCnRenum.Bom.DrawingNo == "SK26.01-SD-15-009" && !rCnRenum.IsPropEdited("图号"),
+                "ApplyRenamedPaths clears dirty 图号 when code+Chinese file is renamed back to original code");
+            WorkbenchRules.ApplyRenamedPaths(new[] { rCnRenum }, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { @"D:\proj\SK26.01-SD-15-009 气缸支架.par", @"D:\proj\SK26.01-SD-15-009 气缸支架改.par" }
+            }, noExist);
+            Check(rCnRenum.Bom.DrawingNo == "SK26.01-SD-15-009" && !rCnRenum.IsPropEdited("图号"),
+                "ApplyRenamedPaths preserves 图号 when only Chinese suffix changes on code+Chinese filename");
+
+            // EffectiveTemplateProps 优先权威 StandardOriginal["作者"] 盖掉陈旧 Custom["Author"]；PreferredPropKeys 含英文 Author 时 DesignerHint 优先标准作者
+            var enPrefSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Author" };
+            var rEnPref = WorkbenchRules.CreateRow(new BomItem {
+                Selected = true, ModelPath = @"D:\proj\SK26.01-L0-OP10-01-202.psm",
+                DrawingNo = "SK26.01-L0-OP10-01-202", PartName = "支座", Material = "Q235-B", Quantity = 1,
+                RawStandardProps = { { "作者", "苏英治" } },
+                RawCustomProps = { { "Author", "admin" }, { "设计", "旧同事" } }
+            }, noExist, enPrefSet);
+            var enTpl = rEnPref.EffectiveTemplateProps();
+            Check(enTpl["Author"] == "苏英治" && enTpl["作者"] == "苏英治" && enTpl["Material"] == "Q235-B",
+                "EffectiveTemplateProps overwrites stale Custom[Author]=admin with authoritative StandardOriginal[作者]=苏英治");
+            rEnPref.SyncBomFromPropOriginal();
+            Check(rEnPref.Bom.DesignerHint == "苏英治",
+                "ResolveOrigDesignerHint honors English Author preference in PreferredPropKeys over stale Custom[设计]");
         }
 
         static string ReadEntry(ZipArchive z, string path) {

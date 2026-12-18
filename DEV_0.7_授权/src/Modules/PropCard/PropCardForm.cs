@@ -79,7 +79,7 @@ namespace TianGongCadSuite {
             shell.Rail.Add("改过未写入", "").Dot = Color.FromArgb(0xF5, 0x9E, 0x0B);
             shell.Rail.Add("缺属性", "").Dot = Color.FromArgb(0xA1, 0xA1, 0xAA);
             shell.Rail.Add("读取出错", "").Dot = Ui.Bad;
-            shell.Rail.SelectedChanged += (s, e) => { stateFilter = shell.Rail.Selected; Rebuild(); };
+            shell.Rail.SelectedChanged += (s, e) => { if (grid.IsCurrentCellInEditMode) grid.EndEdit(); stateFilter = shell.Rail.Selected; Rebuild(); };
             filterDebounce.Tick += (s, e) => { filterDebounce.Stop(); if (!IsDisposed) Rebuild(); };
             filter.TextChanged += (s, e) => { filterDebounce.Stop(); filterDebounce.Start(); };
             // 侧栏底部：顺便补齐缺的属性
@@ -97,10 +97,11 @@ namespace TianGongCadSuite {
             var columns = Ui.Small("列…"); columns.Click += (s, e) => EditColumns();
             // 撤销修改 = 丢掉全部没写入的格子：手一滑点到就几十格白填，先问一句
             var revert = Ui.Small("撤销修改"); revert.Click += (s, e) => {
+                if (grid.IsCurrentCellInEditMode) grid.EndEdit();
                 int dirty = rows.Count(r => r.Dirty);
                 if (dirty == 0) { status.Text = "没有未写入的修改。"; status.ForeColor = Ui.Muted; return; }
                 if (MessageBox.Show(this, "丢掉 " + dirty + " 个文件里还没写入的修改？", "属性卡填写", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-                foreach (var r in rows) r.Edited.Clear(); Rebuild();
+                foreach (var r in rows) { r.Edited.Clear(); r.ClearMaterialEdit(); } Rebuild();
             };
             foreach (var b2 in new[] { refresh, remove, columns, revert }) ((FlatButton)b2).SetFore(Ui.Text2);
             shell.AddHeader(page, refresh); shell.AddHeader(page, remove); shell.AddHeader(page, columns); shell.AddHeader(page, revert);
@@ -168,6 +169,7 @@ namespace TianGongCadSuite {
         readonly PartPreview preview = new PartPreview();
         int stateFilter;   // 0 全部 / 1 改过未写入 / 2 缺属性 / 3 读取出错
         bool Missing(PropCardRow r){ foreach (var f in fields) if (!r.Has(f)) return true; return false; }
+        bool RowNeedsWrite(PropCardRow r){ return r != null && r.Problem.Length == 0 && r.Locked.Length == 0 && (r.Dirty || r.HasUnsyncedStandardProps(fields)); }
 
         void BuildGrid(){
             grid.Dock = DockStyle.Fill;
@@ -207,7 +209,7 @@ namespace TianGongCadSuite {
                 UpdateStatus();
             };
             grid.CellFormatting += OnFormat;
-            grid.CellToolTipTextNeeded += OnCellToolTip;
+            grid.CellMouseEnter += OnCellMouseEnterToolTip;
             // 重建表格时（loading）当前格子会自己跳到第一行：不跟着预览（第一行常是总装配，要加载好几秒）；点了哪行才显示哪行
             grid.CurrentCellChanged += (s, e) => { if (!loading) ShowPreview(); };
             grid.CellClick += (s, e) => { if (e.RowIndex >= 0) ShowPreview(); };
@@ -278,6 +280,7 @@ namespace TianGongCadSuite {
         }
 
         void RemoveSelectedRows(){
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             var drop = new HashSet<PropCardRow>();
             foreach (DataGridViewCell c in grid.SelectedCells) drop.Add((PropCardRow)grid.Rows[c.RowIndex].Tag);
             if (drop.Count == 0) return;
@@ -354,7 +357,7 @@ namespace TianGongCadSuite {
                 var batch = new List<DataGridViewRow>(rows.Count);
                 foreach (var r in rows) {
                     if (key.Length > 0 && r.FileName.IndexOf(key, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                    if (stateFilter == 1 && !r.Dirty) continue;
+                    if (stateFilter == 1 && !RowNeedsWrite(r)) continue;
                     if (stateFilter == 2 && (r.Problem.Length > 0 || !Missing(r))) continue;
                     if (stateFilter == 3 && r.Problem.Length == 0) continue;
                     var values = new object[FixedColumns + fields.Count];
@@ -387,23 +390,45 @@ namespace TianGongCadSuite {
                 return;
             }
             string field = (string)grid.Columns[e.ColumnIndex].Tag;
+            string targetKey, desiredVal;
             if (r.IsEdited(field)) e.CellStyle.BackColor = EditedBg;
+            else if (r.TryGetUnsyncedStandardOrSiblingWrite(field, fields, out targetKey, out desiredVal)) e.CellStyle.BackColor = MissingBg;
             else if (!r.Has(field)) e.CellStyle.BackColor = MissingBg;
         }
 
-        // 悬停时按需生成提示，彻底消除滚动绘制时高频字符串分配
-        void OnCellToolTip(object sender, DataGridViewCellToolTipTextNeededEventArgs e){
-            if (e.RowIndex < 0 || e.RowIndex >= grid.Rows.Count || e.ColumnIndex < 0) return;
+        // 悬停进入单元格时按需写入 cell.ToolTipText（非 VirtualMode / 无 DataSource 的 DataGridView 不会触发 CellToolTipTextNeeded）
+        void OnCellMouseEnterToolTip(object sender, DataGridViewCellEventArgs e){
+            if (e.RowIndex < 0 || e.RowIndex >= grid.Rows.Count || e.ColumnIndex < 0 || e.ColumnIndex >= grid.Columns.Count) return;
             var r = grid.Rows[e.RowIndex].Tag as PropCardRow;
             if (r == null) return;
+            string tip;
             if (e.ColumnIndex < FixedColumns) {
-                e.ToolTipText = r.Problem.Length > 0 ? r.Problem : r.Locked.Length > 0 ? r.Path + "\r\n" + r.Locked : r.Path;
-                return;
+                tip = r.Problem.Length > 0 ? r.Problem : r.Locked.Length > 0 ? r.Path + "\r\n" + r.Locked : r.Path;
+            } else {
+                string field = (string)grid.Columns[e.ColumnIndex].Tag;
+                string desiredStd, curStd, targetKey, desiredVal;
+                if (r.IsEdited(field)) tip = "改过，还没写入";
+                else if (r.IsStandardPropUnsynced(field, out desiredStd, out curStd)) tip = "文件标准属性「" + field + "」当前为「" + curStd + "」，与遗留属性「" + desiredStd + "」不一致，点「写入」即可同步到文件标准属性与工程图";
+                else if (r.TryGetUnsyncedStandardOrSiblingWrite(field, fields, out targetKey, out desiredVal)) {
+                    var fSpec = PropCardStandardProps.Find(field);
+                    var tSpec = PropCardStandardProps.Find(targetKey);
+                    bool sameTarget = string.Equals(targetKey, field, StringComparison.OrdinalIgnoreCase)
+                        || (fSpec != null && tSpec != null && string.Equals(fSpec.CanonicalKey, tSpec.CanonicalKey, StringComparison.Ordinal));
+                    if (!sameTarget) {
+                        string curTarget = r.Value(targetKey);
+                        tip = curTarget.Length > 0
+                            ? ("标题栏关联属性「" + targetKey + "」当前为「" + curTarget + "」，点「写入」将同步写入「" + desiredVal + "」")
+                            : ("标题栏关联属性「" + targetKey + "」尚未同步，点「写入」将同步写入「" + desiredVal + "」");
+                    } else {
+                        string kind = fSpec != null ? "文件标准属性" : "文件属性";
+                        tip = kind + "「" + field + "」当前为「" + r.Value(field) + "」，点「写入」将同步写入「" + desiredVal + "」";
+                    }
+                }
+                else if (!r.Has(field)) tip = "文件里还没有「" + field + "」这个属性";
+                else tip = "";
             }
-            string field = (string)grid.Columns[e.ColumnIndex].Tag;
-            if (r.IsEdited(field)) e.ToolTipText = "改过，还没写入";
-            else if (!r.Has(field)) e.ToolTipText = "文件里还没有「" + field + "」这个属性";
-            else e.ToolTipText = "";
+            var cell = grid.Rows[e.RowIndex].Cells[e.ColumnIndex];
+            if (!string.Equals(cell.ToolTipText ?? "", tip, StringComparison.Ordinal)) cell.ToolTipText = tip;
         }
 
         bool SetCell(DataGridViewRow gridRow, int column, string value, bool invalidate = true){
@@ -415,7 +440,7 @@ namespace TianGongCadSuite {
             r.Set(field, value);
             loading = true;
             try { gridRow.Cells[column].Value = r.Value(field); } finally { loading = false; }
-            if (invalidate) grid.InvalidateCell(column, gridRow.Index);
+            if (invalidate) grid.InvalidateRow(gridRow.Index);
             return true;
         }
 
@@ -460,21 +485,35 @@ namespace TianGongCadSuite {
         }
 
         void EditColumns(){
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             string text = Ui.Prompt(this, "列", "要填的属性名，用顿号或逗号隔开（留空恢复默认）", PropCardFields.Join(fields));
             if (text == null) return;
             var next = PropCardFields.Parse(text);
             next = next.Count > 0 ? next : new List<string>(PropCardFields.Default);
-            // 去掉的列上有改过还没写入的格子（0.8.5）：原来这些修改既不写、也不清，行一直标着"改过"，写入按钮永远灰不下去
+            // 去掉的列上有改过还没写入的格子（0.8.5）：原来这些修改既不写、也不清，行一直标着"改过"，写入按钮永远灰不下去；
+            // 标准属性别名切换（如 Author ↔ 作者 / Revision ↔ 版本号）仍视为同一列，保留待写入修改。
             int lost = 0;
-            foreach (var r in rows) foreach (var k in r.Edited.Keys) if (!next.Contains(k)) lost++;
+            foreach (var r in rows) foreach (var k in r.Edited.Keys) if (!ColumnSetContainsKey(next, k)) lost++;
             if (lost > 0) {
                 if (MessageBox.Show(this, "去掉的列里有 " + lost + " 个格子改过还没写入，去掉列就丢掉这些修改。继续吗？", "属性卡填写", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-                foreach (var r in rows) foreach (var k in r.Edited.Keys.ToList()) if (!next.Contains(k)) r.Edited.Remove(k);
+                foreach (var r in rows) foreach (var k in r.Edited.Keys.ToList()) if (!ColumnSetContainsKey(next, k)) r.Edited.Remove(k);
             }
             fields = next;
             try { PropCardFields.Save(SettingsFile.PathOf(PropCardFields.FileName), fields); } catch (Exception e) { Log.Write("PropCardFieldsSave", e); }
             RebuildColumns();
             Rebuild();
+        }
+
+        static bool ColumnSetContainsKey(IList<string> cols, string key){
+            if (cols == null || string.IsNullOrEmpty(key)) return false;
+            if (cols.Contains(key)) return true;
+            var spec = PropCardStandardProps.Find(key);
+            if (spec == null) return false;
+            for (int i = 0; i < cols.Count; i++) {
+                var cSpec = PropCardStandardProps.Find(cols[i]);
+                if (cSpec != null && string.Equals(cSpec.CanonicalKey, spec.CanonicalKey, StringComparison.Ordinal)) return true;
+            }
+            return false;
         }
 
         void TryAutoSyncOpenDocs(){
@@ -486,7 +525,7 @@ namespace TianGongCadSuite {
             for (int i = 0; i < rows.Count; i++) {
                 PropCardRow fresh;
                 if (!cad.TryReadDirectOpenDoc(rows[i].Path, out fresh)) continue;
-                if (rows[i].MergeOriginal(fresh.Original, fresh.Material, fresh.Problem)) updated++;
+                if (rows[i].MergeOriginal(fresh.Original, fresh.StandardOriginal, fresh.Material, fresh.Problem)) updated++;
             }
             if (updated > 0) {
                 Rebuild();
@@ -505,7 +544,7 @@ namespace TianGongCadSuite {
                 for (int i = 0; i < rows.Count; i++) {
                     Pulse("刷新属性 " + (i + 1) + " / " + rows.Count + " …");
                     var fresh = cad.Read(rows[i].Path);
-                    if (rows[i].MergeOriginal(fresh.Original, fresh.Material, fresh.Problem)) updated++;
+                    if (rows[i].MergeOriginal(fresh.Original, fresh.StandardOriginal, fresh.Material, fresh.Problem)) updated++;
                 }
             } finally {
                 lastAutoRefreshUtc = DateTime.UtcNow;
@@ -527,7 +566,7 @@ namespace TianGongCadSuite {
                 status.ForeColor = Ui.Bad;
                 return;
             }
-            var dirtyRows = rows.Where(r => r.Dirty).ToArray();
+            var dirtyRows = rows.Where(r => r.Dirty || RowNeedsWrite(r)).ToArray();
             int ok = 0, total = 0, unsaved = 0;
             var problems = new List<string>();
             BeginBusy();
@@ -539,10 +578,12 @@ namespace TianGongCadSuite {
                         // 读失败的文件不知道原来有哪些属性：照写的话「补齐」会把它原有的属性全当成缺的、写成空值
                         if (r.Problem.Length > 0) { problems.Add(r.FileName + "：读取失败的文件不写（" + r.Problem + "），请先点「载入当前文档」重读"); continue; }
                         Pulse("写入中 " + total + " …　" + r.FileName);
-                        var writes = r.Writes(fields, fillMissing.Checked);
-                        string result = cad.Write(r, writes);
-                        if (result == PropCardCad.SaveHint) { r.Committed(writes); ok++; unsaved++; }
-                        else if (result.Length == 0) { r.Committed(writes); ok++; }
+                        HashSet<string> overwriteKeys;
+                        var writes = r.Writes(fields, fillMissing.Checked, true, out overwriteKeys);
+                        if (writes.Count == 0) { total--; continue; }
+                        string result = cad.Write(r, writes, overwriteKeys);
+                        if (result == PropCardCad.SaveHint) { r.Committed(writes, overwriteKeys); ok++; unsaved++; }
+                        else if (result.Length == 0) { r.Committed(writes, overwriteKeys); ok++; }
                         else problems.Add(r.FileName + "：" + result);
                     }
                 }
@@ -564,8 +605,11 @@ namespace TianGongCadSuite {
         }
 
         void UpdateStatus(){
-            int files = 0, cells = 0;
-            foreach (var r in rows) if (r.Dirty) { files++; cells += r.Edited.Count; }
+            int files = 0, cells = 0, unsyncedOnly = 0;
+            foreach (var r in rows) {
+                if (r.Dirty) { files++; cells += r.Edited.Count; }
+                else if (RowNeedsWrite(r)) { files++; unsyncedOnly++; }
+            }
             write.Text = files > 0 ? "写入 " + files + " 个文件" : "写入";
             write.Enabled = files > 0;
             shell.Rail.SetCount(0, rows.Count.ToString(), false);
@@ -574,11 +618,16 @@ namespace TianGongCadSuite {
             shell.Rail.SetCount(2, miss.ToString(), miss == 0);
             shell.Rail.SetCount(3, bad.ToString(), bad == 0);
             status.ForeColor = Ui.Muted;
+            string detail = "";
+            if (cells > 0 && unsyncedOnly > 0) detail = "　·　待写入 " + files + " 个文件（改了 " + cells + " 格 + " + unsyncedOnly + " 个待同步标准属性）";
+            else if (cells > 0) detail = "　·　改了 " + files + " 个文件 " + cells + " 格";
+            else if (unsyncedOnly > 0) detail = "　·　" + unsyncedOnly + " 个文件有标准属性待同步工程图";
             status.Text = rows.Count == 0 ? "没有文件：点左边的「载入当前文档」或「添加文件…」"
-                : "共 " + rows.Count + " 个文件" + (grid.Rows.Count != rows.Count ? "（筛出 " + grid.Rows.Count + " 个）" : "") + (files > 0 ? "　·　改了 " + files + " 个文件 " + cells + " 格" : "");
+                : "共 " + rows.Count + " 个文件" + (grid.Rows.Count != rows.Count ? "（筛出 " + grid.Rows.Count + " 个）" : "") + detail;
         }
 
         bool ConfirmDiscard(){
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             int files = 0;
             foreach (var r in rows) if (r.Dirty) files++;
             if (files == 0) return true;
